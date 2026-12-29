@@ -4851,6 +4851,11 @@ class RuntimeStore:
             return db.execute("""SELECT content FROM runtime_messages WHERE session_id=? AND role='assistant'
                                  ORDER BY id DESC LIMIT 1""", (session_id,)).fetchone()[0]
 
+    def has_running_tasks(self):
+        """正在执行与仍需用户处理是两个不同的空闲条件。"""
+        with self.store.session() as db:
+            return db.execute("SELECT 1 FROM runtime_tasks WHERE status='running' LIMIT 1").fetchone() is not None
+
     def has_active_tasks(self):
         with self.store.session() as db:
             # 已拒绝或撤权的覆盖提议只保留历史记录，不阻塞后台维护。

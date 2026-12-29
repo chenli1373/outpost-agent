@@ -62,7 +62,8 @@ def _dream_control(api, action, display, confirm):
             display('空闲整理已经开启，当前进度和暂停的工作都保持不变。说“查看整理状态”可以核对。')
             return
         display(f"空闲 5 分钟后，{state['model']} 会分项整理本会话及接续会话中的工作对话，包括已有记录和归档工作。")
-        display('只发送工作文字，不附带图片、文件或工具权限。每批占用一次共享自动额度，关闭时清除本会话的模型摘要。')
+        display('切换会话后仍会整理。只发送工作文字，不附带图片、文件或工具权限。关闭时清除本会话的模型摘要。')
+        display('每批占用一次共享自动额度。每天最多使用约四分之一，至少留一次给其他任务。')
         if not confirm('输入“确认”开启，回车取消 › '):
             return
         state = request(action, confirmation=state['confirmation'])
@@ -83,6 +84,9 @@ def _dream_control(api, action, display, confirm):
         display('已撤销上次整理。原话仍保留，有新消息后再整理。')
     budget = state['budget']
     display(f"空闲整理已开启 · 今日自动额度已用 {budget['used']}/{budget['limit'] or 0} 次")
+    background = state.get('background')
+    if background:
+        display(f"今日整理额度已用 {background['used']}/{background['limit']} 次，目前可用 {background['remaining']} 次。")
     if not budget['limit']:
         display('还没有可用额度。可以说“把每天的自动任务额度设为 5 次”。')
     elif budget['used'] >= budget['limit']:
@@ -90,10 +94,10 @@ def _dream_control(api, action, display, confirm):
     labels = {'suggestions': '已整理，有重复认可的做法。说“查看记忆建议”核对，确认后才会记住',
               'done': '已处理', 'pending': '等待空闲', 'requested': '已排队，等手头的事忙完就整理',
               'running': '正在整理', 'uncertain': '上次整理中断，可能已扣费。已暂停，想再试可说“重新整理工作摘要”',
-              'paused': '已回退', 'failed': '未能整理，可说“重新整理工作摘要”',
+              'paused': '已暂停，等待新内容或手动重试', 'failed': '未能整理，可说“重新整理工作摘要”',
               'sensitive': '已跳过可能含有凭据的内容，原记录仍保留',
               'model_changed': '模型已变化，请重新开启', 'oversize': '单条内容过长，保留原记录'}
-    if budget['used'] >= (budget['limit'] or 0):
+    if budget['used'] >= (budget['limit'] or 0) or (background and not background['remaining']):
         labels['pending'] = labels['requested'] = '已排队，等待自动额度恢复，无需重复提交'
     for row in state['queue']:
         description = labels[row['status']]

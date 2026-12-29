@@ -290,6 +290,7 @@ def clear_runtime_history_index(state, *, observation_scope=None, project_digest
 def _memory_changes(source, db):
     """Only trust the original state's own catalog, never paths supplied by a backup."""
     from .automatic_backup import _fingerprint
+    from ..personalization.retirement import fact_signature
 
     if (source.parent.name != 'automatic-backups' or source.parent.is_symlink()
             or not re.fullmatch(r'\d{4}-\d\d-\d\d-[a-f0-9]{32}', source.name)):
@@ -325,22 +326,72 @@ def _memory_changes(source, db):
             if restricted:
                 exclusions = [(owner,) for owner, in db.execute('''SELECT id FROM main_conversation_sessions
                     EXCEPT SELECT owner FROM main_learning_exclusions''') if owner in restricted]
-    return disabled, deleted, exclusions
+        # 原库可能已继续运行；只迁入否决，不携带恢复点之后的正文或授权。
+        retired = list(live.execute('SELECT memory_id,signature,through,ticket_through FROM memory_source_exclusions'))
+        # 仅有删除状态不能证明重建时仍会屏蔽原文。旧版缺少否决记录时按未核实处理。
+        fingerprints = {number: signature for number, signature, _, _ in retired}
+        removed = {number for number, in deleted}
+        for number, text in db.execute("""SELECT id,value FROM memories WHERE scope='global'
+                AND kind IN ('user','preference','feedback') AND status IN ('confirmed','disabled')"""):
+            if number in removed and fingerprints.get(number) != fact_signature(text):
+                return None
+        lost = set()
+        if db.execute('PRAGMA table_info(main_conversation_sessions)').fetchone():
+            current_sessions = {row[0] for row in live.execute('SELECT id FROM main_conversation_sessions')}
+            lost = {row[0] for row in db.execute('SELECT id FROM main_conversation_sessions')} - current_sessions
+        stale_feedback = []
+        if db.execute('PRAGMA table_info(feedback_evidence)').fetchone():
+            for row in db.execute("SELECT note,scope,slot,setting FROM feedback_evidence WHERE kind='preference'"):
+                if not live.execute("""SELECT 1 FROM feedback_evidence WHERE note=? AND scope=? AND slot=?
+                        AND setting=? AND kind='preference'""", row).fetchone():
+                    stale_feedback.append((row[0],))
+    return disabled, deleted, exclusions, retired, stale_feedback, lost
 
 
 def _reconcile_memories(source, db):
+    from ..personalization.retirement import RestoreBoundary
+
     try:
         changes = _memory_changes(source, db)
     except (OSError, sqlite3.Error, StateConflict, TypeError, ValueError):
         changes = None
+    messages = 0
+    if db.execute('PRAGMA table_info(proactive_chat_state)').fetchone():
+        if 'last_message_id' in {row[1] for row in db.execute('PRAGMA table_info(proactive_chat_state)')}:
+            messages = db.execute('SELECT coalesce(max(last_message_id),0) FROM proactive_chat_state').fetchone()[0]
+        else:
+            messages = db.execute('SELECT coalesce(max(id),0) FROM main_conversation_messages').fetchone()[0]
+    tickets = db.execute('SELECT coalesce(max(id),0) FROM tickets').fetchone()[0]
+    works = {}
+    if db.execute('PRAGMA table_info(main_work_items)').fetchone():
+        works = dict(db.execute('SELECT number,origin FROM main_work_items'))
     if changes is None:
+        memories = db.execute('SELECT coalesce(max(id),0) FROM memories').fetchone()[0]
+        RestoreBoundary(messages, tickets, memories, works=tuple(works)).save(db)
+        db.execute("UPDATE memories SET status='disabled' WHERE status IN ('confirmed','candidate')")
+        # 只撤销派生学习依据，原始产物意见仍由用户查看。
+        if db.execute('PRAGMA table_info(feedback_evidence)').fetchone():
+            db.execute("DELETE FROM feedback_evidence WHERE kind='preference'")
         return {'checked': False}
-    disabled, deleted, exclusions = changes
+    disabled, deleted, exclusions, retired, stale_feedback, lost = changes
+    if lost:
+        old = RestoreBoundary.load(db)
+        sessions = dict(old.sessions)
+        sessions.update(dict.fromkeys(lost, messages))
+        hidden = set(old.works) | {number for number, origin in works.items() if origin in lost}
+        RestoreBoundary(old.messages, old.tickets, old.memories, tuple(sessions.items()), tuple(sorted(hidden))).save(db)
+    if stale_feedback:
+        db.executemany('DELETE FROM feedback_evidence WHERE note=?', stale_feedback)
+    db.executemany('''INSERT INTO memory_source_exclusions(memory_id,signature,through,ticket_through)
+        VALUES (?,?,?,?) ON CONFLICT(memory_id) DO NOTHING''',
+        ((number, signature, min(messages, through), min(tickets, ticket_through))
+         for number, signature, through, ticket_through in retired))
     db.executemany("UPDATE memories SET status='disabled' WHERE id=?", disabled)
     db.executemany("UPDATE memories SET status='deleted',value='[已逻辑删除]' WHERE id=?", deleted)
     if exclusions:
         db.executemany('INSERT INTO main_learning_exclusions(owner) VALUES (?)', exclusions)
-    return {'checked': True, 'disabled': len(disabled), 'deleted': len(deleted), 'restricted': len(exclusions)}
+    return {'checked': True, 'disabled': len(disabled), 'deleted': len(deleted), 'restricted': len(exclusions),
+            'isolated_sessions': len(lost)}
 
 
 def restore(source, destination):
@@ -353,6 +404,11 @@ def restore(source, destination):
     with new_directory(source, destination):
         pages = copy_state(source, destination)
         with closing(sqlite3.connect(destination / DATABASE)) as db, db:
+            from ..persistence.memory_schema import initialize_memory_schema
+            db.execute('PRAGMA foreign_keys=ON')
+            db.row_factory = sqlite3.Row
+            initialize_memory_schema(db)
+            db.row_factory = None
             saved = db.execute("SELECT value FROM settings WHERE key='backup_manifest'").fetchone()
             if saved:
                 manifest = json.loads(saved[0])
@@ -366,7 +422,8 @@ def restore(source, destination):
                        (json.dumps({'memory_review': review, 'created_at': manifest.get('created_at') if saved else None,
                                     'checked_at': datetime.now(timezone.utc).isoformat()}),))
             db.execute('UPDATE inbox_policies SET model=NULL,paused=1,epoch=epoch+1')
-            db.execute("DELETE FROM settings WHERE key IN ('auto_source','auto_model','memory_sharing') "
+            db.execute("DELETE FROM settings WHERE key IN ('auto_source','auto_model','memory_sharing',"
+                       "'companion_preference_grant','chat_grant_revision','memory_sweep') "
                        "OR key GLOB 'memory_sharing:*'")
             reason = 'Authorization must be renewed after restore'
             if 'review_resume' in {row[1] for row in db.execute('PRAGMA table_info(tickets)')}:
@@ -404,6 +461,10 @@ def restore(source, destination):
                 db.execute('UPDATE wechat_private_binding SET ' + ','.join(reset))
                 if 'runtime_input_queue' in tables:
                     db.execute("DELETE FROM runtime_input_queue WHERE source='external' AND request_id GLOB 'wechat:[0-9]*'")
+            if 'conversation_pending_context' in tables:
+                # 旧副本中的确认请求不是恢复后的授权，原提案和审计记录保留。
+                db.execute("""UPDATE conversation_pending_context SET status='expired',expires_at=CURRENT_TIMESTAMP
+                              WHERE status='active' AND kind='approval'""")
             if 'main_dream_policy' in tables:
                 db.execute('DELETE FROM main_dream_policy')
             if 'main_dream_versions' in tables:
@@ -411,6 +472,8 @@ def restore(source, destination):
             if 'main_dream_queue' in tables:
                 db.execute("UPDATE main_dream_queue SET status='uncertain' WHERE status='running'")
                 db.execute("DELETE FROM main_dream_queue WHERE status!='uncertain'")
+                if 'progress' in {row[1] for row in db.execute('PRAGMA table_info(main_dream_queue)')}:
+                    db.execute("UPDATE main_dream_queue SET progress='{}'")
             if 'proactive_chat_state' in tables:
                 db.execute('UPDATE proactive_chat_state SET enabled=0,next_due_at=NULL WHERE id=1')
             if 'skill_observation_trials' in tables and 'status' in {row[1] for row in db.execute(
@@ -455,12 +518,14 @@ def restore(source, destination):
         with readonly_database(destination) as db:
             counts = verify_database(db)
         (destination / 'service.lock').touch(mode=0o600, exist_ok=False)
+    isolation = review.get('isolated_sessions', 0)
+    notice = f'已隔离原库已不存在的 {isolation} 个会话的旧消息和工作标题。' if isolation else ''
     return {'restored': str(destination), 'records': counts, 'wiki_versions': pages,
             'automatic_intake': 'off', 'model_sharing': 'off', 'dreaming': 'off',
             'file_check': '关联文件校验通过' if saved else '旧备份没有文件清单，无法核对原始文件是否齐全',
             'memory_review': review,
-            'memory_notice': ('已按原库核对记忆状态和禁止学习的会话。' if review['checked'] else
-                              '无法核对备份后的记忆变更和禁止学习的会话，请先检查。') +
+            'memory_notice': ('已按原库核对记忆状态和禁止学习的会话。' + notice if review['checked'] else
+                              '无法核对备份后的变更，已停用旧记忆并隔离旧对话的自动引用。') +
                              '原始对话仍保留。记忆共享与空闲整理已关闭，自动摘要需重新生成。'
                              '恢复副本不会沿用原微信绑定。如需微信，请重新连接并选择共享范围。'
                              '请先查看个人记忆，再按需说“开启记忆共享”或“开启空闲整理”。'}

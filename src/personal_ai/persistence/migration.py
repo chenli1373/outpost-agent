@@ -9,11 +9,12 @@ from .memory_schema import memory_version, verify_memory_schema
 
 # 迁移时保留原编号与秒级时间。JSON 保持文本编码，便于保留原始版本。
 _FIELDS = {
+    'memory_source_exclusions': {'memory_id': 'BIGINT', 'signature': 'TEXT', 'through': 'BIGINT', 'ticket_through': 'BIGINT'},
     'memory_deletion_audit': {'id': 'BIGINT', 'memory_id': 'BIGINT', 'key_digest': 'TEXT', 'scope_digest': 'TEXT'},
     'main_conversation_messages': {'id': 'BIGINT', 'session_id': 'BIGINT', 'source': 'TEXT'},
     'main_work_sources': {'owner': 'BIGINT', 'origin': 'BIGINT', 'through': 'BIGINT'},
     'main_dream_queue': {'owner': 'BIGINT', 'number': 'BIGINT', 'stamp': 'TEXT', 'status': 'TEXT',
-                          'updated': 'DOUBLE PRECISION'},
+                          'updated': 'DOUBLE PRECISION', 'progress': 'TEXT'},
     'runtime_tasks': {'id': 'BIGINT', 'previous_task_id': 'BIGINT', 'status': 'TEXT'},
     'runtime_sessions': {'id': 'BIGINT', 'task_id': 'BIGINT', 'attempt_id': 'BIGINT', 'status': 'TEXT'},
     'runtime_input_queue': {'id': 'BIGINT', 'task_id': 'BIGINT', 'session_id': 'BIGINT',
@@ -37,11 +38,11 @@ _NULLABLE = {'memories': {'recorded_at', 'expires_at', 'source_ticket', 'source_
              'main_conversation_memory_recall': {'diagnostics'}, 'main_conversation_messages': {'session_id'},
              'runtime_tasks': {'previous_task_id'}, 'runtime_sessions': {'attempt_id'},
              'wechat_private_inputs': {'task_id', 'session_id', 'input_id'}}
-_KEYS = {'main_dream_queue': ['owner', 'number'], 'main_work_sources': ['owner', 'origin'],
+_KEYS = {'memory_source_exclusions': ['memory_id'], 'main_dream_queue': ['owner', 'number'], 'main_work_sources': ['owner', 'origin'],
          'main_conversation_memory_recall': ['message'], 'main_learning_exclusions': ['owner'],
          'main_dream_versions': ['owner', 'number', 'version']}
 _REFERENCES = {
-    'memory_deletion_audit': [],
+    'memory_deletion_audit': [], 'memory_source_exclusions': [],
     'main_conversation_messages': [('session_id', 'main_conversation_sessions', 'id', 'NO ACTION')],
     'main_work_sources': [('owner', 'main_conversation_sessions', 'id', 'CASCADE'),
                            ('origin', 'main_conversation_sessions', 'id', 'CASCADE')],
@@ -62,7 +63,8 @@ _REFERENCES = {
     'main_dream_versions': [('owner', 'main_work_items', 'owner', 'CASCADE'),
                              ('number', 'main_work_items', 'number', 'CASCADE')],
 }
-_JSON = {'main_conversation_memory_recall': {'memory_ids': 'array', 'diagnostics': 'object'},
+_JSON = {'main_dream_queue': {'progress': 'object'},
+         'main_conversation_memory_recall': {'memory_ids': 'array', 'diagnostics': 'object'},
          'main_dream_versions': {'facts': 'array'}}
 
 
@@ -169,7 +171,8 @@ def backup_dispatch_upgrade(path, *, upgrade_runtime=True):
         return None
     with closing(sqlite3.connect(path.resolve().as_uri() + '?mode=ro', uri=True)) as original:
         tables = {r[0] for r in original.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
-        if not tables.intersection({'main_work_tasks', 'runtime_tasks'}):
+        memory_upgrade = 'memories' in tables and 'memory_source_exclusions' not in tables
+        if not memory_upgrade and not tables.intersection({'main_work_tasks', 'runtime_tasks'}):
             return None
         # 派发回执、序号回填与 Runtime 输入版本在不同版本引入。不能仅凭有回执表
         # 就跳过后续升级；未启用 Runtime 的服务本次不迁移任务和队列。
@@ -184,7 +187,11 @@ def backup_dispatch_upgrade(path, *, upgrade_runtime=True):
             for table, columns in required_columns.items())
         chat_upgrade = 'main_conversation_generations' in tables and not any(
             row[1] == 'main_session_id' for row in original.execute('PRAGMA table_info(main_conversation_generations)'))
-        if dispatch_tables <= tables and not runtime_upgrade and not chat_upgrade:
+        if 'main_conversation_messages' in tables:
+            chat_upgrade |= not {'main_work_index', 'main_conversation_memory_recall'} <= tables
+        if 'main_dream_queue' in tables:
+            chat_upgrade |= not any(row[1] == 'progress' for row in original.execute('PRAGMA table_info(main_dream_queue)'))
+        if dispatch_tables <= tables and not (runtime_upgrade or chat_upgrade or memory_upgrade):
             return None
         # SQLite backup 包括已提交的 WAL，不复制运行锁或外部配置。
         with NamedTemporaryFile(dir=path.parent, prefix='before-dispatch-', suffix='.sqlite3', delete=False) as f:
@@ -198,7 +205,8 @@ def backup_dispatch_upgrade(path, *, upgrade_runtime=True):
                                               'runtime_messages', 'runtime_events', 'runtime_model_calls',
                                               'runtime_attempts', 'runtime_input_queue', 'runtime_artifacts',
                                               'runtime_delivery_attempts', 'main_conversation_messages',
-                                              'main_conversation_generations', 'main_conversation_tool_events'}):
+                                              'main_conversation_generations', 'main_conversation_tool_events',
+                                              'main_dream_queue', 'main_dream_versions'}):
                 count = f'SELECT count(*) FROM {table}'
                 if original.execute(count).fetchone() != check.execute(count).fetchone():
                     raise StateConflict('备份期间工作记录已变化，未升级。')

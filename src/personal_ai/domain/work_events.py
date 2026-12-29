@@ -6,18 +6,45 @@ from .preference import practice_key
 
 _STATEMENT = re.compile(r'^(?:(今天|昨天|前天)[，, ]*)?(?:我(?:们)?(?:当时)?|当时)?(?:最终|最后|已经|已)?'
                         r'(决定(?:了)?|确定采用|选定了?|选择了|就用|就按|改用|改为|取消了|撤销了|完成了|解决了|确认通过|反馈[：:])(.+)$')
-_UNCERTAIN = re.compile(r'如果|假设|要是|比如|例如|可能|也许|打算|建议|准备|还没|尚未|要不要|是否|能否|怎么|哪些|什么|[?？]|[吗呢吧]$')
+_UNCERTAIN = re.compile(r'如果|假设|假如|要是|比如|例如|可能|也许|打算|建议|准备|还没|尚未|听说|据说|你说|有人说|我说过|原话|[“”「」`]|完成了?后|解决了?后|完成了?再|后再|让我|叫我|劝我|帮我选|要不要|是否|能否|怎么|哪些|什么|[?？]|[吗呢吧]$')
+
+
+_PROGRESS = re.compile(r'^(?:我(?:们)?)?(?:已(?:经)?(?:完成|解决|确认|核对完|处理完)|完成了|解决了|进度[：:])(.+)$|'
+                       r'^(.+?)(?:我(?:们)?)?(?:已经|已)(?:完成|解决|确认|定稿|核实|通过|处理完|(?:[订做写办选排定改]|准备|安排|整理|核对)好)(?:了)?$')
+_CHOICE = re.compile(r'^(?:[^，,。？?]{1,24}?)?我(?:们)?(?:最终|决定|确定)?选择?(?:了)?(?:方案|选项|第)[一二三四五六七八九十0-9A-Za-z]+(?:个|项|种|套)?(?:方案)?$')
+
+
+def progress_subject(part):
+    if not _UNCERTAIN.search(part) and (match := _PROGRESS.fullmatch(part)):
+        return match[1] or match[2]
+
+
+def explicit_choice(part):
+    return not _UNCERTAIN.search(part) and bool(_CHOICE.fullmatch(part))
 
 
 def events_from_statement(content, created_at):
     recorded = datetime.fromisoformat(created_at) if created_at else None
     for sentence in re.findall(r'[^。！？!?；;\n]+[？?]?', content):
         sentence = sentence.strip()
-        if not sentence or len(sentence) > 400 or _UNCERTAIN.search(sentence):
+        if not sentence or len(sentence) > 400 or re.search(r'如果|假设|假如|要是|比如|例如|[？?“”「」`]', sentence):
+            continue
+        # 保留归因结构；普通并列分句的未定事项不能抹掉另一项已报告的进度。
+        parts = re.split(r'，|(?<!\d),|,(?!\d)', sentence)
+        if len(parts) > 1 and not re.search(r'因为|原因是|理由是', sentence):
+            if not re.match(r'(?:建议|听说|据说|有人说|你说|假定|比如)', sentence):
+                for part in parts:
+                    yield from events_from_statement(part, created_at)
+            continue
+        if _UNCERTAIN.search(sentence):
             continue
         prefix = re.fullmatch(r'因为(.+?)[，,](?:所以)?(.+)', sentence)
         statement = prefix[2] if prefix else sentence
         match = _STATEMENT.fullmatch(statement)
+        if not match and (progress_subject(statement) or explicit_choice(statement)):
+            yield dict(kind='用户决定' if explicit_choice(statement) else '用户报告的结果',
+                       statement=statement, reason=prefix[1] if prefix else None, day=None, evidence=sentence)
+            continue
         if not match or re.search(r'完成了?后|解决了?后|完成了?再|决定权|决定因素|决定性|还要|将会', statement):
             continue
         relative, verb, detail = match.groups()

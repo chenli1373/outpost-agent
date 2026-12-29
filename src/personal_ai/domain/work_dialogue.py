@@ -104,3 +104,43 @@ def names_discussion(query, title, source):
         if topic in source:
             return topic in query
     return False
+
+
+_USER_BOUNDARY = re.compile(r'(?<=[。！？，；])')
+
+
+def evidence_chunk(text, offset, limit):
+    """不在一条证据内部截断；没有安全边界时保留原文等待处理。"""
+    end = offset + limit
+    if end >= len(text):
+        return text[offset:]
+    window = text[offset:end]
+    boundary = max((match.end() for match in _USER_BOUNDARY.finditer(window)), default=0)
+    return window[:max(boundary, window.rfind('\n') + 1, window.rfind('\r') + 1)]
+
+
+def evidence_fragments(role, text):
+    """整理、提交和重读时用相同的原文边界，不能以子串命中证明更正前的陈述。"""
+    for line in text.splitlines():
+        parts = _USER_BOUNDARY.split(line) if role == 'user' else [line]
+        for part in parts:
+            if quote := part.strip().rstrip('。，；').strip():
+                yield quote
+
+
+_DECLARATION = re.compile(r'(?:项目|活动|计划|课题|作品|展览|系列)(?:的?名(?:字|称)?)?[，,：: ]*'
+                          r'(?:就叫|叫做|叫|取名为?|命名为|定名为|是[「“《])\s*[「“《]?'
+                          r'([^，,。；;！？!?\n」”》]{4,48})[」”》]?(?=[，,。；;！!\n]|$)')
+
+
+def repeated_declaration(prompt, answer, current):
+    """首轮明确命名，下一轮再次点名才关联；不从助手生成的标题推导用户意图。"""
+    if re.search(r'假设|如果|比如|举例|要是|可能|不叫|另一个|同名|换个|不要|不是', current):
+        return None
+    if re.search(r'假设|如果|比如|举例|要是|可能|不叫|别人|同名|[?？]', re.split(r'[。；\n]', prompt)[0]):
+        return None
+    topics = _DECLARATION.findall(prompt)
+    if len(topics) == 1:
+        topic = topics[0].strip()
+        if len(topic) >= 4 and topic in answer and current.lstrip().startswith(topic):
+            return topic

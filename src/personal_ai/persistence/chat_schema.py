@@ -6,7 +6,7 @@ import sqlite3
 from .database import StateConflict
 
 
-_VERSION = 5
+_VERSION = 6
 _KEY = f'main_conversation_schema_v{_VERSION}'
 _PREVIOUS = tuple(f'main_conversation_schema_v{i}' for i in range(1, _VERSION))
 _V3_SESSION_SUFFIX = ', custom_title TEXT, work_thread INTEGER NOT NULL DEFAULT 0, thinking_level TEXT)'
@@ -118,22 +118,25 @@ def begin_upgrade(db, script):
     db.execute('BEGIN IMMEDIATE')
     _migrate_legacy_names(db)
     placeholders = ','.join('?' for _ in range(_VERSION))
-    if (db.execute(f'SELECT 1 FROM settings WHERE key IN ({placeholders})', (_KEY, *_PREVIOUS)).fetchone()
-            and not db.execute("SELECT 1 FROM sqlite_schema WHERE name='main_conversation_memory_recall'").fetchone()):
-        # Only the derived recall ledger can be rebuilt. Check the original digest
-        # before committing the repair and hide old replies with unknown provenance.
-        start = script.index('CREATE TABLE IF NOT EXISTS main_conversation_memory_recall (')
-        db.execute(script[start:script.index(';', start)])
-        db.execute('ALTER TABLE main_conversation_memory_recall ADD COLUMN diagnostics TEXT')
-        db.execute("""INSERT OR REPLACE INTO settings(key,value)
-            SELECT 'legacy_recall_through',CAST(coalesce(max(id),0) AS TEXT) FROM main_conversation_messages""")
+    if db.execute(f'SELECT 1 FROM settings WHERE key IN ({placeholders})', (_KEY, *_PREVIOUS)).fetchone():
+        # 只恢复可重建的派生表，随后仍验证原始结构指纹；不猜测成员、权限或历史归属。
+        for name in ('main_conversation_memory_recall', 'main_work_index'):
+            if db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (name,)).fetchone():
+                continue
+            start = script.index(f'CREATE TABLE IF NOT EXISTS {name} (')
+            db.execute(script[start:script.index(';', start)])
+            db.execute("DELETE FROM settings WHERE key='memory_sweep'")
+            if name == 'main_conversation_memory_recall':
+                db.execute('ALTER TABLE main_conversation_memory_recall ADD COLUMN diagnostics TEXT')
+                db.execute("""INSERT OR REPLACE INTO settings(key,value)
+                    SELECT 'legacy_recall_through',CAST(coalesce(max(id),0) AS TEXT) FROM main_conversation_messages""")
     version = chat_version(db)
     if version == _VERSION:
         return None
     if version:
         # The original schema was verified above. Replace its receipt in the same transaction.
         db.execute('DELETE FROM settings WHERE key=?', (_PREVIOUS[version - 1],))
-        if version in (3, 4):
+        if version in (3, 4, 5):
             return 'adopted'
     db.execute('DROP TABLE IF EXISTS main_shared_questions')
     existing = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='main_conversation_messages'").fetchone()
@@ -163,7 +166,7 @@ def finish_upgrade(db, result):
         'main_work_items': 'owner number title state note revision origin',
         'main_learning_exclusions': 'owner',
         'main_dream_policy': 'owner identity idle',
-        'main_dream_queue': 'owner number stamp status updated',
+        'main_dream_queue': 'owner number stamp status updated progress',
         'main_dream_versions': 'owner number version through facts created',
     }.items():
         if set(names.split()) - {row[1] for row in db.execute(f'PRAGMA table_info({table})')}:

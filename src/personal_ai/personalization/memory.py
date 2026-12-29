@@ -11,6 +11,7 @@ from ..domain.preference import chat_preference, overridden_id, overrides, prefe
 from ..persistence.database import StateConflict, Store
 from ..persistence.memory_schema import initialize_memory_schema
 from .privacy import ensure_memory_safe
+from .retirement import require_fresh_ticket, retire
 from .retrieval import search_terms
 
 
@@ -83,6 +84,7 @@ class Memory:
         # 已删除编号仍可能存在于任务快照和审计中，不能分配给新记忆。
         next_id = db.execute("""SELECT COALESCE(MAX(id),0)+1 FROM (
             SELECT id FROM memories UNION ALL SELECT memory_id AS id FROM memory_deletion_audit
+            UNION ALL SELECT memory_id FROM memory_source_exclusions
         )""").fetchone()[0]
         recorded_at = int(datetime.now(timezone.utc).timestamp())
         return db.execute("""INSERT INTO memories(id,key,value,scope,kind,expires_at,status,source_ticket,replaced_id,source_batch,recorded_at)
@@ -91,6 +93,8 @@ class Memory:
 
     def propose(self, value: MemoryValue, source_ticket: int):
         with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            require_fresh_ticket(db, value.scope, value.text, source_ticket)
             ticket = db.execute('SELECT status,feedback FROM tickets WHERE id=?', (source_ticket,)).fetchone()
             if ticket is None:
                 raise KeyError(source_ticket)
@@ -315,10 +319,11 @@ class Memory:
                 item.update(sent=row['sent'] if row else 0, last_sent=row['latest'] if row else None)
             return items
 
-    def personal_removal(self, memory_id, *, confirmation=None, all_versions=False):
+    def personal_removal(self, memory_id, *, confirmation=None, all_versions=False, db=None):
         """Preview the exact local revisions and recheck them under the write lock."""
-        with self.store.session() as db:
-            db.execute('BEGIN IMMEDIATE' if confirmation is not None else 'BEGIN')
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            if not db.in_transaction:
+                db.execute('BEGIN IMMEDIATE' if confirmation is not None else 'BEGIN')
             items = self.personal_history(memory_id, db=db)
             if not items:
                 raise StateConflict('这条个人记忆已不可用，请重新查看个人记忆。')
@@ -334,6 +339,8 @@ class Memory:
             if confirmation != digest:
                 raise StateConflict('记忆或关联的技能已变化，未删除。请重新核对。')
             ids = [row['id'] for row in items] if all_versions else [memory_id]
+            for number in ids:
+                retire(db, number)
             db.executemany("UPDATE memories SET status='deleted',value='[已逻辑删除]' WHERE id=?",
                            [(number,) for number in ids])
             return {'deleted_ids': ids}
@@ -529,6 +536,7 @@ class Memory:
         return [row for row in rows if canonical_memory_kind(row['kind']) in {'user', 'feedback'}]
 
     def _check_suggestion(self, db, row):
+        require_fresh_ticket(db, row['scope'], row['value'], row['source_ticket'], memory_id=row['id'])
         ensure_memory_safe(row['key'], row['value'])
         if row['expires_at'] is not None and row['expires_at'] <= datetime.now(timezone.utc).timestamp():
             raise StateConflict('这条建议已经过期。')
@@ -615,6 +623,7 @@ class Memory:
                 raise StateConflict('Only a confirmed memory can be corrected')
             if (value.key, value.scope) != (row['key'], row['scope']):
                 raise StateConflict('A correction must preserve the key and scope')
+            retire(db, memory_id)
             updated = self.insert(db, value, 'confirmed', row['source_ticket'], replaced_id=memory_id,
                                   source_batch=row['source_batch'])
             if value.key.startswith('learned_'):
@@ -624,6 +633,8 @@ class Memory:
 
     def delete(self, memory_id: int):
         with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            retire(db, memory_id)
             changed = db.execute("""UPDATE memories
                 SET status='deleted', value='[已逻辑删除]'
                 WHERE id=? AND status IN ('candidate','confirmed','disabled')""",
@@ -646,6 +657,7 @@ class Memory:
             replacement_count = db.execute('SELECT COUNT(*) FROM memories WHERE replaced_id=?', (memory_id,)).fetchone()[0]
             if dependency_count or replacement_count:
                 raise StateConflict(f'无法物理删除：仍有 {dependency_count} 个 Skill 依赖和 {replacement_count} 条替代历史')
+            retire(db, memory_id)
             db.execute('''INSERT INTO memory_deletion_audit(memory_id,key_digest,scope_digest,dependency_count)
                           VALUES (?,?,?,?)''', (memory_id, sha256(row['key'].encode()).hexdigest(),
                                                   sha256(row['scope'].encode()).hexdigest(), dependency_count))

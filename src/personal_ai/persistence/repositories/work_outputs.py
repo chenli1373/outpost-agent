@@ -183,3 +183,52 @@ def drafts(db, owner, *, message=None):
             item['content'] = text
         result.append(item)
     return result
+
+
+def output_events(db, owner, number):
+    """草稿和文件交付只投影来源编号；都不是用户验收。"""
+    if not owner:
+        return
+    scope = '''WITH scope(origin,through) AS (
+        SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM main_work_sources WHERE owner=?)'''
+    messages = '''FROM scope JOIN main_conversation_messages m ON m.session_id=origin AND m.id<=through
+        LEFT JOIN main_work_members w ON w.message=m.id'''
+    visible = '''WHERE coalesce(w.number,0)=? AND NOT EXISTS (
+        SELECT 1 FROM main_work_changes WHERE message=m.id AND owner=?)'''
+    params = owner, owner, number, owner
+    for row in db.execute(f'''{scope} SELECT m.id,m.session_id,m.created_at,d.version {messages}
+        JOIN main_work_drafts d ON d.message=m.id {visible} AND m.source='reply'
+        ORDER BY m.id DESC LIMIT 20''', params):
+        yield dict(message=row['id'], session=row['session_id'], recorded_at=row['created_at'], corrected=False,
+                   kind='对话草稿', day=None, reason=None, statement=f"生成第 {row['version']} 版草稿。")
+    if not db.execute("SELECT 1 FROM sqlite_master WHERE name='runtime_tasks'").fetchone():
+        return
+    # 归档事件可能在下一轮才写入。通过实际写文件的工具调用反查原模型输入，而非按时间猜测。
+    rows = db.execute(f'''{scope} SELECT m.id,m.session_id,l.task,a.id AS artifact,e.id AS archive,e.created_at
+        {messages} JOIN main_work_tasks l ON l.receipt=m.id
+        JOIN runtime_tasks t ON t.id=l.task AND t.session_deleted_at IS NULL
+        JOIN runtime_events u ON u.task_id=l.task AND u.type='user_message'
+            AND json_extract(u.detail,'$.input_id')=l.input_id
+        JOIN runtime_model_calls c ON c.input_event_id=u.id AND c.session_id=u.session_id AND c.task_id=t.id
+        JOIN runtime_tool_calls tool ON tool.model_call_id=c.id AND tool.task_id=t.id AND tool.session_id=c.session_id AND tool.status='ok'
+        JOIN runtime_file_snapshots f ON f.tool_record_id=tool.id
+        JOIN runtime_artifacts a ON a.id=f.artifact_id AND a.task_id=t.id AND a.session_id=c.session_id
+        JOIN runtime_events e ON e.task_id=t.id AND e.type='project_artifact_archived'
+            AND json_extract(e.detail,'$.artifact_id')=a.id
+        {visible} AND m.source='work_receipt' AND a.status IN ('ready','accepted')
+            AND NOT EXISTS (SELECT 1 FROM runtime_events x WHERE x.task_id=t.id AND x.type='material_scope_reset' AND x.id>u.id)
+        ORDER BY e.id DESC,m.id DESC''', params).fetchall()
+    if not rows:
+        return
+    states = deliveries.archive_states(db, list({row['task'] for row in rows}))
+    seen = set()
+    for row in rows:
+        key = row['task'], row['artifact']
+        if key in seen or states.get(key, (None,))[0] not in ('saved', 'separate'):
+            continue
+        seen.add(key)
+        yield dict(message=row['id'], session=row['session_id'], recorded_at=row['created_at'], corrected=False,
+                   task=row['task'], kind='文件交付', day=None, reason=None, archive=row['archive'], artifact=row['artifact'],
+                   statement=f"任务 #{row['task']} 的文件成果 #{row['artifact']} 已归档。")
+        if len(seen) == 20:
+            break

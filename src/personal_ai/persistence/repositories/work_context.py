@@ -10,11 +10,12 @@ import re
 
 from ...domain.conversation_quality import anchors, distinct_history, excerpt, pressure, recent_start, topic_terms
 from ...domain.preference import limits_previous_feedback, one_off_feedback
-from ...domain.work_summary import WorkSummary
+from ...domain.work_summary import WorkSummary, compact_facts
 from ...domain.work_events import events_from_statement, repeated_methods, review_observations
 from ...personalization.privacy import ensure_memory_safe
+from ...personalization.retirement import SourceFilter
 from ..database import StateConflict
-from . import work_dreams, work_items, work_outputs
+from . import work_dreams, work_identity, work_items, work_outputs
 
 
 SCHEMA = work_outputs.SCHEMA + '''
@@ -53,6 +54,36 @@ def classify(role, text):
     return '用户原话'
 
 
+def rebuild_index_page(db, after, *, limit=128):
+    """只核对原消息的类别，不生成工作、授权、选择或模型回执。会话内更正在读取时覆盖。"""
+    policy = SourceFilter.load(db)
+    rows = db.execute(f"""SELECT m.id,m.role,m.content,i.kind,
+        s.work_thread=0 AND p.session_id IS NULL AND x.owner IS NULL
+        AND ((m.role='user' AND m.source='user') OR
+             (m.role='assistant' AND m.source IN ('reply','work_receipt')
+              AND {work_dreams.WORK_EVIDENCE})) AS eligible
+        FROM main_conversation_messages m LEFT JOIN main_conversation_sessions s ON s.id=m.session_id
+        LEFT JOIN proactive_chat_sessions p ON p.session_id=s.id
+        LEFT JOIN main_learning_exclusions x ON x.owner=s.id
+        LEFT JOIN main_work_index i ON i.message=m.id
+        WHERE m.id>? ORDER BY m.id LIMIT ?""", (after, limit))
+    changed, obsolete = [], []
+    count = 0
+    for count, row in enumerate(rows, 1):
+        after = row['id']
+        text = policy.project(after, row['content']) if row['eligible'] else ''
+        if text.strip():
+            kind = classify(row['role'], text)
+            if kind != row['kind']:
+                changed.append((after, kind))
+        elif row['kind'] is not None:
+            obsolete.append((after,))
+    db.executemany('DELETE FROM main_work_index WHERE message=?', obsolete)
+    db.executemany('''INSERT INTO main_work_index(message,kind) VALUES (?,?)
+        ON CONFLICT(message) DO UPDATE SET kind=excluded.kind''', changed)
+    return after if count == limit else None
+
+
 def _terms(text):
     return set(re.findall(r'(?=([\u4e00-\u9fff]{2}))', text)) | set(re.findall('[a-z0-9_]{2,}', text.lower()))
 
@@ -87,7 +118,7 @@ class WorkContext:
             return []
         if item_number is None and not exact and not search:
             item_number = work_items.focus(db, owner)
-        rows = db.execute('''WITH scope(origin,through) AS (
+        rows = db.execute(f'''WITH scope(origin,through) AS (
               SELECT ?,9223372036854775807 UNION ALL SELECT origin,through FROM main_work_sources WHERE owner=?)
             SELECT m.id,m.session_id,m.role,m.source,substr(m.content,coalesce(seg.start,0)+1) AS content,i.kind,c.replacement,q.question,w.number
             FROM scope JOIN main_conversation_messages m ON m.session_id=scope.origin AND m.id<=scope.through
@@ -99,23 +130,27 @@ class WorkContext:
             LEFT JOIN main_question_answers q ON q.answer=m.id
             LEFT JOIN main_work_changes c ON c.owner=? AND c.message=m.id
             WHERE (? IS NULL OR coalesce(w.number,0)=? OR (?=0 AND k.automatic=1)) AND (? IS NULL OR m.id=?) AND m.id<? AND (m.id>? OR m.source='work_receipt')
-              AND m.source NOT IN ('proactive','work_notice') AND (c.replacement IS NULL OR c.replacement!='')
+              AND {work_dreams.WORK_EVIDENCE} AND m.source NOT IN ('proactive','work_notice') AND (c.replacement IS NULL OR c.replacement!='')
             ORDER BY m.id''', (owner, owner, owner, item_number, item_number, item_number, exact, exact, before or 2**63-1, after))
         items = []
         questions = {}
         terms = _terms(query[:200])
         keywords = anchors(query) if not search and not exact else ()
+        policy = SourceFilter.load(db)
         for row in rows:
             if inactive and (row['number'] in inactive.numbers or row['id'] in inactive.messages):
                 continue
-            text = row['replacement'] or row['content']
+            text = policy.project(row['id'], row['replacement'] or row['content'])
+            if not text.strip():
+                continue
             original = text
             text, relevance = excerpt(text, keywords)
             if recall and (not relevance or row['source'] == 'work_receipt'):
                 continue
             if summary is not None and (row['role'] == 'user' or row['replacement']):
                 summary.add(row['id'], original)
-            kind = '用户更正' if row['replacement'] else row['kind'] or classify(row['role'], text)
+            cached = row['kind'] if original == row['content'] else None
+            kind = '用户更正' if row['replacement'] else cached or classify(row['role'], original)
             if row['question'] and not row['replacement']:
                 questions[row['id']] = row['question']
                 kind = '用户回答'
@@ -226,6 +261,8 @@ class WorkContext:
                 WHERE m.session_id=? AND m.id<? AND c.message IS NULL
                 AND l.task IN (SELECT value FROM json_each(?)) GROUP BY l.task ORDER BY l.task LIMIT 32""",
                 (owner, history[-1]['id'], json.dumps(sorted(numbers)))).fetchall()
+            policy = SourceFilter.load(db)
+            rows = [row for row in rows if not policy.isolated_message(row['receipt'])]
             if not rows and not re.search(r'(?<!定时)任务\s*[#＃][1-9]', query):
                 return None
             # 不展开历史结果、路径、任务名称或其他批次；实时详情由 manage_work 复核。
@@ -277,6 +314,21 @@ class WorkContext:
             owner = self._current(db)
             changes = dict(db.execute('SELECT message,replacement FROM main_work_changes WHERE owner=?', (owner,)))
             current = work_items.focus(db, owner)
+            reference = None
+            dispatch = (hints or {}).get('dispatch') or {}
+            if (not current and dispatch.get('origin') == history[-1]['id'] and hints.get('channel') in ('desktop', 'cli')
+                    and not hints.get('named_work') and history[-1]['source'] == 'user'):
+                reference = work_identity.named_discussion(db, owner, history[-1]['id'])
+                if not reference and (discovered := work_identity.discover_discussion(db, owner, history[-1]['id'])):
+                    current = work_identity.adopt_discussion(db, owner, discovered)
+                    reference = (current, discovered['revision'], discovered['first'], discovered['title'])
+                elif not reference:
+                    candidates = work_identity.discussion_candidates(db, owner, history[-1]['id'])
+                    if candidates:
+                        hints['discussion_candidates'] = candidates
+                if reference:
+                    hints['discussion_ref'] = reference
+                    current = reference[0]
             inactive = work_items.InactiveContext() if current else work_items.inactive_context(
                 db, owner, named_task=(hints or {}).get('named_work'))
             # 自动关联只提供接续索引，不等于用户手动切换焦点。保留正常对话的连续性。
@@ -292,8 +344,14 @@ class WorkContext:
             history = [dict(row, content=row['content'][segments[row['id']]:]) if row['id'] in segments else row
                        for row in history]
             recent = [row if row['id'] not in changes else dict(row, content=changes[row['id']], role='user', source='user')
-                      for row in history if members.get(row['id'], 0) == current and row['id'] not in inactive.messages
+                      for row in history if (members.get(row['id'], 0) == current or reference and row['id'] == history[-1]['id'])
+                      and row['id'] not in inactive.messages
                       and changes.get(row['id'], True)]
+            policy = SourceFilter.load(db)
+            history = policy.history(history)
+            recent = policy.history(recent)
+            if not history:
+                return [], []
             if recent:
                 if hints is not None and pressure(recent, lambda text: classify('user', text) == '用户变更', byte_limit):
                     hints['long_work'] = (owner, current)
@@ -307,37 +365,44 @@ class WorkContext:
             if snapshot:
                 recent = [row for row in recent if row['id'] > through or row['source'] == 'work_receipt'
                           or row in recent[-3:]]
-            summary = WorkSummary() if current or len(history) >= 16 else None
+            summary = WorkSummary(retain_all=bool(reference), topic=reference[3] if reference else '') if current or len(history) >= 16 else None
             focused = bool((hints or {}).get('dispatch', {}).get('focused_topic'))
             earlier = self._entries(db, owner, before=history[0]['id'], after=through,
-                                    query=history[-1]['content'], summary=summary, focused=focused, inactive=inactive)
+                                    query=history[-1]['content'], summary=summary, focused=focused, inactive=inactive, item_number=current)
             if snapshot:
                 # 空闲摘要没有保留全部细节，明确的编号或短语按原工作范围回查。
                 if anchors(history[-1]['content']):
                     visible = {row['id'] for row in recent + earlier}
-                    matches = self._entries(db, owner, before=through + 1, query=history[-1]['content'], recall=True)
+                    matches = self._entries(db, owner, before=through + 1, query=history[-1]['content'], recall=True, item_number=current)
                     earlier.extend(item for item in matches if item['id'] not in visible)
                 # 跨批次的简短选择可能指向上一批末尾的方案，整理失败时同样需要这段原话。
                 if through < history[0]['id']:
                     boundary = self._entries(db, owner, exact=through)
                     if boundary and boundary[0]['kind'] == '助手回复':
                         earlier.insert(0, dict(boundary[0], text=boundary[0]['text'][:2000]))
-                earlier.append({'历史工作摘要': snapshot['facts'], '截至消息': through})
+                selected = compact_facts(snapshot['facts'], history[-1]['content'])
+                earlier.append({'历史工作摘要': selected, '截至消息': through})
             # 短对话已完整提供。交接或长对话时，再补充筛选之前提取的重要约束和进度。
             if summary and (earlier or len(recent) > 16):
                 for row in recent[:-1]:
                     if row['role'] == 'user' and row['id'] > through:
                         summary.add(row['id'], row['content'])
                 if facts := summary.rows(include_revoked=True):
+                    if reference:
+                        facts = compact_facts(facts, history[-1]['content'])
                     earlier.append({'当前工作摘要': facts})
             for row in recent:
                 if row['source'] == 'work_receipt' and row['id'] not in changes:
                     row['content'] = _task_info(db, row['id'], row['content'])
-            if not focused:
+            if not focused and not reference:
                 earlier.extend(self._references(db, owner, current))
                 overview = work_items.listing(db, owner, limit=8, explicit_only=True)
+                overview = [dict(item, title=title, note=policy.work_text(db, item['number'], item['note']))
+                            for item in overview if (title := policy.work_text(db, item['number'], item['title']))]
                 if overview:
                     earlier.append({'未完成工作': overview, '当前事项编号': current or None})
+                if (hints or {}).get('discussion_candidates'):
+                    earlier.append({'可继续的讨论候选': (hints or {})['discussion_candidates']})
             return distinct_history(recent, earlier)
 
     def _summary(self, db, owner, number):
@@ -388,8 +453,11 @@ class WorkContext:
             WHERE m.role='user' AND m.source='user' AND coalesce(w.number,0) IN (SELECT value FROM json_each(?))
             AND (c.replacement IS NULL OR c.replacement!='') ORDER BY m.id""",
             (owner, owner, owner, json.dumps([number] if numbers is None else numbers)))
+        policy = SourceFilter.load(db)
         for row in rows:
-            text = row['replacement'] or row['content']
+            text = policy.project(row['id'], row['replacement'] or row['content'])
+            if not text.strip():
+                continue
             try:
                 ensure_memory_safe('work_event', text)
             except StateConflict:
@@ -528,6 +596,7 @@ class WorkContext:
                         yield dict(event, message=row['id'], session=row['session_id'], original_at=row['created_at'],
                                    recorded_at=stamp, corrected=bool(row['replacement']))
                 if not decisions_only and not review:
+                    yield from work_outputs.output_events(db, owner, number)
                     yield from work_outputs.acceptance_events(db, owner, number)
 
             def order(pair):
@@ -556,14 +625,36 @@ class WorkContext:
             stamp = (self.clock().date() - timedelta(days={'昨天': 1, '前天': 2, '今天': 0}[query[:2]])).isoformat()
             query = query[2:].removeprefix('的')
         with self.store.session() as db:
+            db.execute('BEGIN')
             current = self._current(db)
-            options = [dict(row) for row in db.execute('''SELECT s.id,max(m.id) AS last,
-                max(m.created_at) AS updated_at,(SELECT substr(content,1,72) FROM main_conversation_messages
-                WHERE session_id=s.id AND role='user' ORDER BY id LIMIT 1) AS title
+            policy = SourceFilter.load(db)
+            # 游标仍指向实际最后一条消息，不能用匹配到的旧消息代替接续水位。
+            sessions = db.execute("""SELECT s.id,max(m.id) AS last,max(m.created_at) AS updated_at
                 FROM main_conversation_sessions s JOIN main_conversation_messages m ON m.session_id=s.id
                 WHERE s.archived=0 AND s.work_thread=0 AND s.id NOT IN (SELECT session_id FROM proactive_chat_sessions)
-                GROUP BY s.id HAVING max(m.created_at LIKE ? AND instr(lower(m.content),lower(?))>0)
-                ORDER BY last DESC''', (stamp + '%', query))]
+                GROUP BY s.id ORDER BY last DESC""")
+            options = []
+            for session in sessions:
+                rows = db.execute(f"""SELECT m.id,m.role,m.created_at,coalesce(c.replacement,m.content) AS text
+                    FROM main_conversation_messages m LEFT JOIN main_work_changes c
+                    ON c.owner=m.session_id AND c.message=m.id
+                    WHERE m.session_id=? AND m.source IN ('user','reply','work_receipt')
+                    AND {work_dreams.WORK_EVIDENCE} ORDER BY m.id""",
+                    (session['id'],))
+                title = None
+                found = False
+                for row in rows:
+                    text = policy.project(row['id'], row['text'])
+                    if not text.strip():
+                        continue
+                    if title is None and row['role'] == 'user':
+                        title = text[:72]
+                    if row['created_at'].startswith(stamp) and query.lower() in text.lower():
+                        found = True
+                    if title and found:
+                        break
+                if found:
+                    options.append(dict(session, title=title))
             active = next((item for item in options if item['id'] == current), None)
             return {'current': active, 'others': [item for item in options if item != active]}
 

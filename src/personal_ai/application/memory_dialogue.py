@@ -2,9 +2,8 @@
 from datetime import datetime, timedelta, timezone
 import re
 
-from ..domain.preference import history_matches, natural_key, one_off_feedback
+from ..domain.preference import EXPLICIT_MEMORY, history_matches, natural_key, one_off_feedback
 
-_EXPLICIT = re.compile(r'(?:请你?|麻烦你?|能不能|可以)?(?:帮我)?(?:以后|从现在开始)?(?:记住|记一下|记下来)\s*[:：，,]?\s*(.*)')
 _CHANNEL = re.compile(r'^(以后|今后|从现在开始)?(?:只在|仅在|仅限|只对|在)?微信(?:聊天里|聊天中|里面|里|中|端|上|回复时|聊天时|(?=都|只|用|叫我))')
 _PROJECT = re.compile(r'(?:只在|仅在|在|只对|仅对)?(?:这个|当前|本|该)项目(?:里面(?!向)|里|中|下)?')
 _TEMP = re.compile(r'这次|本次|这一轮|临时|这轮|这段对话|本会话|这次会话')
@@ -48,7 +47,7 @@ def validate_memory_quote(original, quote):
     """模型只能去掉请求前缀和句末标点，不能摘掉作用域或期限。"""
     from ..persistence.database import StateConflict
     source = original.strip().rstrip('。！!')
-    match = _EXPLICIT.fullmatch(source)
+    match = EXPLICIT_MEMORY.fullmatch(source)
     content = match[1] if match else source
     if not quote or content.strip() != quote.strip().rstrip('。！!'):
         raise StateConflict('无法核对完整的记忆内容和范围，没有保存。请单独说明要记住的内容。')
@@ -56,7 +55,7 @@ def validate_memory_quote(original, quote):
 
 def remember_request(text, *, project_key=None, now=None):
     text = text.strip().rstrip('。！!')
-    match = _EXPLICIT.fullmatch(text)
+    match = EXPLICIT_MEMORY.fullmatch(text)
     if not match:
         return None
     value = match[1].strip(' \t，,。；;！!')
@@ -93,3 +92,21 @@ def candidates(rows, target, *, browsing=False):
     if target in ('称呼', '昵称', '叫法'):
         return [r for r in rows if re.search(r'称呼|昵称|叫法|叫我|喊我|称我', r['value'])]
     return [r for r in rows if target in r['value'] or target == r['key']]
+
+
+def personal_targets(rows, target):
+    """只为本地预览定位原话。保留所有候选，不按相似度替用户决定删除对象。"""
+    from ..personalization.retirement import fact_signature
+
+    target = target.strip(' ，,。！？!“”「」')
+    target = re.sub(r'(?:这|那)(?:件事|个偏好|条记忆|条记录|个习惯)$', '', target).strip()
+    if not target:
+        return []
+    rows = list(rows)
+    matches = candidates(rows, target)
+    if matches or target.isdecimal():
+        return matches
+    # 允许引文带有完整请求，也允许已能核对的同义表达。不能仅凭一个词推断近义语义。
+    signature = fact_signature(target)
+    return [row for row in rows if (len(row['value']) >= 4 and row['value'] in target)
+            or fact_signature(row['value']) == signature]

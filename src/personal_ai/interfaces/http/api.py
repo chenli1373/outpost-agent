@@ -6,6 +6,7 @@ from copy import copy
 from contextlib import asynccontextmanager, nullcontext, suppress
 from datetime import datetime, timedelta, timezone
 import fcntl
+from functools import partial
 from hashlib import sha256
 from itertools import count
 import json
@@ -86,6 +87,7 @@ from ...application.observation_service import (
 from ...application.intake import scan
 from ...application.discovery import discover, discovery_source, suggestion_detail, snapshot_material, task_prompt, TEMPLATES
 from ...application.work_dreams import consolidate
+from ...application import dream_dialogue, personal_controls
 from ...application.conversation_hardening import (ConversationLedger, ExecutionAdmission, ForegroundExecutionRegistry, make_request,
                                                     resolve_target, normalize_request_id)
 from ...persistence.repositories import work_dreams
@@ -1153,7 +1155,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     proactive = None
     chat_job = None
     foreground_executions = ForegroundExecutionRegistry()
-    dream_job = None
+    dream_job = dream_batch = None
     backup_wake = asyncio.Event()
     replay_monitors: set[asyncio.Task] = set()
     isolated_replays: dict[int, asyncio.Task] = {}
@@ -1815,7 +1817,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             cancel_proactive_chat()
 
     async def schedule():
-        nonlocal evaluation_job, repair_job, extraction_job, proactive, chat_job, dream_job
+        nonlocal evaluation_job, repair_job, extraction_job, proactive, chat_job, dream_job, dream_batch
         loop = asyncio.get_running_loop()
         next_scan = 0
         next_rsi_summary = 0
@@ -1963,7 +1965,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     for number in discovered:
                         desktop_notifications.discovered(number)
                 await asyncio.to_thread(store.archive_large_observation)
-                if (loop.time() >= next_rsi_summary and not pending_replies and not dream_job and not dream_busy()):
+                if (loop.time() >= next_rsi_summary and not pending_replies and not dream_job and not maintenance_busy()):
                     from ...rsi.weekly import prepare_week
                     next_rsi_summary = loop.time() + 60
                     try:
@@ -1989,13 +1991,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if dream_job and dream_job.done():
                     if not dream_job.cancelled() and dream_job.exception():
                         logger.warning('后台工作摘要未更新')
-                    dream_job = None
-                if dream_job and dream_busy():
-                    cancel_dream()
-                if runner and not dream_job and not pending and proactive and not foreground_busy():
+                    dream_job = dream_batch = None
+                # 忙时不再发起整理。已派发的独立无工具调用自行收尾，不让前台等待或重复计费。
+                if runner and not dream_job and not pending and proactive and not dream_busy():
                     batch = work_dreams.next_batch(proactive)
-                    if batch and not dream_busy():
-                        dream_job = asyncio.create_task(consolidate(proactive, batch, resolve_daily_model, dream_busy, context_budget))
+                    if batch:
+                        dream_batch = batch
+                        resolve = partial(resolve_daily_model, session_id=batch['owner'])
+                        dream_job = asyncio.create_task(consolidate(proactive, batch, resolve, dream_busy, context_budget))
                         dream_job.add_done_callback(lambda _: wake.set())
             except OperationalError:
                 logger.warning('工作摘要队列暂不可用')
@@ -2482,7 +2485,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 background_supervisor = BackgroundSupervisor(state_path=state / 'background-workers.json')
             backup_stop = asyncio.Event()
             background_supervisor.register('backup', lambda: automatic_backup.monitor(
-                state, lambda: dream_job is not None or dream_busy(), backup_wake, backup_stop,
+                state, lambda: dream_job is not None or maintenance_busy(), backup_wake, backup_stop,
                 heartbeat=lambda delay: background_supervisor.set_next_check('backup', delay)), heartbeat_timeout=3700)
             background_supervisor.register('memory-maintenance', lambda: memory_maintenance.monitor(
                 memory, lambda: dream_job is not None or dream_busy(), backup_stop,
@@ -2503,7 +2506,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         await calendar_tasks.close()
                     try:
                         if dream_job is not None:
-                            cancel_dream()
+                            cancel_dream(shutdown=True)
                             await asyncio.gather(dream_job, return_exceptions=True)
                         if chat_job is not None:
                             chat_job.cancel()
@@ -6080,16 +6083,23 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             raise StateConflict('主会话只能切换同一端点的模型。请在新任务中使用其他端点。')
         return choice
 
-    def cancel_dream():
+    def cancel_dream(*, shutdown=False):
         if dream_job and not dream_job.done() and not dream_job.cancelling():
-            dream_job.cancel()
+            if shutdown or not work_dreams.still_authorized(proactive, dream_batch):
+                dream_job.cancel()
 
     def dream_busy():
+        # 整理不与前台或可运行的 Worker 争用；历史待确认、暂停与阻塞不占执行槽。
+        return bool(pending_replies or foreground_busy() or chat_job or experience_busy()
+                    or (isinstance(runtime_service, RuntimeService) and runtime_service.runtime.has_running_tasks()))
+
+    def maintenance_busy():
+        # 备份与 RSI 仍须等待未结工作、发现建议处理完毕。
         return bool(foreground_busy() or chat_job or experience_busy() or discovery.pending()
                     or (isinstance(runtime_service, RuntimeService) and runtime_service.runtime.has_active_tasks()))
 
-    def resolve_daily_model():
-        selection = daily_model_choice() if model_catalog else native_selection()
+    def resolve_daily_model(*, session_id=None):
+        selection = daily_model_choice(session_id=session_id) if model_catalog else native_selection()
         return (*frozen_runner(selection), main_conversation_memory_identity(selection))
 
     @app.get('/main-conversation/dreaming/history')
@@ -6273,6 +6283,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         # 共享变更使在途旧生成失效，即使立即重新开启也不复用旧响应。
         proactive.invalidate_generation()
         cancel_proactive_chat()
+        cancel_dream()
         return {'sharing': policy.enabled, 'model': identity, 'memory_identity': memory_identity,
                 'selected_only': policy.selected_only, 'companion_ids': policy.companion_ids}
 
@@ -6336,7 +6347,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if main_reply_lock.locked():
             raise StateConflict('请等当前聊天回复结束后重试')
         async with main_reply_lock:
-            cancel_dream()
             selection = None
             changed = False
             if action == 'open' and model_catalog is not None:
@@ -6352,6 +6362,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     model_choice(selection['alias'])
             try:
                 proactive.change_session(action, session_id, selection=selection)
+                cancel_dream()
             except KeyError as error:
                 raise HTTPException(404, '主会话不存在') from error
             cancel_proactive_chat()
@@ -6387,6 +6398,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if request.action == 'rename' and not request.title:
             raise HTTPException(422, '会话名称不能为空')
         proactive.manage_main_session(session_id, request.action, request.title)
+        cancel_dream()
         return {'updated': True, 'action': request.action, 'session_id': session_id}
 
     @app.delete('/main-conversation')
@@ -6864,7 +6876,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         async with foreground_reply(proactive=is_proactive_request):
             if bound_owner is not None and session_id is None and proactive.active_session_id() != bound_owner:
                 raise StateConflict('排队时总会话已切换，请在原会话重新发送。')
-            cancel_dream()
             is_proactive = proactive_session_id is not None or (wechat_generation is not None and session_id is None)
             if wechat_generation is not None:
                 validate_share()
@@ -6873,6 +6884,18 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             interrupt_automatic_chat()
             if card and proactive.active_session_id() != bound_owner:
                 raise StateConflict('请在原总会话核对任务。')
+            if (request.entry == 'desktop' and not is_proactive and wechat_generation is None and session_id is None
+                    and not (card or request.skill_version or request.images or request.draft_base or request.answer_to)
+                    and (action := personal_controls.confirmation(request.prompt) or dream_dialogue.confirmation(request.prompt))):
+                if action in personal_controls.CONTROLS:
+                    receipt = personal_controls.confirm(proactive, memory, bound_owner, action, request.prompt)
+                else:
+                    _, model, identity = resolve_daily_model(session_id=bound_owner)
+                    receipt = dream_dialogue.confirm(proactive, bound_owner, action, model, identity, request.prompt)
+                cancel_dream()
+                wake.set()
+                return dict(message_id=receipt['reply_message_id'], **reply_history(bound_owner),
+                            conversation_space='main', session_kind='main_conversation')
             if request.skill_version or (card and 'base' in card):
                 # Explicit user actions share the same Main admission, receipt and worker dispatch.
                 edit = selected = None
@@ -7000,7 +7023,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             origin = proactive.user_activity(
                 content=content, proactive_session=is_proactive, image_count=len(request.images),
                 create_proactive_session=wechat_generation is not None and is_proactive, session_id=session_id,
-                answer_to=request.answer_to)
+                answer_to=request.answer_to,
+                # 桌面模型可能把本轮识别为设置控制。普通工作在回复入库时一起唤醒整理。
+                defer_dream=request.entry == 'desktop' and not is_proactive and session_id is None)
             # 有明确时间的安排必须先进入定时协议，不能被“写作/执行任务”的普通
             # delegate_work 提案抢走；解析仍在统一 calendar_offer 中完成，不增加旁路。
             explicit_schedule = (not is_proactive and not request.images and not request.draft_base
@@ -7290,7 +7315,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             selected_runner = runner
         if selected_runner is None:
             raise StateConflict('尚未配置聊天模型')
-        history = proactive.messages(limit=24, session_id=owner, display=True, include_notices=False)
+        history = proactive.prediction_context(owner)
         context = []
         for item in history:
             role = '用户' if item.get('role') == 'user' else '助手'
@@ -7335,6 +7360,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                  getattr(isolated, 'model', None), request.space, owner)
                 raise HTTPException(502, '预测运行失败，请稍后重试',
                                     headers={'X-Outpost-Error': 'prediction-unexpected'}) from error
+        # 预测期间可能已更正、删除来源或关闭会话，不能再展示旧建议。
+        if proactive.prediction_context(owner) != history:
+            return {'prediction': '', 'draft_revision': request.draft_revision,
+                    'request_id': uuid4().hex, 'model': selected_runner.model}
         prediction = (result.text or '').strip().replace('\r', ' ').replace('\n', ' ')
         if prediction.startswith(request.draft):
             prediction = prediction[len(request.draft):].lstrip()
@@ -8649,7 +8678,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.post('/memories/{memory_id}/personal-removal')
     async def remove_personal_memory(memory_id: int, request: PersonalRemoval):
-        return memory.personal_removal(memory_id, confirmation=request.revision, all_versions=request.all_versions)
+        result = memory.personal_removal(memory_id, confirmation=request.revision, all_versions=request.all_versions)
+        cancel_dream()
+        return result
 
     @app.post('/memories')
     async def remember(value: MemoryValue):
@@ -8662,7 +8693,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.put('/memories/{memory_id}')
     async def correct(memory_id: int, value: MemoryValue):
-        return {'id': memory.correct(memory_id, value)}
+        number = memory.correct(memory_id, value)
+        cancel_dream()
+        return {'id': number}
 
     @app.post('/memories/{memory_id}/dismiss')
     async def dismiss_suggestion(memory_id: int):
@@ -8677,11 +8710,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.post('/memories/{memory_id}/delete')
     async def delete_memory(memory_id: int):
         memory.delete(memory_id)
+        cancel_dream()
         return {'id': memory_id, 'status': 'deleted', 'mode': 'logical'}
 
     @app.delete('/memories/{memory_id}')
     async def purge_memory(memory_id: int, request: MemoryPurge):
-        return memory.purge(memory_id, request.confirmation)
+        result = memory.purge(memory_id, request.confirmation)
+        cancel_dream()
+        return result
 
     @app.post('/evaluations', status_code=202)
     async def evaluate(trial: BaselineTrial, inbox: Inbox):

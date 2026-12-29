@@ -1,8 +1,11 @@
 """本机总会话的工作身份。焦点与历史快照仍按会话管理，不从标题推断同一工作。"""
 import json
+import re
 
-from ...domain.work_dialogue import names_discussion, numbered_choice, selected_title, standing_statements, title_key
+from ...domain.work_dialogue import names_discussion, numbered_choice, repeated_declaration, selected_title, standing_statements, title_key
 from ...personalization.privacy import contains_credential
+from ...personalization.retirement import RestoreBoundary, SourceFilter
+from ..database import StateConflict
 from . import work_dreams, work_items
 
 
@@ -39,20 +42,25 @@ def _create(db, owner, title, *, discussion):
 
 def _by_evidence(db, owner, before, quotes):
     # 只接受同会话中未被更正的唯一原文归属。重复短语、多工作引用不自动合并。
+    if not quotes:
+        return None
+    policy = SourceFilter.load(db)
     found = set()
     for quote in quotes:
         if len(quote.strip()) < 4:
             continue
-        rows = db.execute('''SELECT DISTINCT i.number FROM main_conversation_messages m
+        rows = db.execute(f'''SELECT i.number,m.id,m.content FROM main_conversation_messages m
             JOIN main_work_members w ON w.message=m.id
             JOIN main_work_items i ON i.owner=m.session_id AND i.number=w.number
-            WHERE m.session_id=? AND m.id<? AND m.source IN ('user','reply') AND instr(m.content,?)>0
+            WHERE m.session_id=? AND m.id<? AND m.source IN ('user','reply') AND instr(m.content,?)>0 AND {work_dreams.WORK_EVIDENCE}
             AND i.state IN ('讨论中','进行中','当前') AND NOT EXISTS (
                 SELECT 1 FROM main_work_changes c WHERE c.owner=m.session_id AND c.message=m.id)
-            LIMIT 2''', (owner, before, quote))
-        found.update(row[0] for row in rows)
-        if len(found) > 1:
-            return None
+            ''', (owner, before, quote))
+        for row in rows:
+            if quote in policy.project(row['id'], row['content']):
+                found.add(row['number'])
+                if len(found) > 1:
+                    return None
     number = next(iter(found), None)
     if number is not None and number in work_items.inactive_context(db, owner).numbers:
         # 引用旧要求并不等于续办。显式关联同一任务时由 bind 优先使用原身份。
@@ -85,6 +93,17 @@ def discussion_choice(history, visible, offered):
         return dict(proposal=sources[0], **offered.model_dump())
 
 
+def discussion_start(history, visible):
+    if len(history) < 3:
+        return None
+    question, answer, current = history[-3:]
+    if question['source'] != 'user' or answer['source'] != 'reply':
+        return None
+    prompt, reply = visible.get(question['id']), visible.get(answer['id'])
+    if prompt and reply and (topic := repeated_declaration(prompt, reply, current['content'])):
+        return dict(title=topic, proposal=answer['id'], preceding=(question['id'], prompt, reply))
+
+
 def _previous_pair(db, owner, origin, title, choice):
     """首次普通问答到下一轮才明确属于工作时，核对完整原文、主题及相邻关系。"""
     question, prompt, answer = choice['preceding']
@@ -94,6 +113,8 @@ def _previous_pair(db, owner, origin, title, choice):
     rows = db.execute("""SELECT m.id,m.source,m.content,
         EXISTS (SELECT 1 FROM main_work_changes WHERE owner=m.session_id AND message=m.id)
         OR EXISTS (SELECT 1 FROM main_work_members WHERE message=m.id)
+        OR EXISTS (SELECT 1 FROM main_work_drafts WHERE message=m.id)
+        OR EXISTS (SELECT 1 FROM main_work_segments WHERE message=m.id)
         OR EXISTS (SELECT 1 FROM work_dispatch_operations WHERE origin=m.id OR receipt=m.id)
         FROM main_conversation_messages m WHERE m.session_id=? AND m.id>=? AND m.id<?
         ORDER BY m.id LIMIT 3""", (owner, question, origin)).fetchall()
@@ -102,7 +123,118 @@ def _previous_pair(db, owner, origin, title, choice):
     return [question, choice['proposal']]
 
 
-def bind(db, owner, origin, reply, title, quotes, *, task=None, batch=False, choice=None, link=None):
+def named_discussion(db, owner, origin):
+    """当前用户点名且首条用户原文可核实的唯一讨论，不用模型生成的相似标题猜归属。"""
+    if not owner or work_dreams.excluded(db, owner) or work_items.focus(db, owner):
+        return None
+    message = db.execute("""SELECT content FROM main_conversation_messages m WHERE id=? AND session_id=?
+        AND source='user' AND role='user' AND NOT EXISTS (
+            SELECT 1 FROM main_work_changes WHERE owner=m.session_id AND message=m.id)""", (origin, owner)).fetchone()
+    if not message or len(message[0]) > 2000 or contains_credential(message[0]):
+        return None
+    policy = SourceFilter.load(db)
+    query = title_key(policy.project(origin, message[0]))
+    if not query or re.search(r'另[一外]|新开|新建|再办|再来一|换个|不要再|不是|无关|同名|比如|假设', query):
+        return None
+    matches = []
+    for row in db.execute("""SELECT i.title,i.number,i.state,k.revision,k.automatic,i.origin
+            FROM main_work_items i JOIN work_identities k ON k.origin=i.origin AND k.number=i.number
+            WHERE i.owner=?""", (owner,)):
+        topic = title_key(row['title'])
+        if len(topic) >= 4 and topic in query:
+            matches.append((row, topic))
+    if len(matches) != 1:
+        return None
+    row, topic = matches[0]
+    if row['state'] != '讨论中' or not row['automatic']:
+        return None
+    source_owner = row['origin']
+    if source_owner != owner:
+        linked = db.execute('SELECT origin,through FROM main_work_sources WHERE owner=? AND origin=?',
+                            (owner, source_owner)).fetchone()
+        if not linked:
+            return None
+        source_owner = linked['origin']
+    if not policy.work_text(db, row['number'], row['title']):
+        return None
+    source = db.execute("""SELECT m.id,m.content FROM main_work_members w
+        JOIN main_conversation_messages m ON m.id=w.message
+        WHERE w.number=? AND m.session_id=? AND m.source='user' AND m.id<? ORDER BY m.id LIMIT 1""",
+        (row['number'], source_owner, origin)).fetchone()
+    if not source or db.execute('''SELECT 1 FROM main_work_changes WHERE owner=? AND message=?
+            UNION ALL SELECT 1 FROM main_work_segments WHERE message=?''', (owner, source[0], source[0])).fetchone():
+        return None
+    if topic in title_key(policy.project(source[0], source[1])):
+        return row['number'], row['revision'], source[0], row['title']
+
+
+def discover_discussion(db, owner, origin):
+    """在新总会话中按明确的“继续/恢复 + 主题”发现唯一未派发讨论。
+
+    只返回唯一、未撤销的原工作；不会按相似标题挑选，也不会把普通提及自动变成工作焦点。
+    """
+    message = db.execute("""SELECT content FROM main_conversation_messages
+        WHERE id=? AND session_id=? AND role='user' AND source='user'""", (origin, owner)).fetchone()
+    if not message or not re.search(r'继续|接着|恢复|上次', message[0]):
+        return None
+    query = title_key(message[0])
+    policy = SourceFilter.load(db)
+    found = []
+    for row in db.execute("""SELECT i.owner,i.number,i.title,i.state,i.revision,i.origin,
+                                  max(m.id) AS through,min(m.id) AS first
+            FROM main_work_items i JOIN main_work_members w ON w.number=i.number
+            JOIN main_conversation_messages m ON m.id=w.message AND m.session_id=i.owner
+            JOIN main_conversation_sessions s ON s.id=i.owner AND s.archived=0 AND s.work_thread=0
+            JOIN work_identities k ON k.origin=i.origin AND k.number=i.number AND k.automatic=1
+            WHERE i.owner!=? AND i.state='讨论中' AND i.origin=i.owner
+              AND NOT EXISTS (SELECT 1 FROM main_work_changes c WHERE c.owner=i.owner AND c.message=m.id)
+            GROUP BY i.owner,i.number""", (owner,)):
+        title = policy.project(row['first'], row['title'])
+        if title and len(title_key(title)) >= 4 and title_key(title) in query:
+            found.append((row, title))
+    if len(found) != 1:
+        return None
+    row, title = found[0]
+    if policy.isolated_message(row['first']) or policy.work_text(db, row['number'], title) == '':
+        return None
+    return dict(row) | {'title': title}
+
+
+def discussion_candidates(db, owner, origin):
+    """为无主题或多主题的“继续”只返回少量可选标题，不预选任何工作。"""
+    message = db.execute("SELECT content FROM main_conversation_messages WHERE id=? AND session_id=? AND role='user'",
+                         (origin, owner)).fetchone()
+    if not message or not re.search(r'继续|接着|恢复|上次', message[0]):
+        return []
+    policy = SourceFilter.load(db)
+    result = []
+    for row in db.execute("""SELECT i.owner,i.number,i.title,i.revision,min(m.id) AS first,max(m.id) AS through
+            FROM main_work_items i JOIN main_work_members w ON w.number=i.number
+            JOIN main_conversation_messages m ON m.id=w.message AND m.session_id=i.owner
+            JOIN main_conversation_sessions s ON s.id=i.owner AND s.archived=0 AND s.work_thread=0
+            JOIN work_identities k ON k.origin=i.origin AND k.number=i.number AND k.automatic=1
+            WHERE i.owner!=? AND i.state='讨论中' AND i.origin=i.owner
+            GROUP BY i.owner,i.number ORDER BY through DESC LIMIT 12""", (owner,)):
+        title = policy.project(row['first'], row['title'])
+        if title and not policy.isolated_message(row['first']):
+            result.append({'标题': title, '来源会话': row['owner'], '最后消息': row['through']})
+    return result
+
+
+def adopt_discussion(db, owner, source):
+    """把唯一发现的讨论建立为当前会话的冻结来源链接，不复制其他工作或正文。"""
+    if db.execute('SELECT 1 FROM main_work_items WHERE owner=? AND number=?',
+                  (owner, source['number'])).fetchone():
+        return source['number']
+    db.execute('''INSERT INTO main_work_items(owner,number,title,state,note,revision,origin)
+                  VALUES (?,?,?,?,?,?,?)''',
+               (owner, source['number'], source['title'], '讨论中', '', source['revision'], source['origin']))
+    db.execute('INSERT OR REPLACE INTO main_work_sources(owner,origin,through) VALUES (?,?,?)',
+               (owner, source['owner'], source['through']))
+    return source['number']
+
+
+def bind(db, owner, origin, reply, title, quotes, *, task=None, batch=False, choice=None, link=None, reference=None, start=None):
     if work_dreams.excluded(db, owner):
         return
     if not db.execute('''SELECT 1 FROM main_conversation_sessions s
@@ -112,7 +244,15 @@ def bind(db, owner, origin, reply, title, quotes, *, task=None, batch=False, cho
         AND NOT EXISTS (SELECT 1 FROM proactive_chat_sessions p WHERE p.session_id=s.id)''',
         (owner, origin, reply)).fetchone():
         return
+    if reference and (task is not None or named_discussion(db, owner, origin) != reference):
+        raise StateConflict('这项讨论的来源或归属已变化，请重新核对。')
     preceding = _previous_pair(db, owner, origin, title, choice) if choice and 'preceding' in choice else []
+    if start and not reference and task is None:
+        pair = _previous_pair(db, owner, origin, start['title'], start)
+        if pair:
+            preceding, title = pair, start['title']
+        elif not title:
+            return
     if choice:
         choice = {key: value for key, value in choice.items() if key != 'preceding'}
     # 显式焦点已在写消息时绑定；同一回执的重放不增加版本。
@@ -120,7 +260,7 @@ def bind(db, owner, origin, reply, title, quotes, *, task=None, batch=False, cho
         if choice:
             _connect_choice(db, owner, origin, **choice)
         return
-    number = None
+    number = reference[0] if reference else None
     if task is not None:
         previous = db.execute('''SELECT w.number FROM main_work_tasks l JOIN main_work_members w ON w.message=l.receipt
             JOIN main_conversation_messages m ON m.id=l.receipt
@@ -250,7 +390,8 @@ def local_tasks(db, owner, *, task=None):
         return {}
     rows = db.execute(_LOCAL_TASKS + (' AND d.task=?' if task is not None else ''),
                       (task,) if task is not None else ())
-    return {row['task']: dict(row) for row in rows}
+    isolated = set(RestoreBoundary.load(db).works)
+    return {row['task']: dict(row) for row in rows if row['number'] not in isolated}
 
 
 def linked_receipts(db, owner, task):
@@ -287,9 +428,11 @@ def standing_context(db, owner, origin, query):
           AND NOT EXISTS (SELECT 1 FROM main_work_segments s WHERE s.message=m.id)
         ORDER BY m.id DESC""", (owner, origin))
     matches = {}
+    policy = SourceFilter.load(db)
     for row in candidates:
-        if (not contains_credential(row['content']) and names_discussion(query, row['title'], row['content'])
-                and (parts := list(standing_statements(row['content'])))):
+        content = policy.project(row['id'], row['content'])
+        if (not contains_credential(row['content']) and names_discussion(query, row['title'], content)
+                and (parts := list(standing_statements(content)))):
             matches.setdefault(row['number'], []).append((row['id'], parts))
     if len(matches) != 1:
         return []
@@ -314,7 +457,7 @@ def requirement_context(db, owner, task):
         SELECT json_extract(detail,'$.input_id') AS input_id,
                json_extract(detail,'$.task_revision') AS revision
         FROM runtime_events WHERE task_id=? AND type='user_message')
-        SELECT o.receipt, o.proposal, u.content, u.session_id,
+        SELECT o.receipt, o.proposal, u.id origin, u.content, u.session_id,
                coalesce(v.revision,q.task_revision) AS revision,
                CASE WHEN q.status='queued' THEN '已排队'
                     WHEN EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='input_superseded'
@@ -334,12 +477,15 @@ def requirement_context(db, owner, task):
         return None
     changes = []
     remaining = 3600
+    policy = SourceFilter.load(db)
     for row in rows:
         proposal = json.loads(row['proposal'])
         parts = [proposal[key] for key in ('shared_prefix', 'fragment', 'shared_suffix') if proposal.get(key)]
         if not parts or any(part not in row['content'] for part in parts):
             break
-        text = '\n'.join(parts)
+        text = policy.project(row['origin'], '\n'.join(parts))
+        if not text.strip():
+            break
         remaining -= len(text.encode())
         if remaining < 0 or contains_credential(text):
             break

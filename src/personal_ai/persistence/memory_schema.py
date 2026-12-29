@@ -42,7 +42,11 @@ _ADDITIONS = {
     # Keep unknown dates unknown for memories created before timestamps were recorded.
     'recorded_at': 'ALTER TABLE memories ADD COLUMN recorded_at INTEGER',
 }
-_CHECKSUMS = tuple(sha256(sql.encode()).hexdigest() for sql in (_BASELINE, *_ADDITIONS.values()))
+_EXCLUSIONS = """CREATE TABLE IF NOT EXISTS memory_source_exclusions (
+    memory_id INTEGER PRIMARY KEY, signature TEXT NOT NULL, through INTEGER NOT NULL CHECK(through>=0),
+    ticket_through INTEGER NOT NULL CHECK(ticket_through>=0)
+)"""
+_CHECKSUMS = tuple(sha256(sql.encode()).hexdigest() for sql in (_BASELINE, *_ADDITIONS.values(), _EXCLUSIONS))
 
 
 def memory_version(db):
@@ -75,6 +79,9 @@ def verify_memory_schema(db, version):
     indexes = {row['name'] for row in db.execute('PRAGMA index_list(memories)') if row['unique'] and row['partial']}
     objects = {(row['type'], row['name']) for row in db.execute(
         "SELECT type,name FROM sqlite_schema WHERE tbl_name IN ('memories', 'memory_deletion_audit')")}
+    if version >= 4 and {row['name'] for row in db.execute('PRAGMA table_info(memory_source_exclusions)')} != {
+            'memory_id', 'signature', 'through', 'ticket_through'}:
+        raise StateConflict('记忆来源排除记录与版本不匹配。请保留原件并检查备份。')
     if (not expected <= columns.keys()
             or any(columns.get(name) != 'INTEGER' for name in list(_ADDITIONS)[:version - 1])
             or not {'active_memory_key', 'ticket_memory_candidate_undeleted'} <= indexes
@@ -103,6 +110,9 @@ def initialize_memory_schema(db):
         if number == 1:
             adopted = bool(columns)
             _apply_baseline(db)
+        elif number == 4:
+            adopted = bool(db.execute('PRAGMA table_info(memory_source_exclusions)').fetchone())
+            db.execute(_EXCLUSIONS)
         else:
             name = list(_ADDITIONS)[number - 2]
             adopted = name in columns

@@ -9,6 +9,7 @@ import time
 from datetime import time as clock_time
 
 from ...config import settings
+from ...personalization.retirement import SourceFilter
 
 from ..database import StateConflict
 from .. import chat_schema
@@ -189,6 +190,8 @@ class ProactiveChatRecords(WorkContext):
                 pause_reason=CASE WHEN unanswered_count>=2 THEN 'unanswered' ELSE 'manual' END
                 WHERE pause_reason='none' AND (paused=1 OR unanswered_count>=2)""")
 
+            if upgrade:
+                work_dreams.upgrade(db)
             chat_schema.finish_upgrade(db, upgrade)
             work_notices.install(db)
             db.execute("""CREATE TABLE IF NOT EXISTS work_receipt_queue (
@@ -567,7 +570,7 @@ class ProactiveChatRecords(WorkContext):
             db.execute('UPDATE proactive_chat_state SET activity_revision=activity_revision+1 WHERE id=1')
 
     def user_activity(self, *, now=None, content=None, proactive_only=False, proactive_session=False, image_count=0,
-                      create_proactive_session=False, session_id=None, answer_to=None):
+                      create_proactive_session=False, session_id=None, answer_to=None, defer_dream=False):
         now = now or self.clock()
         if isinstance(now, str):
             now = datetime.fromisoformat(now)
@@ -594,7 +597,7 @@ class ProactiveChatRecords(WorkContext):
                     self._proactive_session(db, create=True)
                 message = self._append_message(db, 'user', 'user', content, now.isoformat(),
                                                proactive_session=proactive_session, image_count=image_count,
-                                               session_id=session_id)
+                                               session_id=session_id, defer_dream=defer_dream)
                 if answer_to is not None and not proactive_session:
                     db.execute('INSERT INTO main_question_answers VALUES (?,?)', (message, answer_to))
                 return message
@@ -755,7 +758,7 @@ class ProactiveChatRecords(WorkContext):
     @staticmethod
     def _proactive_handoff_summary(db, session_id):
         # 摘要不携带记忆授权。只纳入用户原话和可证明未使用记忆的助手回复。
-        rows = db.execute('''SELECT m.role,m.content FROM (
+        rows = db.execute('''SELECT m.id,m.role,m.content FROM (
                 SELECT id,role,source,content FROM main_conversation_messages
                 WHERE session_id=? ORDER BY id DESC LIMIT 12) m
             LEFT JOIN main_conversation_memory_recall r ON r.message=m.id
@@ -764,7 +767,7 @@ class ProactiveChatRecords(WorkContext):
                    (m.role='assistant' AND m.source IN ('reply','proactive') AND r.memory_ids='[]'
                     AND json_valid(r.diagnostics) AND json_extract(r.diagnostics,'$.history_memory_ids') IS NULL))
             ORDER BY m.id DESC''', (session_id, session_id)).fetchall()
-        rows = list(reversed(rows))
+        rows = SourceFilter.load(db).history(list(reversed(rows)))
         if not rows:
             return ''
         lines = ['上一段主动聊天的接续资料：']
@@ -798,7 +801,8 @@ class ProactiveChatRecords(WorkContext):
             FROM proactive_chat_sessions p WHERE p.session_id=?''', (session_id,)).fetchone()
         if row is None:
             raise KeyError(session_id)
-        return dict(row)
+        summary = ProactiveChatRecords._proactive_handoff_summary(db, row['parent_session_id']) if row['parent_session_id'] else ''
+        return dict(row, handoff_summary=summary)
 
     def proactive_history(self, session_id):
         return self.messages(session_id=session_id, proactive_session=True)
@@ -827,13 +831,23 @@ class ProactiveChatRecords(WorkContext):
                           (through, session_id, through, session_id)).rowcount != 1:
                 raise KeyError(through)
 
-    def record_control_history(self, prompt, result, *, session_id=None, proactive_session=False, now=None, dispatch=None):
+    @staticmethod
+    def local_control_pair(db, origin, receipt, prompt, text):
+        """原文和确认预览仅供界面回查，不成为新的工作证据或模型输入。"""
+        db.executemany('INSERT INTO local_reply_receipts(message,content) VALUES (?,?)',
+                       ((origin, prompt), (receipt, text)))
+        db.execute("UPDATE main_conversation_messages SET content='' WHERE id IN (?,?)", (origin, receipt))
+        db.execute('DELETE FROM main_work_members WHERE message IN (?,?)', (origin, receipt))
+        db.execute('DELETE FROM main_work_index WHERE message IN (?,?)', (origin, receipt))
+
+    def record_control_history(self, prompt, result, *, session_id=None, proactive_session=False, now=None, dispatch=None, db=None):
         """将控制回执写入原会话，不为主动消息建立工作索引。"""
         now = now or self.clock()
         if isinstance(now, str):
             now = datetime.fromisoformat(now)
-        with self.store.session() as db:
-            db.execute('BEGIN IMMEDIATE')
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            if not db.in_transaction:
+                db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
             owner = session_id or (self._proactive_session(db) if proactive_session else self._active_session(db))
             if proactive_session and owner != self._proactive_session(db):
@@ -878,7 +892,7 @@ class ProactiveChatRecords(WorkContext):
             return reply_id
 
     def _append_message(self, db, role, source, content, now, *, proactive_session=False, image_count=0,
-                        session_id=None):
+                        session_id=None, defer_dream=False):
         local_chat = session_id is None and not proactive_session
         if session_id is not None:
             self.require_main_session(session_id, db=db, allow_work=True)
@@ -890,11 +904,14 @@ class ProactiveChatRecords(WorkContext):
             WHERE id=1 RETURNING last_message_id''').fetchone()[0]
         db.execute('''INSERT INTO main_conversation_messages(id,role,source,content,created_at,session_id,image_count)
             VALUES (?,?,?,?,?,?,?)''', (message_id, role, source, content, now, session_id, image_count))
-        if not proactive_session and source != 'work_notice':
-            db.execute('INSERT INTO main_work_index VALUES (?,?)', (message_id, classify(role, content)))
+        if not proactive_session and source != 'work_notice' and content.strip():
+            db.execute('''INSERT INTO main_work_index SELECT ?,? FROM main_conversation_sessions s
+                WHERE s.id=? AND s.work_thread=0 AND NOT EXISTS (SELECT 1 FROM main_learning_exclusions WHERE owner=s.id)''',
+                (message_id, classify(role, content), session_id))
         if local_chat and (number := work_items.focus(db, session_id)):
             db.execute('INSERT INTO main_work_members VALUES (?,?)', (message_id, number))
-            work_dreams.touch(db, session_id, number)
+            if not defer_dream:
+                work_dreams.touch(db, session_id, number)
         return message_id
 
     def _ready(self, row, now, count):
@@ -1082,7 +1099,7 @@ class ProactiveChatRecords(WorkContext):
                     diagnostics['history_count'] = len(inherited)
                 return dict(row) | {'memory_ids': json.loads(row['memory_ids']), 'diagnostics': diagnostics}
 
-    def complete(self, generation, text, *, check_memory=None, recall=None, proactive_session=False, session_id=None, draft_base=None, work_request=None, new_draft=False, direct_work=False, discussion=None):
+    def complete(self, generation, text, *, check_memory=None, recall=None, proactive_session=False, session_id=None, draft_base=None, work_request=None, new_draft=False, direct_work=False, discussion=None, on_reply=None):
         completed_at = self.clock()
         now = completed_at.isoformat()
         with self.store.session() as db:
@@ -1108,7 +1125,12 @@ class ProactiveChatRecords(WorkContext):
                 text = '正在创建工作任务…'
             source = row['source']
             message_id = self._append_message(db, 'assistant', source, text, now,
-                                              proactive_session=proactive_session or source == 'proactive', session_id=session_id)
+                                              proactive_session=proactive_session or source == 'proactive',
+                                              session_id=row['main_session_id'] if on_reply else session_id)
+            if on_reply is not None:
+                if companion or session_id is not None or work_request or new_draft or draft_base:
+                    raise StateConflict('请在本机总会话单独提交控制请求。')
+                on_reply(db, row['main_session_id'], message_id)
             if discussion:
                 if companion or session_id is not None or work_request or new_draft or draft_base:
                     raise StateConflict('只能关联本机总会话的讨论。')
@@ -1129,6 +1151,10 @@ class ProactiveChatRecords(WorkContext):
                     VALUES (?,?,?,?,?,?)''', (message_id, recall['available'], recall['selected'],
                                            json.dumps(recall['memory_ids']), recall['estimated_tokens'],
                                            json.dumps(recall.get('diagnostics', {}))))
+                # 与空闲重建共用同一准入条件；召回依赖在消息写入后才落库。
+                db.execute(f"""DELETE FROM main_work_index WHERE message IN (
+                    SELECT m.id FROM main_conversation_messages m WHERE m.id=?
+                    AND NOT {work_dreams.WORK_EVIDENCE})""", (message_id,))
             if source == 'reply' and not proactive_session and work_request is None:
                 owner = session_id or self._current(db)
                 if draft_base:
@@ -1679,9 +1705,27 @@ class ProactiveChatRecords(WorkContext):
 
     def message(self, message_id):
         with self.store.session() as db:
-            row = db.execute('''SELECT id,role,source,content,created_at,image_count FROM main_conversation_messages
-                WHERE id=? AND session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)''', (message_id,)).fetchone()
+            row = db.execute('''SELECT m.id,m.role,m.source,coalesce(l.content,m.content) AS content,m.created_at,m.image_count
+                FROM main_conversation_messages m LEFT JOIN local_reply_receipts l ON l.message=m.id
+                WHERE m.id=? AND m.session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)''', (message_id,)).fetchone()
             return dict(row) if row is not None else None
+
+    def prediction_context(self, owner):
+        """输入补全不继承记忆授权、工作交接或本机回执。返回可在调用后复核的快照。"""
+        if not owner:
+            return []
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            rows = db.execute(f"""SELECT m.id,m.role,coalesce(c.replacement,m.content) AS content
+                FROM (SELECT id,session_id,source,role,content FROM main_conversation_messages
+                      WHERE session_id=? AND source!='work_notice' ORDER BY id DESC LIMIT 24) m
+                JOIN main_conversation_sessions s ON s.id=m.session_id AND s.archived=0
+                LEFT JOIN main_work_changes c ON c.owner=m.session_id AND c.message=m.id
+                WHERE m.source IN ('user','reply') AND {work_dreams.WORK_EVIDENCE}
+                  AND NOT EXISTS (SELECT 1 FROM local_reply_receipts WHERE message=m.id)
+                  AND NOT EXISTS (SELECT 1 FROM proactive_chat_sessions WHERE session_id=m.session_id)
+                  AND coalesce(c.replacement,'x')!='' ORDER BY m.id""", (owner,))
+            return SourceFilter.load(db).history([dict(row) for row in rows])[-12:]
 
     def messages(self, *, limit=None, before_id=None, session_id=None, proactive_session=False, display=False, include_notices=True, structured=False):
         """Return visible conversation messages, optionally paging backwards by message id.
@@ -1703,6 +1747,8 @@ class ProactiveChatRecords(WorkContext):
             visible = f"""SELECT id,role,source,{content} AS content,created_at,image_count FROM main_conversation_messages
                 WHERE session_id=coalesce(?,(SELECT session_id FROM proactive_chat_state WHERE id=1))"""
             params = [session_id]
+            if not display:
+                visible += " AND (content!='' OR NOT EXISTS (SELECT 1 FROM local_reply_receipts WHERE message=main_conversation_messages.id))"
             if before_id is not None:
                 visible += ' AND id<?'
                 params.append(before_id)
