@@ -1299,7 +1299,8 @@ class ProactiveChatRecords(WorkContext):
     def memory_usage_explanation(self, memory_id: int, *, limit=20):
         """返回不含记忆正文的召回解释，供管理界面说明使用/过滤原因。"""
         with self.store.session() as db:
-            rows = db.execute("""SELECT m.id,m.created_at,m.source,m.proactive_session_id,
+            rows = db.execute("""SELECT m.id,m.created_at,m.source,
+                    EXISTS(SELECT 1 FROM proactive_chat_sessions p WHERE p.session_id=m.session_id) AS companion,
                     r.memory_ids,r.available,r.selected,r.estimated_tokens,r.diagnostics
                 FROM main_conversation_messages m JOIN main_conversation_memory_recall r ON r.message=m.id
                 WHERE m.role='assistant' ORDER BY m.id DESC LIMIT ?""", (max(1, min(limit, 100)),)).fetchall()
@@ -1312,8 +1313,8 @@ class ProactiveChatRecords(WorkContext):
                 sent_reasons = diagnostics.get('sent_reasons') or []
                 position = ordered_ids.index(memory_id)
                 uses.append({'message_id': row['id'], 'created_at': row['created_at'],
-                             'agent': 'companion' if row['proactive_session_id'] is not None or row['source'] == 'proactive' else 'main',
-                             'scene': '主动聊天' if row['proactive_session_id'] is not None or row['source'] == 'proactive' else '总会话',
+                             'agent': 'companion' if row['companion'] or row['source'] == 'proactive' else 'main',
+                             'scene': '主动聊天' if row['companion'] or row['source'] == 'proactive' else '总会话',
                              'reason': sent_reasons[position] if 0 <= position < len(sent_reasons) else '已进入本轮记忆上下文',
                              'estimated_tokens': row['estimated_tokens']})
                 continue

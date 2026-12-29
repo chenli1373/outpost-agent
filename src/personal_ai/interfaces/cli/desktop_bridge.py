@@ -468,10 +468,15 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 raise ValueError('missing memory scope')
             for row in profile_records(result['items'], result['scope'], now):
                 records.append({**memory_entry(row), 'scope_label': label,
-                                **{k: row[k] for k in ('group', 'state', 'field', 'conflict', 'source')},
+                                **{k: row[k] for k in ('group', 'state', 'field', 'conflict', 'conflict_reason', 'source')},
                                 'history': [{'text': old['value'], 'created_at': memory_expiry(old['recorded_at'])}
                                             for old in row['history']]})
-        return {'items': sorted(records, key=lambda row: row['id'], reverse=True)}
+        try:
+            access = call('/main-conversation/memories/access')
+        except (OSError, HTTPError, KeyError, TypeError, ValueError):
+            access = None
+        return {'items': sorted(records, key=lambda row: row['id'], reverse=True),
+                'agent_access': access}
 
     def workspace_memories(project):
         # The runtime resolves scopes. Never enumerate the physical knowledge folder.
@@ -849,6 +854,13 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             workspace = urlsplit(self.path)
             if workspace.path == '/workspace-contract':
                 return self.reply(json.dumps(workspace_contract(), ensure_ascii=False).encode())
+            explanation = re.fullmatch(r'/memory-explanation/([1-9][0-9]*)', workspace.path)
+            if explanation:
+                try:
+                    data = call('/main-conversation/memories/%s/explanation' % explanation.group(1))
+                    return self.reply(json.dumps(data, ensure_ascii=False).encode())
+                except (OSError, HTTPError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=502)
             if workspace.path == '/memory-profile':
                 try:
                     data = memory_profile(configured_roots['project'])
