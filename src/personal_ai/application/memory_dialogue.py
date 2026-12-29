@@ -64,8 +64,9 @@ def preference_correction(text):
 def explicit_memory_quote(original):
     """返回明确记忆请求中可核对的完整正文；普通聊天返回 None。
 
-    入口层可用它在模型没有产出结构化控制时补上同一受控路由，
-    但最终保存仍必须经过 desktop approval 和用户确认。
+    入口层可用它在模型没有产出结构化控制时补上同一受控路由。
+    最终保存仍必须经过原文核对、敏感信息检查和统一事务；明确的全局记忆请求
+    不再额外要求用户重复确认，删除、更正和局部范围操作仍走确认链路。
     """
     source = original.strip().rstrip('。！!')
     match = EXPLICIT_MEMORY.fullmatch(source)

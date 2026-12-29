@@ -124,10 +124,23 @@ def save_reply(records, memory, route, origin, db, owner, receipt):
             resolved = _last_saved(records, db, owner, origin)
             if not resolved:
                 raise StateConflict('无法核对你指的是哪条记忆。请说出具体偏好或记忆编号，没有删除任何记录。')
-        text, _, _, snapshot = _plan(memory, db, owner, route.target, prompt, start, len(target), resolved)
+        text, value, _, snapshot = _plan(memory, db, owner, route.target, prompt, start, len(target), resolved)
     except (StateConflict, ValueError) as error:
         text = str(error)
     else:
+        # 明确的全局“请记住”已经包含了保存授权，不再让用户重复确认。
+        # 仍使用同一受控路由、原文核对、敏感信息检查和事务；仅把二次确认
+        # 保留给删除、更正、局部范围或无法唯一核对的操作。
+        if route.target == 'memory.remember' and value.scope == 'global':
+            saved = memory.remember(value, db=db)
+            text = '已保存这条个人记忆。共享设置未改变。'
+            db.execute('UPDATE main_conversation_messages SET content=? WHERE id=?', (text, receipt))
+            records.local_control_pair(db, origin, receipt, prompt, text)
+            ConversationLedger(records.store).record_pending(
+                context_id=f'memory-focus:desktop:{owner}', owner='desktop', conversation_id=owner, kind='choice',
+                candidates=dict(memory_id=saved), prompt_digest=approval.digest(text),
+                expected_revision=str(receipt), candidate_snapshot_digest=_saved_revision(db, saved), db=db)
+            return
         text = approval.offer(records, db, owner, 'memory', route.target, request, receipt, text,
                               _LABELS[route.target], snapshot, start=start, length=len(target), resolved=resolved)
     records.local_control_pair(db, origin, receipt, prompt, text)
