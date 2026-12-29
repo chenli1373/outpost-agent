@@ -216,10 +216,12 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             history = [row for row in history if row['id'] not in work_sources or
                        (work_sources[row['id']] is not None and work_sources[row['id']] <= shared_tasks)]
         previous = history[-1] if history else None
-        if previous is None or previous['role'] != 'user':
+        # 前台回复必须有一条新的用户消息；自动主动聊天不依赖用户输入，
+        # 允许新会话或上一条仍是助手消息时按计划自然发起话题。
+        if source == 'reply' and (previous is None or previous['role'] != 'user'):
             raise StateConflict('缺少本轮用户输入')
         topic_control = (records.proactive_topic_control(previous['content'], source_message=previous['id'])
-                         if source == 'reply' else None)
+                         if source == 'reply' and previous else None)
         if topic_control:
             if topic_control['action'] == 'block':
                 text = f'已记住：不再主动聊“{topic_control["topic"]}”。你以后主动问起时仍然可以正常讨论。'
@@ -784,7 +786,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         records.fail(generation, 'interrupted', release_unstarted=True)
         raise
     except Exception as error:
-        reason = error.reason if isinstance(error, (WorkerError, DispatchBudgetReached)) else type(error).__name__
+        reason = (error.reason if isinstance(error, (WorkerError, DispatchBudgetReached))
+                  else str(error) if isinstance(error, StateConflict) else type(error).__name__)
         records.fail(generation, reason, release_unstarted=True)
         raise
     # 保存完成才投递；失败不重新生成，完整正文仍可从固定会话查询。

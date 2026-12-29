@@ -1981,8 +1981,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         logger.info('本周反馈暂未整理，空闲后再试')
             if (proactive_clock_ready and runner is not None and chat_job is None
                     and (proactive_defer_pending or proactive.ready())):
-                if (proactive_defer_pending or pending_replies or foreground_busy() or active
-                        or evaluation_job or repair_job or extraction_job or auxiliary.locked() or pending or runtime_runnable()):
+                # Main/Companion use independent foreground lanes. Worker、工作流
+                # 和等待用户处理的任务不再把自动 Companion 当成排队任务；
+                # 共享模型预算仍由正式 dispatch budget 统一限制。
+                if pending_replies or foreground_busy():
                     try:
                         proactive.reserve(has_runnable_work=True)
                     except OperationalError:
@@ -1991,6 +1993,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     else:
                         proactive_defer_pending = False
                 else:
+                    proactive_defer_pending = False
                     chat_job = asyncio.create_task(run_main_conversation())
                     chat_job.add_done_callback(lambda _: wake.set())
             try:
@@ -6162,16 +6165,20 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 root = None
             selected.session_cwd = root
         def occupied():
+            # Companion is an independent conversational lane.  Only another
+            # foreground turn (or a second automatic turn) is a conflict;
+            # Worker, inbox, and waiting-for-user work remain independently
+            # observable and must not prevent a chat turn.
             if source == 'reply':
                 return False
-            if (foreground_busy() or active or evaluation_job or repair_job or extraction_job or runtime_runnable()
-                    or store.has_runnable_ticket(workflows, model_id) or discovery.pending()):
-                return True
-            if store.has_unresolved_ticket():
-                return True
-            if isinstance(runtime_service, RuntimeService):
-                return runtime_service.runtime.has_active_tasks()
-            return False
+            if source == 'proactive':
+                return bool(pending_replies or foreground_busy())
+            return bool(foreground_busy() or active or evaluation_job or repair_job
+                        or extraction_job or runtime_runnable()
+                        or store.has_runnable_ticket(workflows, model_id)
+                        or discovery.pending() or store.has_unresolved_ticket()
+                        or (isinstance(runtime_service, RuntimeService)
+                            and runtime_service.has_execution_work()))
         def validate_chat_model():
             if validate_share is not None:
                 validate_share()
@@ -6186,9 +6193,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     expires > monotonic() for expires in foreground_chat_clients.values()):
                 desktop_notifications.proactive(proactive.proactive_session()['id'])
 
-        # 用户回复已由 foreground_reply 按角色串行化。Companion 不访问工作区，
-        # 不应与 Worker 争抢独占槽；仅自动主动消息仍需等待后台空闲。
-        async with nullcontext() if source == 'reply' else auxiliary:
+        # 用户回复和自动 Companion 都是独立的聊天 lane，不与 Worker
+        # 争抢执行槽；只有有副作用的工作流沿用 auxiliary。
+        async with nullcontext() if source in {'reply', 'proactive'} else auxiliary:
             profile = persona.current()['profile']
             message_id = await generate_proactive_chat(
                 proactive, selected, model=identity, persona=PersonaStore.render_prompt(profile), busy=occupied,

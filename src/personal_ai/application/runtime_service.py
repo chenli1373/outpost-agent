@@ -174,8 +174,44 @@ class RuntimeService:
         return job is not None and not job.done()
 
     def has_runnable_work(self):
-        return bool(self._focused_compactions) or any(
-            event.is_set() and task not in self._waiting_dependencies for task, event in self._resume_events.items())
+        return self.execution_activity()['runnable']
+
+    def execution_activity(self):
+        """Return only work that currently occupies an execution resource.
+
+        Persisted tasks waiting for authorization, user input, dependencies, or
+        recovery are not active execution.  They remain visible to task and
+        maintenance views, but must not block an independent Companion turn.
+        """
+        live = []
+        for task_id, job in self._jobs.items():
+            if job.done() or job.cancelling():
+                continue
+            event = self._resume_events.get(task_id)
+            if event is None or not event.is_set() or task_id in self._waiting_dependencies:
+                continue
+            try:
+                status = self.runtime.task(task_id)['status']
+            except (KeyError, OSError, ValueError):
+                continue
+            # A stale/live coroutine must not turn a task waiting for user action
+            # into a global execution lock.
+            if status != 'running' or task_id in self._local_approvals or task_id in self._web_approvals:
+                continue
+            if self.runtime.execution_wait_reason(task_id):
+                continue
+            live.append(task_id)
+        compactions = [task_id for task_id, job in self._focused_compactions.items()
+                       if not job.done() and not job.cancelling()]
+        return {
+            'worker_tasks': tuple(live),
+            'compactions': tuple(compactions),
+            'runnable': bool(live or compactions),
+        }
+
+    def has_execution_work(self):
+        """Whether this Runtime is actively using a Worker execution slot."""
+        return self.execution_activity()['runnable']
 
     def set_persona_store(self, persona_store):
         self._persona_store = persona_store
@@ -987,6 +1023,12 @@ class RuntimeService:
             if status == 'running':
                 self.runtime.complete_task_step(task_id, 'prepare', attempt_id=attempt_id)
                 return self.runtime.start_task_step(task_id, 'execute', attempt_id=attempt_id)
+            if status in {'blocked', 'awaiting_user'}:
+                return self.runtime.block_task_step(
+                    task_id, 'execute', attempt_id=attempt_id,
+                    failure_category=failure or status,
+                    failure_detail=failure or status,
+                    next_action='wait_for_authorization' if status == 'blocked' else 'wait_for_user')
             if status == 'completed':
                 self.runtime.complete_task_step(task_id, 'execute', attempt_id=attempt_id)
                 self.runtime.start_task_step(task_id, 'persist', attempt_id=attempt_id)
@@ -1641,7 +1683,10 @@ class RuntimeService:
         else:
             if result.status == 'completed':
                 self._update_execution_step(task_id, session_id, 'completed')
-            elif result.status not in {'awaiting_user', 'blocked'}:
+            elif result.status in {'awaiting_user', 'blocked'}:
+                self._update_execution_step(task_id, session_id, 'blocked',
+                                           failure=result.reason or result.status)
+            else:
                 failure_reason = result.reason or result.status
                 self._update_execution_step(task_id, session_id, 'failed', failure=failure_reason)
                 self._record_failure_observation(task_id, session_id, failure_reason)

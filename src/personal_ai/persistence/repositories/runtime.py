@@ -3316,6 +3316,12 @@ class RuntimeStore:
                                       failure_category=failure_category, failure_detail=failure_detail,
                                       next_action=next_action)
 
+    def block_task_step(self, task_id, step_key, *, attempt_id=None, title='执行任务',
+                        failure_category='blocked', failure_detail=None, next_action='wait_for_authorization'):
+        return self._update_task_step(task_id, step_key, title, 'blocked', attempt_id=attempt_id,
+                                      failure_category=failure_category, failure_detail=failure_detail,
+                                      next_action=next_action)
+
     def _update_task_step(self, task_id, step_key, title, status, *, step_order=0, attempt_id=None,
                           input_version=None, data_version=None, artifact_id=None, checkpoint=None,
                           failure_category=None, failure_detail=None, next_action=None):
@@ -3370,7 +3376,7 @@ class RuntimeStore:
         if next_step is None:
             action = 'complete'
         elif next_step['status'] == 'blocked':
-            action = 'wait_for_authorization'
+            action = next_step['next_action'] or 'wait_for_authorization'
         elif next_step['status'] == 'failed':
             action = next_step['next_action'] or 'retry_after_review'
         elif next_step['status'] == 'superseded':
