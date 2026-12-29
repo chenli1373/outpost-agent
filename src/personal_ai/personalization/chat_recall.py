@@ -100,7 +100,10 @@ def _general_question(query):
 
 def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=None, reasons=None, recent_matches=None):
     """按重要性选择，再以低优先级在前的顺序交给上下文裁剪。"""
-    stats = dict(limit_bytes=limit, unrelated=0, weaker=0, duplicate=0, budget=0)
+    stats = dict(limit_bytes=limit, candidates=0, selected=0, selected_bytes=0,
+                 selected_ids=[], unrelated=0, weaker=0, duplicate=0, budget=0, exclusions={})
+    def exclude(reason):
+        stats['exclusions'][reason] = stats['exclusions'].get(reason, 0) + 1
     query = _normalize(query)
     # 避免将‘几点开会’和‘八点开门’中跨词的‘点开’视作相关证据。
     terms = search_terms(query.replace('几点', ' ')) - _NOISE
@@ -140,20 +143,24 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
         _, subject = context_subject(row['value'])
         if subject and _normalize(subject) not in query:
             stats['unrelated'] += 1
+            exclude('subject_mismatch')
             continue
         condition = _condition(text)
         if condition and not (condition in query or terms & (search_terms(condition) - _NOISE)
                               or any(re.search(pattern, condition) for pattern in topics)):
             stats['unrelated'] += 1
+            exclude('condition_mismatch')
             continue
         core = bool(_CORE.search(text)) and not condition
         if proactive and re.search(r'提醒我|别打扰|主动联系|打扰我', text):
             core = True
         if general and condition and text.startswith('我') and not _CORE.search(text):
             stats['unrelated'] += 1
+            exclude('general_question')
             continue
         if not core and (greeting or (general and not condition and row['key'].startswith('natural_'))):
             stats['unrelated'] += 1
+            exclude('greeting_or_general')
             continue
         exact = bool((text and text in query) or (len(query) >= 2 and query in text)
                      or (identifiers and identifiers.intersection(_IDENTIFIER.findall(text))))
@@ -169,9 +176,11 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
             # 保留旧版显式配置的简短偏好，避免丢失自定义键的用途。
             if row['key'].startswith('natural_') or len(text) > 80:
                 stats['unrelated'] += 1
+                exclude('no_relevance')
                 continue
         if constraints and not core and _outside_time(text, constraints):
             stats['unrelated'] += 1
+            exclude('time_mismatch')
             continue
         strongest = max(strongest, overlap)
         direct = exact or overlap > 0
@@ -188,6 +197,7 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
                   'topic' if topic else 'core' if core else 'interest' if proactive and re.search(_TOPICS[0], text)
                   else 'legacy')
         ranked.append((rank, row, core and not direct, topic and not direct, reason))
+        stats['candidates'] += 1
     selected, seen = [], set()
     core_remaining = limit // 2
     indirect = 0
@@ -199,17 +209,21 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
                 stats['older'] = stats.get('older', 0) + 1
             else:
                 stats['weaker'] += 1
+                exclude('weaker_than_relevant')
             continue
         if limit < 30:
             stats['budget'] += 1
+            exclude('budget_floor')
             continue
         key = _normalize(row['value'])
         cost = len(json.dumps({'key': row['key'], 'content': row['value'], '范围': '微信专用'}, ensure_ascii=False).encode()) + 2
         if key in seen:
             stats['duplicate'] += 1
+            exclude('duplicate')
             continue
         if cost > limit or (ambient and cost > core_remaining):
             stats['budget'] += 1
+            exclude('budget_bytes')
             continue
         if ambient:
             core_remaining -= cost
@@ -217,6 +231,9 @@ def select_memories(rows, query, *, proactive=False, limit=2400, diagnostics=Non
             indirect += 1
         seen.add(key)
         selected.append(row)
+        stats['selected'] += 1
+        stats['selected_bytes'] += cost
+        stats['selected_ids'].append(row['id'])
         if reasons is not None:
             reasons[row['id']] = reason
         limit -= cost
