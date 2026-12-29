@@ -58,7 +58,10 @@ function profileView(host,items,state) {
     ...groups.map(group=>[group,item=>active(item)&&item.group===group]),
     ['临时要求',item=>item.group==='临时要求'],
     ...['已暂停','已过期','临时覆盖中'].map(status=>[status,item=>item.state===status])]);
-  const bar=element(host,'div','','profile-bar');
+  const bar=element(host,'div','','memory-search-row');
+  const searchHeading=element(bar,'div','','memory-search-heading');
+  element(searchHeading,'strong','记忆库');
+  element(searchHeading,'small',`${items.length} 条记忆`);
   const searchField=element(bar,'div','','memory-search-field');
   searchField.setAttribute('role','search');
   const searchIcon=element(searchField,'span','','memory-search-icon');
