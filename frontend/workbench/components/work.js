@@ -402,7 +402,15 @@ function paintTaskCard(card) {
   metrics.title='查看耗时与用量明细';
   const actions=element(footer,'div','','button-row');
   if(!settled||task.desired_revision>1)button(actions,'要求历史',()=>workDetail(task,'history'),'receipt-details');
-  if(!hasInitialAuthorization&&(['completed','running'].includes(task.status)||needsInput))button(actions,needsInput?'补充信息':'补充要求',()=>requirementEditor(card,task),'receipt-link receipt-update');
+  if(!hasInitialAuthorization&&(['completed','running'].includes(task.status)||needsInput)) {
+    if(task.can_edit_requirements) button(actions,needsInput?'补充信息':'补充要求',()=>requirementEditor(card,task),'receipt-link receipt-update');
+    else if(task.source_session_id&&task.source_session_id!==current.id) {
+      button(actions,'回来源会话补充',async()=>{
+        if(busyFor('daily')) return;
+        await switchMainSession(task.source_session_id);
+      },'receipt-link receipt-update');
+    }
+  }
   const draft=editDrafts.get(`${current.id}:${task.id}`);
   if(draft?.open && !draft.node.isConnected)card.append(draft.node);
 }
