@@ -5516,7 +5516,7 @@ async function settingsPage(host) {
     const schedule=element(box,'section','','detail-card'); element(schedule,'strong','检查节奏');
     if(state.min_idle_minutes>0)element(schedule,'p',`聊天后至少间隔 ${state.min_idle_minutes} 分钟再考虑主动开口。`);
     if(state.generation_status==='generating')element(schedule,'small','正在判断是否适合聊天');
-    else if(reminder.scheduled)element(schedule,'small',state.next_due_at ? `下次检查：${shortTime(state.next_due_at)}` : '下次检查时间待核实');
+    else if(reminder.scheduled)element(schedule,'small',state.earliest_check_at ? `最早检查时间：${shortTime(state.earliest_check_at)}` : '下次检查时间待核实');
     element(box,'p',state.unread?'有未读主动消息，请打开「主动聊天」查看。':'目前没有未读主动消息。');
     const links = element(box, 'div', '', 'button-row');
     button(links, '微信连接', () => show('微信连接'), 'secondary');
