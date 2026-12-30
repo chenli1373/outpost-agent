@@ -343,6 +343,9 @@ def evaluate(db, rows, *, limit=24, now=None):
         item['revision'] = _revision(item)
     current = _now(now)
     suggestions = [item for item in suggestions if not _controlled(db, item, current)]
-    suggestions.sort(key=freshness, reverse=True)
+    # A stale high-priority observation must not occupy the whole suggestion
+    # budget forever. Fresh evidence is the primary navigation signal; urgency
+    # breaks ties so a newly blocked item still precedes a newly normal item.
     suggestions.sort(key=lambda item: order.get(item['priority'], 9))
+    suggestions.sort(key=freshness, reverse=True)
     return suggestions[:max(1, int(limit))]
