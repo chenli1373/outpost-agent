@@ -18,9 +18,18 @@ LOOKUP_REJECTION = re.compile(
 )
 
 
+# 陪伴前台提取目标与后台排除单轮查询共用语句边界，不改变 Main 的授权语法。
+COMPANION_QUERY = re.compile(
+    r'^(?:请问|请)?(?:帮我|替我)?(?:联网|上网)?'
+    r'(?:查一下|查查|查询一下|查询|搜索一下|搜索|搜一下|搜|检索一下|检索)'
+    r'[：:，, ]*(?P<query>[^，,。！？!?；;\n]+)')
+NO_LOOKUP = re.compile(r'(?:不要|不用|别|禁止|不许|无需|不)(?:再)?(?:查|搜|联网|上网)|离线回答')
+
+
 def lookup_turn(text):
     text = text.strip().rstrip('。！？!?')
-    return bool(LOOKUP_REJECTION.fullmatch(text) or re.fullmatch(r'确认联网\s*#[0-9a-f]{8}', text)
+    return bool(NO_LOOKUP.search(text) or COMPANION_QUERY.match(text)
+                or LOOKUP_REJECTION.fullmatch(text) or re.fullmatch(r'确认联网\s*#[0-9a-f]{8}', text)
                 or PUBLIC_PAGE.fullmatch(text)
                 or any(PUBLIC_LOOKUP.fullmatch(part.strip()) for part in re.split(r'[，,。！]', text)))
 

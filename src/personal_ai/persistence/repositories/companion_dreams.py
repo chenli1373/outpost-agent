@@ -5,7 +5,7 @@ from ...domain.proactivity import mentions_blocked_topic, topic_key
 from ...personalization.privacy import contains_credential
 from ...personalization.retirement import SourceFilter, revision
 from ..database import StateConflict
-from . import opportunities, work_dreams
+from . import companion_access, opportunities, work_dreams
 
 
 def install(db):
@@ -47,8 +47,10 @@ def _materials(records, db, owner, after, now):
     policy = SourceFilter.load(db)
     topics = records.active_proactive_topic_blocks(db)['topics']
 
+    lookups = companion_access.lookup_messages(db, {row['id'] for row in rows} | {row['source_message'] for row in active})
+
     def safe(mid, text):
-        return (0 < len(text) <= 800 and not contains_credential(text) and not mentions_blocked_topic(text, topics)
+        return (mid not in lookups and 0 < len(text) <= 800 and not contains_credential(text) and not mentions_blocked_topic(text, topics)
                 and policy.project(mid, text) == text and not records.is_companion_control(text, now))
 
     return ([dict(row) for row in reversed(rows) if safe(row['id'], row['content'])],

@@ -88,7 +88,9 @@ def _permitted(db, item, topics, visibility):
     if item['source_message'] is None:
         return item['kind'] == 'casual'
     row = db.execute("""SELECT id,content FROM main_conversation_messages
-        WHERE id=? AND session_id=? AND role='user'""", (item['source_message'], item['binding'])).fetchone()
+        WHERE id=? AND session_id=? AND role='user'
+          AND NOT EXISTS (SELECT 1 FROM main_conversation_web_reads WHERE message=main_conversation_messages.id)
+        """, (item['source_message'], item['binding'])).fetchone()
     return (row is not None and signature(row['content']) == item['revision']
             and visibility.project(row['id'], row['content']) == row['content']
             and not lookup_turn(row['content']) and not mentions_blocked_topic(row['content'], topics))

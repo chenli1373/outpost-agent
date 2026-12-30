@@ -21,7 +21,7 @@ def mentions_blocked_topic(text: str, topics: set[str]) -> bool:
     return any(key in content if (key := topic_key(topic)) else topic in text for topic in topics)
 
 
-def permitted_turns(history, topics):
+def permitted_turns(history, topics, *, lookups=()):
     """禁聊时只保留完整且无命中的轮次。截断或撤回后没有用户来源的答复不能独立成为选题。"""
     turns = []
     for item in history:
@@ -30,7 +30,8 @@ def permitted_turns(history, topics):
         if turns:
             turns[-1].append(item)
     return [item for turn in turns
-            if not lookup_turn(turn[0]['content']) and not any(mentions_blocked_topic(row['content'], topics) for row in turn)
+            if turn[0].get('id') not in lookups and not lookup_turn(turn[0]['content'])
+            and not any(mentions_blocked_topic(row['content'], topics) for row in turn)
             for item in turn]
 
 

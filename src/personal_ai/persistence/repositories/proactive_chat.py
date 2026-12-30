@@ -10,7 +10,7 @@ from datetime import time as clock_time
 
 from ...config import settings
 from ...domain.public_lookup import access_command, lookup_turn
-from ...domain.proactivity import mentions_blocked_topic, proactive_pause_control, quiet_until, slower_until, topic_key
+from ...domain.proactivity import mentions_blocked_topic, permitted_turns, proactive_pause_control, quiet_until, slower_until, topic_key
 from ...personalization.retirement import SourceFilter
 
 from ..database import StateConflict
@@ -290,11 +290,6 @@ class ProactiveChatRecords(WorkContext):
             )""")
 
             work_identity.install(db)
-
-    def record_lookup(self, message, generation, detail):
-        with self.store.session() as db:
-            db.execute('INSERT INTO main_conversation_web_reads VALUES (?,?,?,?)',
-                       (message, generation, self.clock().isoformat(), json.dumps(detail, ensure_ascii=False)))
 
     def lookups(self):
         with self.store.session() as db:
@@ -943,7 +938,7 @@ class ProactiveChatRecords(WorkContext):
     @staticmethod
     def _proactive_handoff_summary(db, session_id):
         # 摘要不携带记忆授权。只纳入用户原话和可证明未使用记忆的助手回复。
-        rows = db.execute('''SELECT m.id,m.role,m.content FROM (
+        rows = db.execute('''SELECT m.id,m.role,m.source,m.content FROM (
                 SELECT id,role,source,content FROM main_conversation_messages
                 WHERE session_id=? ORDER BY id DESC LIMIT 12) m
             LEFT JOIN main_conversation_memory_recall r ON r.message=m.id
@@ -952,7 +947,10 @@ class ProactiveChatRecords(WorkContext):
                    (m.role='assistant' AND m.source IN ('reply','proactive') AND r.memory_ids='[]'
                     AND json_valid(r.diagnostics) AND json_extract(r.diagnostics,'$.history_memory_ids') IS NULL))
             ORDER BY m.id DESC''', (session_id, session_id)).fetchall()
-        rows = SourceFilter.load(db).history(list(reversed(rows)))
+        # 先按原始轮次排除一次性查询，不让接续摘要把查询或其回复重新带入自动选题。
+        lookups = companion_access.lookup_messages(db, (row['id'] for row in rows if row['role'] == 'user'))
+        rows = permitted_turns([dict(row) for row in reversed(rows)], set(), lookups=lookups)
+        rows = SourceFilter.load(db).history(rows)
         if not rows:
             return ''
         lines = ['上一段主动聊天的接续资料：']
@@ -1541,7 +1539,7 @@ class ProactiveChatRecords(WorkContext):
                 'not_used_reason': (omissions[0]['reason'] if omissions else
                                     '没有在最近的相关候选中命中' if not uses else None)}
 
-    def complete(self, generation, text, *, check_memory=None, recall=None, proactive_session=False, session_id=None, draft_base=None, work_request=None, new_draft=False, direct_work=False, discussion=None, on_reply=None, companion_control=None):
+    def complete(self, generation, text, *, check_memory=None, recall=None, proactive_session=False, session_id=None, draft_base=None, work_request=None, new_draft=False, direct_work=False, discussion=None, on_reply=None, companion_control=None, lookup=None):
         completed_at = self.clock()
         now = completed_at.isoformat()
         with self.store.session() as db:
@@ -1579,6 +1577,15 @@ class ProactiveChatRecords(WorkContext):
             message_id = self._append_message(db, 'assistant', source, text, now,
                                               proactive_session=proactive_session or source == 'proactive',
                                               session_id=row['main_session_id'] if on_reply else session_id)
+            if lookup is not None:
+                origin, detail = lookup
+                # 前台联网可在发出查询时先占位。回执与回复同事务完成，不能覆盖另一轮的记录。
+                db.execute("""INSERT INTO main_conversation_web_reads(message,generation,created_at,detail)
+                    SELECT id,?,?,? FROM main_conversation_messages WHERE id=? AND session_id=? AND role='user'
+                    ON CONFLICT(message) DO UPDATE SET detail=excluded.detail
+                    WHERE main_conversation_web_reads.generation=excluded.generation""",
+                    (generation, now, json.dumps(detail, ensure_ascii=False), origin,
+                     row['proactive_session_id'] if companion else row['main_session_id']))
             if companion_control is not None:
                 if not companion or source != 'reply':
                     raise StateConflict('只能在陪伴会话中调整陪伴设置')

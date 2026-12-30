@@ -43,3 +43,20 @@ def reserve(db, now, generation, topic):
     state['topics'][topic] = now.timestamp()
     db.execute("INSERT OR REPLACE INTO settings VALUES ('companion_discovery_usage',?)", (json.dumps(state),))
     return True
+
+
+def mark_lookup(db, owner, message, generation, now):
+    """实际调用前固定本轮来源；即使查询失败，也不能将它当成用户主动分享的兴趣。"""
+    if not db.execute("""SELECT 1 FROM main_conversation_messages WHERE id=? AND session_id=?
+        AND role='user' AND source='user'""", (message, owner)).fetchone():
+        raise StateConflict('陪伴查询缺少原始发言')
+    db.execute("""INSERT INTO main_conversation_web_reads(message,generation,created_at,detail)
+        VALUES (?,?,?,'{}') ON CONFLICT(message) DO NOTHING""", (message, generation, now.isoformat()))
+    db.execute("""UPDATE proactive_opportunities SET status='cancelled',reason='restricted',updated=?
+        WHERE binding=? AND scope='companion' AND source_message=? AND status IN ('pending','deferred')""",
+               (now.timestamp(), owner, message))
+
+
+def lookup_messages(db, ids):
+    return {row[0] for row in db.execute("""SELECT message FROM main_conversation_web_reads
+        WHERE message IN (SELECT value FROM json_each(?))""", (json.dumps(list(ids)),))}

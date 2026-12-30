@@ -8,7 +8,7 @@ from .network_consent import _public_request
 from ..capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL, validate_public_url, web_fetch_options
 from ..domain.calls import ToolResult
 from ..domain.proactivity import mentions_blocked_topic
-from ..domain.public_lookup import LOOKUP_REJECTION
+from ..domain.public_lookup import COMPANION_QUERY, LOOKUP_REJECTION, NO_LOOKUP
 from ..persistence.database import StateConflict
 from ..persistence.repositories import companion_access, opportunities
 from ..personalization.privacy import contains_credential
@@ -21,7 +21,6 @@ from ..policy.permissions import ToolDecision
 PUBLIC_SECTIONS = ('天文', '自然', '科学', '科技', '艺术', '摄影', '电影', '音乐', '阅读', '运动',
                    '旅行', '美食', '游戏', '历史', '文化', '设计', '园艺', '户外', '博物馆', '展览')
 _PRIVATE = re.compile(r'我|你|咱|自己|朋友|同事|家人|公司内部|姓名|地址|小区|街道|病历|诊断|电话|账号|账户|联系方式|定位|住在|附近|身份证|护照|密码|私密|隐私|保密|住址|(?:\d[ -]?){5}', re.I)
-_NO_WEB = re.compile(r'不要(?:再)?(?:查|搜|联网|上网)|不用(?:再)?(?:查|搜|联网|上网)|别(?:查|搜|联网|上网)|禁止|不许|无需|确认联网|离线回答|不联网')
 _SEARCH_RESULT_BLOCKED = re.compile(
     r'(?i)(?:/action/|/invite/|/login/|/auth/|密码|密钥|凭据|令牌|token|secret|cookie|bearer|api[_ -]?key)')
 
@@ -42,7 +41,8 @@ def _search_result_source(url):
 
 def public_question(text):
     """只允许本轮的非私人公开问题；不从多段材料、历史、模型输出提取搜索词。"""
-    if not text or len(text) > 160 or _NO_WEB.search(text) or LOOKUP_REJECTION.fullmatch(text) or contains_credential(text):
+    if (not text or len(text) > 160 or NO_LOOKUP.search(text) or re.search(r'禁止|不许|无需|确认联网', text)
+            or LOOKUP_REJECTION.fullmatch(text) or contains_credential(text)):
         return None
     request = _public_request({'role': 'user', 'content': text})
     if request and request['tool'] == 'web_fetch':
@@ -53,17 +53,14 @@ def public_question(text):
     # 不能把后半句拼进查询，也不能因为有后半句就把整个公开查询误判成普通聊天。
     # 这里只提取明确查询动词后的第一个独立分句，随后仍经过同一安全校验。
     clause = text.strip()
-    match = re.match(
-        r'^(?:请问|请)?(?:帮我|替我)?(?:联网|上网)?'
-        r'(?:查一下|查查|查询一下|查询|搜索一下|搜索|搜一下|搜|检索一下|检索)'
-        r'[：:，, ]*(?P<query>[^，,。！？!?；;\n]+)', clause)
+    match = COMPANION_QUERY.match(clause)
     question = match['query'].strip() if match else re.sub(
         r'^(?:请问|请)?(?:帮我看看|我想知道|你知道|帮我查一下|查一下|帮我推荐|推荐一下)',
         '', clause).rstrip('。！？?!')
     # “最近想找……”通常是在表达兴趣或计划，不是在请求联网。
     # 只有明确的问句、推荐/查询动作或实时性词语才进入公开搜索候选，
     # 避免把普通陪伴聊天误路由成联网查询。
-    if not request and not re.search(r'[?？]|什么|哪些|怎么|多少|何时|几点|吗|推荐|最新|今天|明天|天气|查询|查一下|搜索', text):
+    if not request and not re.search(r'[?？]|什么|哪些|怎么|多少|何时|几点|吗|推荐|最新|天气|查询|查一下|搜索', text):
         return None
     if len(question) > 96 or _PRIVATE.search(question) or candidate_query('搜索' + question) != question:
         return None
@@ -77,6 +74,7 @@ class CompanionNetwork:
     def __init__(self, records, generation, owner, automatic, history, sources):
         self.records, self.generation, self.session = records, generation, owner
         self.automatic, self.sources = automatic, sources
+        self.origin = history[-1].get('id') if not automatic and history else None
         self.deadline = monotonic() + 180
         self.pending, self.urls, self.read = {}, set(), set()
         self.queries, self.verified = set(), set()
@@ -168,6 +166,8 @@ class CompanionNetwork:
         with self.records.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             self.validate(db)
+            if not self.automatic and not self.executed:
+                companion_access.mark_lookup(db, self.session, self.origin, self.generation, self.records.clock())
             if self.automatic and call.name == 'web_search':
                 topic = self.targets[call.arguments['query']]
                 if (mentions_blocked_topic(topic, self.records.active_proactive_topic_blocks(db)['topics']) or
