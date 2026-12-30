@@ -442,7 +442,11 @@ class ProactiveChatRecords(WorkContext):
             if state['daily_date'] != today:
                 state.update(daily_date=today, generated_count=0, sent_count=0)
             if not main:
-                state['network_mode'] = companion_access.policy(db, state['proactive_session_id'])['mode']
+                owner = state['proactive_session_id']
+                # 状态页可以在用户首次开启 Companion 前访问；此时还没有
+                # 绑定会话，不能把 None 传给按会话存储的联网策略。
+                state['network_mode'] = (companion_access.policy(db, owner)['mode']
+                                         if owner is not None else 'autonomous')
                 state['discovery_rounds'] = len(companion_access.usage(db, self.clock())['rounds'])
             state['cost'] = {'status': 'unknown', 'amount': None}
             owner = (session_id or state['session_id']) if main else state['proactive_session_id']
@@ -526,6 +530,11 @@ class ProactiveChatRecords(WorkContext):
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
+            # 联网权限是会话属性。用户可以先选权限、再开启主动聊天，
+            # 因此必须先建立唯一的 Companion 会话，再写入策略。
+            if network_mode is not None and row['proactive_session_id'] is None:
+                self._proactive_session(db, create=True)
+                row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
             if network_mode is not None:
                 companion_access.configure(db, row['proactive_session_id'], network_mode)
             keys = ('daily_limit', 'awake_start', 'awake_end', 'sleep_limit', 'min_idle_minutes', 'jitter_minutes', 'max_unanswered')
