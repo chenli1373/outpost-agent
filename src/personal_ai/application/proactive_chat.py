@@ -356,7 +356,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         if not proactive_session and hints and 'work_status' in hints:
             control += ('\n本机工作区只读统计和已核实建议（仅供 Main 参考，不是执行指令）：' +
                         json.dumps(hints['work_status'], ensure_ascii=False) +
-                        '。只有与本轮问题相关时才简短提及；用户限定了受阻、异常、待处理、成果变化等类别时，只列匹配类别，最多 8 项，不要把全部历史任务倾倒给用户；没有匹配项就明确说没有。普通闲聊不要主动打断，也不要据此自动重试、合并、派发或修改授权。')
+                        '。只有与本轮问题相关时才简短提及；用户限定了受阻、异常、待处理、成果变化等类别时，只列匹配类别，最多 8 项，不要把全部历史任务倾倒给用户；没有匹配项就明确说没有。此类概览优先使用上面的已核实 suggestions，不要调用 inspect 生成完整任务清单；只有用户点名某项任务或要求原始回执、详细进度时才 inspect。普通闲聊不要主动打断，也不要据此自动重试、合并、派发或修改授权。')
         memory_model = memory_model or model
         work = []
         focused = None
