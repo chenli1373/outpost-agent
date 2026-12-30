@@ -50,7 +50,9 @@ def user_turn(db, owner, message, content, now):
     # 新发言结束前一轮的即时接续，已整理的未来经历另按其实际窗口判断。
     db.execute("""UPDATE proactive_opportunities SET status='cancelled',reason='new_turn',updated=?
         WHERE scope='companion' AND binding=? AND kind IN ('conversation','casual')
-        AND status IN ('pending','deferred') AND source_message IS NOT ?""", (now.timestamp(), owner, message))
+        AND status IN ('pending','deferred') AND source_message IS NOT ?
+        AND NOT EXISTS (SELECT 1 FROM companion_reflection r WHERE r.owner=binding AND source_message>r.through)
+        """, (now.timestamp(), owner, message))
     if content.strip():
         offer(db, scope='companion', binding=owner, key=f'turn:{message}', revision=signature(content),
               kind='conversation', now=now, available=now, expires=now+timedelta(days=2),

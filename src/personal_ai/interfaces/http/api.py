@@ -87,10 +87,11 @@ from ...application.observation_service import (
 from ...application.intake import scan
 from ...application.discovery import discover, discovery_source, suggestion_detail, snapshot_material, task_prompt, TEMPLATES
 from ...application.work_dreams import consolidate
+from ...application.companion_dreams import consolidate as consolidate_companion
 from ...application import dream_dialogue, personal_controls
 from ...application.conversation_hardening import (ConversationLedger, ExecutionAdmission, ForegroundExecutionRegistry, make_request,
                                                     resolve_target, normalize_request_id)
-from ...persistence.repositories import work_dreams
+from ...persistence.repositories import work_dreams, companion_dreams
 from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, ATTENTION, DISPLAY_POLICIES, PRIORITY_ACTIONS, WorkChoice, WorkConfirmation, work_failure_message, workspace_rows, preview as work_progress_preview
 from ...application.proactive_chat import DraftMemoryRestricted, generate_proactive_chat, require_draft_access, work_preview_text
 from ...persistence.repositories.proactive_chat import ProactiveChatRecords, StaleQuestion
@@ -2003,11 +2004,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     dream_job = dream_batch = None
                 # 忙时不再发起整理。已派发的独立无工具调用自行收尾，不让前台等待或重复计费。
                 if runner and not dream_job and not pending and proactive and not dream_busy():
-                    batch = work_dreams.next_batch(proactive)
+                    batch = work_dreams.next_batch(proactive) or companion_dreams.next_batch(proactive)
                     if batch:
                         dream_batch = batch
-                        resolve = partial(resolve_daily_model, session_id=batch['owner'])
-                        dream_job = asyncio.create_task(consolidate(proactive, batch, resolve, dream_busy, context_budget))
+                        companion = batch.get('scope') == 'companion'
+                        resolve = partial(resolve_daily_model, session_id=batch['owner'], proactive_session=companion)
+                        process = consolidate_companion if companion else consolidate
+                        dream_job = asyncio.create_task(process(proactive, batch, resolve, dream_busy, context_budget))
                         dream_job.add_done_callback(lambda _: wake.set())
             except OperationalError:
                 logger.warning('工作摘要队列暂不可用')
@@ -6109,6 +6112,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     def cancel_dream(*, shutdown=False):
         if dream_job and not dream_job.done() and not dream_job.cancelling():
+            if not shutdown and dream_batch.get('scope') == 'companion':
+                with proactive.store.session() as db:
+                    if not companion_dreams.valid(proactive, db, dream_batch):
+                        dream_job.cancel()
+                return
             if shutdown or not work_dreams.still_authorized(proactive, dream_batch):
                 dream_job.cancel()
 
@@ -6122,8 +6130,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return bool(foreground_busy() or chat_job or experience_busy() or discovery.pending()
                     or (isinstance(runtime_service, RuntimeService) and runtime_service.runtime.has_active_tasks()))
 
-    def resolve_daily_model(*, session_id=None):
-        selection = daily_model_choice(session_id=session_id) if model_catalog else native_selection()
+    def resolve_daily_model(*, session_id=None, proactive_session=False):
+        selection = daily_model_choice(session_id=session_id, proactive_session=proactive_session) if model_catalog else native_selection()
         return (*frozen_runner(selection), main_conversation_memory_identity(selection))
 
     @app.get('/main-conversation/dreaming/history')

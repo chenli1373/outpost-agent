@@ -14,7 +14,7 @@ from ...personalization.retirement import SourceFilter
 
 from ..database import StateConflict
 from .. import chat_schema
-from . import opportunities, work_dreams, work_identity, work_items, work_outputs, work_notices
+from . import companion_dreams, opportunities, work_dreams, work_identity, work_items, work_outputs, work_notices
 from .session_inputs import SessionInputs
 from .usage_view import conversation_calls, conversation_usage, summarize
 from .work_presentation import attach_choices, attach_lookups, attach_receipts
@@ -208,6 +208,7 @@ class ProactiveChatRecords(WorkContext):
             # 会在新版本代码查询新表时直接失败。
             work_dreams.upgrade(db)
             opportunities.install(db)
+            companion_dreams.install(db)
             chat_schema.finish_upgrade(db, upgrade)
             # 该表是独立的幂等业务迁移；不能只依赖旧 schema 指纹，
             # 否则复用的桌面验收库会缺表。
@@ -584,6 +585,7 @@ class ProactiveChatRecords(WorkContext):
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
             if not after_suspend:
+                db.execute("UPDATE companion_reflection SET status='uncertain' WHERE status='running'")
                 db.execute("UPDATE main_dream_queue SET status='uncertain' WHERE status='running'")
             interrupted = db.execute("""UPDATE main_conversation_generations SET status='interrupted',error=?
                 WHERE status='generating' AND (NOT ? OR source='proactive') RETURNING id,source,started_at""",
@@ -1124,7 +1126,11 @@ class ProactiveChatRecords(WorkContext):
     def claimed_opportunity(self, generation):
         with self.store.session() as db:
             db.execute('BEGIN')
-            return dict(self._claimed(db, generation, self.clock())[1])
+            item = dict(self._claimed(db, generation, self.clock())[1])
+            if item['source_message']:
+                item['anchor'] = dict(db.execute('''SELECT content,created_at FROM main_conversation_messages
+                    WHERE id=? AND session_id=?''', (item['source_message'], item['binding'])).fetchone())
+            return item
 
     def settle_silently(self, generation, decision, check_memory):
         now = self.clock()
@@ -1409,7 +1415,7 @@ class ProactiveChatRecords(WorkContext):
                 'not_used_reason': (omissions[0]['reason'] if omissions else
                                     '没有在最近的相关候选中命中' if not uses else None)}
 
-    def complete(self, generation, text, *, check_memory=None, recall=None, proactive_session=False, session_id=None, draft_base=None, work_request=None, new_draft=False, direct_work=False, discussion=None, on_reply=None):
+    def complete(self, generation, text, *, check_memory=None, recall=None, proactive_session=False, session_id=None, draft_base=None, work_request=None, new_draft=False, direct_work=False, discussion=None, on_reply=None, companion_control=None):
         completed_at = self.clock()
         now = completed_at.isoformat()
         with self.store.session() as db:
@@ -1447,6 +1453,10 @@ class ProactiveChatRecords(WorkContext):
             message_id = self._append_message(db, 'assistant', source, text, now,
                                               proactive_session=proactive_session or source == 'proactive',
                                               session_id=row['main_session_id'] if on_reply else session_id)
+            if companion_control is not None:
+                if not companion or source != 'reply':
+                    raise StateConflict('只能在陪伴会话中设置聊天整理')
+                companion_control(db, row['proactive_session_id'], completed_at)
             if on_reply is not None:
                 if companion or session_id is not None or work_request or new_draft or draft_base:
                     raise StateConflict('请在本机总会话单独提交控制请求。')
