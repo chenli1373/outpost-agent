@@ -639,15 +639,31 @@ function createWorkBoard(host,tab) {
     const live=overview?rows.filter(row=>row.group!=='已结束'):[];
     if(overview && workStore.suggestions?.length) {
       const section=boardSection(list,'工作观察',workStore.suggestions.length,'attention');
+      const control=async(suggestion,action)=>{
+        try {
+          await workStore.request('/runtime/work-observations/control',{
+            suggestion_id:suggestion.id,revision:suggestion.revision,action,
+            ...(action==='snooze'?{snooze_minutes:60}:{}),
+          },workStore.controller.signal);
+          $('#notice').textContent=action==='snooze'?'已稍后提醒这项工作观察。':'已暂时忽略这项工作观察；任务本身未被取消。';
+          await workStore.refresh();
+        } catch { $('#notice').textContent='工作观察暂时无法更新，请稍后重试。'; }
+      };
       for(const suggestion of workStore.suggestions) {
         const task=workStore.tasks.get(Number(suggestion.task_ids?.[0]));
-        const card=button(section,'',()=>task&&workDetail(task,'overview'),'work-observation-card');
+        const card=element(section,'article','','work-observation-card');
         card.dataset.boardKey=`suggestion-${suggestion.id}`;
+        card.tabIndex=0;card.setAttribute('role','button');
+        const open=()=>task&&workDetail(task,'overview');
+        card.onclick=event=>{if(!event.target.closest('button'))open();};
+        card.onkeydown=event=>{if((event.key==='Enter'||event.key===' ')&&!event.target.closest('button')){event.preventDefault();open();}};
         element(card,'span',suggestion.label||'工作建议','work-observation-label');
         const copy=element(card,'span','','work-observation-copy');
         element(copy,'strong',suggestion.titles?.[0]||'查看相关任务');
         element(copy,'small',suggestion.reason||'有一项工作状态需要核对。');
-        element(card,'span','查看任务 ›','work-observation-link');
+        const actions=element(card,'span','','work-observation-actions');
+        button(actions,'稍后',event=>{event.stopPropagation();control(suggestion,'snooze');},'work-observation-action');
+        button(actions,'忽略',event=>{event.stopPropagation();control(suggestion,'dismiss');},'work-observation-action');
       }
     }
     if(live.length) {
