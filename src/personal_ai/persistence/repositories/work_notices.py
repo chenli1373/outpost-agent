@@ -60,14 +60,14 @@ def page(db, *, before=None, limit=40):
         ' AND n.read_at IS NULL GROUP BY s.id')}
     rows = db.execute('''SELECT n.message AS id, s.id AS session_id, n.receipt, n.task AS task_id,
         n.outcome, m.created_at,n.read_at,n.opened_at,d.status AS desktop_delivery,
-        json_extract(e.detail,'$.status') AS status, '''+_ACCESS+f''' AS accessible,
+        json_extract(e.detail,'$.reason') AS outcome_reason, json_extract(e.detail,'$.status') AS status, '''+_ACCESS+f''' AS accessible,
         a.id AS artifact_id,a.version,{WORK_TITLE_SQL} AS title
         '''+_VISIBLE+_DETAILS+_FILTER+''' AND n.message<? ORDER BY n.message DESC LIMIT ?''', (before or 2**63-1,limit+1)).fetchall()
     items = []
     for row in rows[:limit]:
         item = dict(row)
         if not item['accessible']:
-            item.update(title=None, artifact_id=None, version=None)
+            item.update(title=None, artifact_id=None, version=None, outcome_reason=None)
         items.append(item)
     return dict(items=items, unread=sum(counts.values()), by_session=counts,
                 next_before=items[-1]['id'] if len(rows)>limit else None)

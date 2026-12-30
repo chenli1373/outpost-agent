@@ -2897,6 +2897,18 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             except (OperationalError, KeyError, TypeError, ValueError):
                 logger.info('工作观察暂不能发送桌面提醒')
 
+        def present_notices(page):
+            # 重试会改变任务当前状态，历史通知只能引用自身的终态事件。
+            for item in page['items']:
+                reason = item.pop('outcome_reason', None)
+                if item['accessible'] and item['status'] in {
+                    'failed', 'interrupted', 'context_limit', 'output_limit', 'iteration_limit',
+                }:
+                    code = reason if isinstance(reason, str) else item['status']
+                    item['failure_reason_text'] = (work_failure_message(code)
+                        or '本次执行未记录具体原因，请查看任务详情中的执行过程。')
+            return page
+
         @app.post('/main-conversation/{session_id}/work-snapshot')
         def main_work_snapshot(session_id: int, request: WorkSnapshotRequest):
             if (request.before_updated_at is None) != (request.before_task_id is None):
@@ -2908,6 +2920,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                                 statuses=request.statuses, query=request.query,
                                                 before_updated_at=request.before_updated_at,
                                                 before_task_id=request.before_task_id, limit=request.limit)
+                present_notices(result['notices'])
                 # 快照供任务卡片直接展示。保留内部 block_reason 供状态判断，
                 # 同时提供统一的人类可读摘要，避免前端各自维护错误码映射。
                 for item in result['changed']:
@@ -2947,7 +2960,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         def work_notice_page(before: int | None = Query(None, gt=0, lt=2**63), limit: int = Query(40, ge=1, le=100)):
             with store.session() as db:
                 db.execute('BEGIN')
-                return work_notices.page(db, before=before, limit=limit)
+                return present_notices(work_notices.page(db, before=before, limit=limit))
 
         @app.post('/runtime/work-notices/read')
         def mark_work_notices(request: NoticeRead):
@@ -2960,7 +2973,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 else:
                     work_notices.mark(db, request.session_id, request.through,
                                       single=request.action != 'read_through', artifact=request.artifact_id)
-                return work_notices.page(db)
+                return present_notices(work_notices.page(db))
 
         @app.get('/runtime/work-progress')
         def work_progress(collapsed: bool | None = None):
