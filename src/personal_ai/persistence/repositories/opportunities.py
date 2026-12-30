@@ -82,9 +82,20 @@ def select(db, owner, now, topics, slot):
         WHERE scope='companion' AND binding=? AND status IN ('pending','deferred') AND expires<=?""",
         (stamp, owner, stamp))
     visibility = SourceFilter.load(db)
-    rows = db.execute("""SELECT * FROM proactive_opportunities WHERE scope='companion' AND binding=?
-        AND status IN ('pending','deferred') AND next_check<=? AND available<=?
-        ORDER BY priority DESC,confidence DESC,expires,id LIMIT 16""", (owner, stamp, stamp)).fetchall()
+    rows = db.execute("""SELECT * FROM proactive_opportunities AS o WHERE o.scope='companion' AND o.binding=?
+        AND o.status IN ('pending','deferred') AND o.next_check<=? AND o.available<=?
+        -- 旧的即时接续在 Dreaming 尚未整理完时会暂时保留，以便整理能
+        -- 把它转换为兴趣/经历机会；但不能在这段窗口里先发送旧接续。
+        -- 只让最新一条 conversation/casual 候选进入选择，避免用户连续
+        -- 发言时把已经过时的上一条消息重新提起。
+        AND NOT (o.kind IN ('conversation','casual') AND o.source_message IS NOT NULL
+            AND EXISTS (SELECT 1 FROM proactive_opportunities AS newer
+                WHERE newer.scope=o.scope AND newer.binding=o.binding
+                  AND newer.kind IN ('conversation','casual')
+                  AND newer.status IN ('pending','deferred')
+                  AND newer.source_message IS NOT NULL
+                  AND newer.source_message>o.source_message))
+        ORDER BY o.priority DESC,o.confidence DESC,o.expires,o.id LIMIT 16""", (owner, stamp, stamp)).fetchall()
     for row in rows:
         if _permitted(db, row, topics, visibility):
             if not recently_sent(db, owner, row['cooldown_key'], now):
