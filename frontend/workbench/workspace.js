@@ -790,12 +790,21 @@ function closeSessionMenus(except=null) {
     }
   });
 }
+function desktopErrorMessage(data,status) {
+  if (typeof data?.error === 'string' && data.error.trim()) return data.error.trim();
+  if (typeof data?.detail === 'string' && data.detail.trim()) return data.detail.trim();
+  if (Array.isArray(data?.detail)) {
+    const messages=data.detail.map(item=>typeof item?.msg==='string'?item.msg.trim():'').filter(Boolean);
+    if (messages.length) return messages.join('；');
+  }
+  return `本机服务返回 HTTP ${status}`;
+}
 async function desktopRequest(path, payload, signal) {
   const response = await fetch(path, {method:payload ? 'POST' : 'GET', cache:'no-store',signal,
     headers:{'X-Preview':key, 'X-Session':stamp, 'Content-Type':'application/json'},
     body:payload ? JSON.stringify(payload) : undefined});
   const data = await response.json();
-  if (!response.ok) throw Error(data.error || '暂时无法核对操作结果');
+  if (!response.ok) throw Error(desktopErrorMessage(data,response.status));
   return data;
 }
 async function ensureThread(thread) {
