@@ -1130,10 +1130,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     )
     allowed_trace_entries = frozenset({'desktop', 'cli', 'wechat', 'wechat_text', 'scheduler', 'connector'})
 
-    def work_banners_enabled():
+    def work_banners_enabled(connection=None):
         if not desktop_notifications or not desktop_notifications.available:
             return False
-        with store.session() as db:
+        with (nullcontext(connection) if connection is not None else store.session()) as db:
             return work_notices.delivery_mode(db) == 'system'
 
     def ingress_entry(value):
@@ -2898,16 +2898,18 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             changes a task, grants permission, or reads Companion messages.
             The workbench remains the source of the full explanation.
             """
-            if not desktop_notifications or not desktop_notifications.available or not isinstance(runtime_service, RuntimeService):
+            if not isinstance(runtime_service, RuntimeService):
                 return
             try:
                 with runtime_service.runtime.store.session() as db:
-                    tasks = work_sessions(db)
-                    suggestions = work_proactivity.evaluate(db, tasks, limit=6)
-                    for suggestion in suggestions:
-                        if work_proactivity.claim_notification(db, suggestion):
-                            desktop_notifications.work_observation(suggestion)
-                            break
+                    # 通知偏好、工作观察和领取记录必须来自同一快照；静默时不消耗提醒。
+                    db.execute('BEGIN')
+                    if not work_banners_enabled(db):
+                        return
+                    suggestions = work_proactivity.evaluate(db, work_sessions(db), limit=6)
+                    reminder = next((item for item in suggestions if work_proactivity.claim_notification(db, item)), None)
+                if reminder is not None:
+                    desktop_notifications.work_observation(reminder)
             except (OperationalError, KeyError, TypeError, ValueError):
                 logger.info('工作观察暂不能发送桌面提醒')
 

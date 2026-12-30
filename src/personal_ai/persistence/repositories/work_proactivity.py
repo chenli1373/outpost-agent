@@ -150,7 +150,9 @@ def set_control(db, suggestion_id, revision, action, *, snooze_minutes=None, now
         raise ValueError('未知的工作观察操作')
     current = _now(now)
     if action == 'restore':
-        db.execute('DELETE FROM work_observation_controls WHERE suggestion_id=?', (suggestion_id,))
+        # 恢复列表可见性不撤销已领取的系统提醒。
+        db.execute("""UPDATE work_observation_controls SET dismissed_revision=NULL,snoozed_until=NULL,
+                      updated_at=? WHERE suggestion_id=?""", (current.isoformat(), suggestion_id))
         return None
     until = None
     if action == 'snooze':
