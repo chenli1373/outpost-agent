@@ -4,7 +4,6 @@
 可解释、可去重的观察结果，供总会话和工作台展示。Companion 不会读取这份投影。
 """
 from collections import defaultdict
-from difflib import SequenceMatcher
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
@@ -12,6 +11,7 @@ import re
 import sqlite3
 
 from ..database import StateConflict
+from .deliveries import archive_states
 
 
 _ATTENTION = {
@@ -106,18 +106,13 @@ def _failure_streak(db, task_id):
                  if row['status'] not in failure_statuses), len(rows))
 
 
-def _current_delivery_conflict(db, task_id):
-    """Return whether the latest delivery attempt is still a conflict.
-
-    An old conflict is historical evidence only. A later successful or
-    superseding delivery closes the observation and must stop reminders.
-    """
-    row = db.execute("""
-        SELECT status FROM runtime_delivery_attempts
-        WHERE task_id=?
-        ORDER BY id DESC LIMIT 1
-    """, (task_id,)).fetchone()
-    return bool(row and row['status'] == 'conflict')
+def _delivery_conflicts(db, task_ids):
+    """本地归档按产物独立解决；其他文件保存成功不应清除未决冲突。"""
+    conflicts = defaultdict(list)
+    for (task, artifact), (state, failure) in archive_states(db, task_ids).items():
+        if state == 'conflict' and failure:
+            conflicts[task].append(artifact)
+    return conflicts
 
 
 def install(db):
@@ -217,31 +212,22 @@ def _text(value):
     return re.sub(r'\s+', ' ', str(value or '')).strip()
 
 
-def _goal_key(row):
-    # 目标摘要是派发时已经落库的语义投影，比展示标题更稳定。
-    return re.sub(r'[^\w\u4e00-\u9fff]+', '', _text(row.get('summary') or row.get('goal') or row.get('title')).casefold())
+def _duplicate_groups(db, candidates):
+    """在项目内按实际要求分组，避免依赖每次派发都会改写的标题和摘要。"""
+    if len(candidates) < 2:
+        return ()
+    # 原文仅用于本地比较，不进入建议。重建材料范围后不再沿用初始目标。
+    goals = db.execute("""SELECT t.id,t.goal,t.project_digest,t.skill_version
+        FROM json_each(?) ids JOIN runtime_tasks t ON t.id=ids.value
+        WHERE NOT EXISTS (SELECT 1 FROM runtime_events e
+            WHERE e.task_id=t.id AND e.type='material_scope_reset')""", (json.dumps(list(candidates)),))
+    groups = defaultdict(list)
+    for task_id, goal, project, skill in goals:
+        row = candidates[task_id]
+        if goal and goal.strip():
+            groups[(project, row.get('directory'), skill, goal.strip())].append(row)
+    return groups.values()
 
-
-def _same_work_goal(left, right):
-    if (left.get('project_id') or left.get('directory')) != (right.get('project_id') or right.get('directory')):
-        return False
-    a, b = _goal_key(left), _goal_key(right)
-    return bool(a and b) and (a == b or SequenceMatcher(None, a, b, autojunk=False).ratio() >= 0.82)
-
-
-def _duplicate_groups(candidates):
-    groups = []
-    for row in candidates:
-        matched = [group for group in groups if any(_same_work_goal(row, other) for other in group)]
-        if not matched:
-            groups.append([row])
-            continue
-        target = matched[0]
-        target.append(row)
-        for other in matched[1:]:
-            target.extend(other)
-            groups.remove(other)
-    return groups
 
 def _title(row):
     value = _text(row['title'] or row['summary'] or f"任务 #{row['id']}")
@@ -292,14 +278,13 @@ def evaluate(db, rows, *, limit=24, now=None):
                                                      **({'failed_attempts': streak} if streak else {})}))
             handled.add(row['id'])
 
-    # 2. 明确的交付冲突单独提示；不根据文件名猜测冲突。
-    for row in visible:
-        if row['id'] in handled:
-            continue
-        if _current_delivery_conflict(db, row['id']):
-            suggestions.append(_suggestion('conflict', [row], reason='已记录文件或成果交付冲突，继续执行前应先核对保留版本。',
-                                           label='成果冲突', priority='high', evidence={'task_id': row['id']}))
-            handled.add(row['id'])
+    # 2. 任务执行完成不等于文件已归档，使用交付页同一份事件账本。
+    eligible = {row['id']: row for row in rows if row['id'] not in handled
+                and row['status'] != 'cancelled' and row.get('permission_state') in ('authorized', 'declared')}
+    for task, artifacts in _delivery_conflicts(db, list(eligible)).items():
+        suggestions.append(_suggestion('conflict', [eligible[task]], reason='文件归档存在冲突，请核对要保留的版本。',
+                                       label='成果冲突', priority='high', evidence={'artifact_ids': artifacts}))
+        handled.add(task)
 
     # 3. 只有连续两次明确失败才提出“检查重复失败”，避免一次瞬时错误造成打扰。
     for row in visible:
@@ -313,10 +298,11 @@ def evaluate(db, rows, *, limit=24, now=None):
                                            evidence={'failed_attempts': failures}))
             handled.add(row['id'])
 
-    # 4. 同一工作目录内，目标投影高度相似且仍未完成时提示重复任务。
+    # 4. 只比较未修改、尚未完成的任务，补充要求后原始目标不足以证明重复。
     # 这是观察，不是去重器：不自动合并、取消、重试或改变授权。
-    candidates = [row for row in visible if row['id'] not in handled and _goal_key(row)]
-    for group in _duplicate_groups(candidates):
+    candidates = {row['id']: row for row in visible if row['id'] not in handled
+                  and row.get('desired_revision', 1) == 1}
+    for group in _duplicate_groups(db, candidates):
         if len(group) < 2:
             continue
         suggestions.append(_suggestion('duplicate', group, reason='发现多个仍在处理且目标表述相近的任务，建议确认是否保留一个。',
