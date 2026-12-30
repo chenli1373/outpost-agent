@@ -1514,8 +1514,7 @@
   /* Keep the workbench in its grid track, including at the default Linux window size. */
   [data-desktop="true"] .workspace.expanded {
     --main-min-track: 0px;
-    --reading-inset: clamp(16px, 2vw, 28px);
-    --workbench-content-width: calc(100% - 2 * var(--reading-inset));
+    --workbench-content-width: calc(100% - clamp(32px, 4vw, 56px));
   }
 }
 @media (prefers-reduced-motion: reduce) {
