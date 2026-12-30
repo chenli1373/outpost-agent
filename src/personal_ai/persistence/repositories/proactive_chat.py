@@ -18,7 +18,7 @@ from .. import chat_schema
 from . import companion_access, companion_dreams, opportunities, work_dreams, work_identity, work_items, work_outputs, work_notices, work_proactivity
 from .session_inputs import SessionInputs
 from .usage_view import conversation_calls, conversation_usage, summarize
-from .work_presentation import attach_choices, attach_lookups, attach_receipts
+from .work_presentation import attach_choices, attach_confirmations, attach_lookups, attach_receipts
 from .work_context import SCHEMA, WorkContext, classify
 
 
@@ -2247,6 +2247,7 @@ class ProactiveChatRecords(WorkContext):
                 attach_receipts(db, rows)
                 attach_choices(db, rows)
                 attach_lookups(db, rows)
+                attach_confirmations(db, rows)
                 if self.notice_failure:
                     work_notices.attach_failures(db, rows, self.notice_failure)
             return rows

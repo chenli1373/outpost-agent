@@ -435,6 +435,13 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
                 requires_confirmation=intent in ACTIONS or intent in ('create', 'approve'))
 
 
+def confirmation_instruction(plan, receipt):
+    label = ACTIONS[plan['intent']][0]
+    suffix = f' 回执 #{receipt}' if receipt is not None else ''
+    example = plan['candidates'][0]['id'] if len(plan['candidates']) == 1 else '任务编号'
+    return f'尚未执行。确认请回复「确认{label} #{example}{suffix}」，任务编号换成你选的工作。'
+
+
 class WorkConfirmation:
     """A preview belongs to one input channel, one conversation and one visible reply."""
 
@@ -444,9 +451,13 @@ class WorkConfirmation:
         self.session_id = session_id
         self.key = f'work:{owner}:{session_id}'
 
-    def offer(self, plan, message_id, *, db=None):
+    def offer(self, plan, message_id, *, db=None, preview=None):
         rows = {str(row['id']): row.get('control_revision', row['updated_at']) for row in plan['candidates']}
         candidates = {'action': plan['intent'], 'tasks': rows, 'prompt': plan['prompt']}
+        if preview and self.owner == 'local' and plan['intent'] in ACTIONS:
+            candidates['confirmation'] = dict(label=ACTIONS[plan['intent']][0],
+                digest=sha256(preview.encode()).hexdigest(),
+                footer_length=len(confirmation_instruction(plan, message_id)) + 1)
         if self.owner == 'local' and plan['intent'] in {'inspect', 'summarize'}:
             # 查询只固定原始顺序和结果版本，不保存正文，也不作为任何操作凭据。
             candidates['views'] = [dict(task_id=r['id'], revision=r.get('result_revision'), status=r['status'])

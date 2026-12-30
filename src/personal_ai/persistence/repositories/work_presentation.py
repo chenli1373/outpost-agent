@@ -1,5 +1,6 @@
 """Main 展示投影。只读原始派发和执行证据，不解析回复文本，不进入模型上下文。"""
 import json
+from hashlib import sha256
 from pathlib import Path
 
 from ..database import StateConflict
@@ -210,3 +211,45 @@ def attach_lookups(db, messages):
             message.update(blocks_version=1, space='main', session_id=row['session_id'],
                            blocks=[dict(type='task_lookup', items=[])])
         message['blocks'][0]['items'].append(json.loads(row['value']))
+
+
+def attach_confirmations(db, messages):
+    """只有原会话的正式操作预览可选；不从模型文字推断操作或目标。"""
+    pending = {m['id']: m for m in messages if m['source'] == 'reply' and 'blocks' not in m}
+    if not pending or not db.execute("SELECT 1 FROM sqlite_schema WHERE name='runtime_tasks'").fetchone():
+        return
+    rows = db.execute("""SELECT m.id,m.session_id,c.expires_at,c.status,
+            json_extract(c.candidates,'$.items.action') AS action,
+            json_extract(c.candidates,'$.items.confirmation') AS metadata,
+            t.id AS task_id, c.expires_at>CURRENT_TIMESTAMP AS live
+        FROM json_each(?) page JOIN main_conversation_messages m ON m.id=page.value
+        JOIN main_conversation_sessions s ON s.id=m.session_id AND NOT s.archived AND NOT s.work_thread
+        JOIN conversation_pending_context c ON c.context_id='work:local:'||m.session_id||':'||m.id
+            AND c.kind='approval' AND c.owner='local' AND c.conversation_id=m.session_id
+            AND c.expected_revision=cast(m.id AS TEXT) AND json_valid(c.candidates)
+        JOIN json_each(c.candidates,'$.items.tasks') item
+        LEFT JOIN runtime_tasks t ON t.id=item.key AND NOT t.session_archived AND t.session_deleted_at IS NULL
+            AND (item.value=t.updated_at OR item.value=t.updated_at||':'||t.work_display
+                 OR (json_extract(c.candidates,'$.items.action')='deny_tool'
+                     AND instr(item.value,t.updated_at||':')=1))
+            AND EXISTS (SELECT 1 FROM runtime_permissions p WHERE p.task_id=t.id AND (p.state='declared'
+                        OR (p.state='authorized' AND julianday(p.expires_at)>julianday('now'))))
+            AND NOT EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='material_scope_reset'
+                            AND julianday(e.created_at)>=julianday(m.created_at))
+        WHERE m.role='assistant' AND m.source='reply' AND json_type(c.candidates,'$.items.confirmation')='object'
+            AND NOT EXISTS (SELECT 1 FROM proactive_chat_sessions WHERE session_id=s.id)
+        ORDER BY m.id,item.id""", (json.dumps(list(pending)),))
+    for row in rows:
+        message = pending[row['id']]
+        if 'blocks' not in message:
+            meta = json.loads(row['metadata'])
+            # 预览一旦被替换就不再提供操作。只有原样匹配时才省去手输确认指令。
+            if sha256(message['content'].encode()).hexdigest() != meta['digest']:
+                continue
+            state = 'expired' if row['status'] == 'active' and not row['live'] else row['status']
+            message.update(blocks_version=1, space='main', session_id=row['session_id'], blocks=[dict(
+                type='task_confirmation', receipt=row['id'], action=row['action'], label=meta['label'],
+                preview=message['content'][:-meta['footer_length']], state=state, expires_at=row['expires_at'], items=[])])
+        block = message['blocks'][0]
+        if block['state'] == 'active' and row['task_id'] is not None:
+            block['items'].append(row['task_id'])

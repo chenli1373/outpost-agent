@@ -647,13 +647,19 @@ class WorkProgressDialogue(BaseModel):
     task_id: int | None = Field(default=None, gt=0, le=2**63 - 1)
 
 
-class WorkProgressAction(WorkProgressDialogue):
+class WorkControlTarget(BaseModel):
     message_id: int = Field(gt=0, strict=True)
     task_id: int = Field(strict=True, gt=0, le=2**63-1)
-    revision: str = Field(min_length=1, max_length=100)
     action: Literal['pause', 'resume', 'retry', 'cancel', 'update', 'focus', 'pin', 'expand', 'collapse', 'deny_tool', 'priority_high', 'priority_normal', 'priority_low']
     confirmed: Literal[True]
 
+
+class WorkProgressAction(WorkControlTarget, WorkProgressDialogue, extra='forbid'):
+    revision: str = Field(min_length=1, max_length=100)
+
+
+class WorkPreviewSelection(WorkControlTarget, extra='forbid'):
+    session_id: int = Field(strict=True, gt=0, le=2**63-1)
 
 
 class ConversationWorkChange(BaseModel):
@@ -3094,14 +3100,29 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return result
 
         @app.post('/runtime/work-progress/confirm')
-        async def confirm_work_action(request: WorkProgressAction):
-            owner = request.thread_id or proactive.active_session_id()
-            if request.thread_id:
+        async def confirm_work_action(request: WorkProgressAction | WorkPreviewSelection):
+            inline = isinstance(request, WorkPreviewSelection)
+            thread = None if inline else request.thread_id
+            owner = thread or proactive.active_session_id()
+            if thread:
                 proactive.require_conversation('work', owner)
-            if not proactive.has_reply(owner, request.message_id):
+            if (inline and request.session_id != owner) or not proactive.has_reply(owner, request.message_id):
                 raise StateConflict('会话已变化，请重新核对操作。')
-            WorkConfirmation(store, 'local', owner).claim(request.action, request.task_id, request.message_id,
-                                                         prompt=request.prompt, revision=request.revision)
+            pending = WorkConfirmation(store, 'local', owner)
+            if inline:
+                # 桌面只提交所选目标。原要求和控制版本均来自这条回执，不信任客户端回填。
+                page = proactive.messages(session_id=owner, display=True, structured=True,
+                                          before_id=request.message_id + 1, limit=1)
+                block = next(iter(page[0].get('blocks', [])), {}) if page else {}
+                if (block.get('type') != 'task_confirmation' or block['receipt'] != request.message_id
+                        or block['action'] != request.action or request.task_id not in block['items']):
+                    raise StateConflict('预览已过期或工作已变化，请重新核对。')
+                prompt, revision = pending.claim(request.action, request.task_id, request.message_id)
+                request = WorkProgressAction(**request.model_dump(exclude={'session_id'}),
+                                             prompt=prompt, revision=revision)
+            else:
+                pending.claim(request.action, request.task_id, request.message_id,
+                              prompt=request.prompt, revision=request.revision)
             label = WORK_PROGRESS_ACTIONS[request.action][0]
             result, _ = await apply_confirmed_action(request, owner, f'确认{label} #{request.task_id}')
             return result
@@ -7282,7 +7303,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                 message = work_preview_text(plan, hints['channel'], receipt=receipt)
                                 waiting = plan['requires_confirmation'] and plan['candidates']
                                 if waiting:
-                                    WorkConfirmation(store, channel, bound_owner).offer(plan, receipt)
+                                    WorkConfirmation(store, channel, bound_owner).offer(plan, receipt, preview=message)
                                 result = dict(started=False, message=message, work_preview=plan,
                                               status='waiting' if waiting else 'reviewed')
                             elif action == 'ambiguous':
@@ -7356,7 +7377,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                 WHERE id=? AND session_id=? AND source='reply' AND role='assistant'""",
                                 (text, message_id, owner)).rowcount:
                             raise StateConflict('会话已变化，请重新核对操作。')
-                    WorkConfirmation(store, channel, owner).offer(plan, message_id, db=db)
+                    WorkConfirmation(store, channel, owner).offer(plan, message_id, db=db,
+                        preview=text if plan['intent'] in WORK_PROGRESS_ACTIONS else None)
             hints.pop('network_owner', None)
             hints.pop('preview_work', None)
             usage = proactive.reply_usage(message_id)

@@ -5,7 +5,7 @@ from .companion_network import CompanionNetwork
 from ..domain.public_lookup import MODE_NAMES, access_command
 from ..persistence.repositories import companion_access
 from . import dream_dialogue, personal_controls, memory_dialogue
-from .work_progress import ACTIONS, ATTENTION, DISPLAY_POLICIES, PRIORITY_ACTIONS, PRIORITY_LABELS, work_failure_message
+from .work_progress import ACTIONS, ATTENTION, DISPLAY_POLICIES, PRIORITY_ACTIONS, PRIORITY_LABELS, confirmation_instruction, work_failure_message
 from .project_work import ProjectWork
 
 
@@ -165,9 +165,7 @@ def work_preview_text(plan, channel, *, receipt=None):
     if plan['intent'] in ACTIONS and plan['candidates']:
         plan['label'] = ACTIONS[plan['intent']][0]
         if receipt is not None or channel == 'wechat':
-            suffix = f' 回执 #{receipt}' if receipt is not None else ''
-            example = plan['candidates'][0]['id'] if len(plan['candidates']) == 1 else '任务编号'
-            lines.append(f"尚未执行。确认请回复「确认{plan['label']} #{example}{suffix}」，任务编号换成你选的工作。")
+            lines.append(confirmation_instruction(plan, receipt))
         else:
             lines.append('尚未执行，请先核对并确认。')
     return '\n'.join(lines)
