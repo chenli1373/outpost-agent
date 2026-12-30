@@ -110,7 +110,21 @@ def evaluate(db, rows, *, limit=24):
                                        label='可能重复', evidence={'count': len(group)}))
         handled.update(row['id'] for row in group)
 
-    # 5. 未完成项目只在有多个未完任务时提示，避免把单个正常任务误报为项目风险。
+    # 5. 任务仍在处理且结果版本已变化时提示成果变化；已结束任务由正式交付通知负责。
+    for row in visible:
+        if row['id'] in handled or row['status'] not in _ACTIVE:
+            continue
+        try:
+            version = int(row.get('result_revision') or 0)
+        except (TypeError, ValueError):
+            version = 0
+        if version > 1 and row.get('artifact_watermark'):
+            suggestions.append(_suggestion('result_changed', [row],
+                                           reason=f'任务已有第 {version} 版结果变化，建议核对当前版本和补充要求。',
+                                           label='成果有变化', evidence={'result_revision': version}))
+            handled.add(row['id'])
+
+    # 6. 未完成项目只在有多个未完任务时提示，避免把单个正常任务误报为项目风险。
     projects = defaultdict(list)
     for row in visible:
         if row['id'] not in handled and row.get('directory'):
