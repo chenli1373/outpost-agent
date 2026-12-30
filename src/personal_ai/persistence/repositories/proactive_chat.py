@@ -9,6 +9,7 @@ import time
 from datetime import time as clock_time
 
 from ...config import settings
+from ...domain.proactivity import mentions_blocked_topic
 from ...personalization.retirement import SourceFilter
 
 from ..database import StateConflict
@@ -142,6 +143,7 @@ class ProactiveChatRecords(WorkContext):
                                      'sleep_sent_count': 'INTEGER NOT NULL DEFAULT 0',
                                      'pause_reason': "TEXT NOT NULL DEFAULT 'none'",
                                      'proactive_session_id': 'INTEGER', 'proactive_read_through': 'INTEGER NOT NULL DEFAULT 0',
+                                     'companion_revision': 'INTEGER NOT NULL DEFAULT 0',
                                      'activity_at': 'TEXT', 'activity_revision': 'INTEGER NOT NULL DEFAULT 0',
                                      'hidden_through_message_id': 'INTEGER NOT NULL DEFAULT 0'}.items():
                 if name not in columns:
@@ -198,8 +200,8 @@ class ProactiveChatRecords(WorkContext):
                 self._ensure_proactive_meta(db, proactive_id)
             # 补齐旧库的暂停原因，也恢复旧版 resume 错误清除的自动暂停标记。
             db.execute("""UPDATE proactive_chat_state SET paused=1,
-                pause_reason=CASE WHEN unanswered_count>=2 THEN 'unanswered' ELSE 'manual' END
-                WHERE pause_reason='none' AND (paused=1 OR unanswered_count>=2)""")
+                pause_reason=CASE WHEN unanswered_count>=max_unanswered THEN 'unanswered' ELSE 'manual' END
+                WHERE pause_reason='none' AND (paused=1 OR unanswered_count>=max_unanswered)""")
 
             # Dreaming 自身也有独立的幂等升级（包括运行时元数据表）。
             # 不能只在主 schema 版本变化时执行，否则已存在的旧验收库或生产库
@@ -538,8 +540,7 @@ class ProactiveChatRecords(WorkContext):
             query = """UPDATE proactive_chat_state SET enabled=?,paused=?,pause_reason=?,daily_limit=?,awake_start=?,awake_end=?,
                 sleep_limit=?,min_idle_minutes=?,jitter_minutes=?,max_unanswered=?,next_due_at=?,activity_at=?,
                 unanswered_count=CASE WHEN ? THEN 0 ELSE unanswered_count END,
-                activity_revision=activity_revision+CASE WHEN generation_status='generating' AND
-                (SELECT source FROM main_conversation_generations ORDER BY id DESC LIMIT 1)='proactive' THEN 1 ELSE 0 END,
+                companion_revision=companion_revision+1,
                 last_user_at=COALESCE(last_user_at,?),updated_at=? WHERE id=1"""
             db.execute(query, (on, stop, reason, int(values['daily_limit']), values['awake_start'], values['awake_end'], int(values['sleep_limit']),
                 int(values['min_idle_minutes']), int(values['jitter_minutes']), int(values['max_unanswered']),
@@ -587,9 +588,24 @@ class ProactiveChatRecords(WorkContext):
 
     def invalidate_generation(self):
         with self.store.session() as db:
-            db.execute('UPDATE proactive_chat_state SET activity_revision=activity_revision+1 WHERE id=1')
+            db.execute('UPDATE proactive_chat_state SET companion_revision=companion_revision+1 WHERE id=1')
 
-    def user_activity(self, *, now=None, content=None, proactive_only=False, proactive_session=False, image_count=0,
+    def _record_activity(self, db, row, now, *, companion, replied):
+        # 工作整理和自动开口分别核对各自的活动版本。总会话操作不能恢复陪伴暂停。
+        stamp = now.isoformat()
+        if not companion:
+            db.execute("""UPDATE proactive_chat_state SET activity_at=?,activity_revision=activity_revision+1,
+                          updated_at=? WHERE id=1""", (stamp, stamp))
+            return
+        sent = row['sent_count'] if row['daily_date'] == now.date().isoformat() else 0
+        db.execute("""UPDATE proactive_chat_state SET last_user_at=?,companion_revision=companion_revision+1,
+            unanswered_count=CASE WHEN ? THEN 0 ELSE unanswered_count END,
+            paused=CASE WHEN ? AND pause_reason='unanswered' THEN 0 ELSE paused END,
+            pause_reason=CASE WHEN ? AND pause_reason='unanswered' THEN 'none' ELSE pause_reason END,
+            next_due_at=?,updated_at=? WHERE id=1""",
+            (stamp, replied, replied, replied, self._due(now, row=row, consumed=sent), stamp))
+
+    def user_activity(self, *, now=None, content=None, proactive_session=False, image_count=0,
                       create_proactive_session=False, session_id=None, answer_to=None, defer_dream=False):
         now = now or self.clock()
         if isinstance(now, str):
@@ -607,16 +623,7 @@ class ProactiveChatRecords(WorkContext):
             if replied and session_id is not None and session_id != self._proactive_session(db):
                 self._activate_proactive_session(db, session_id, now=now.isoformat())
                 row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
-            db.execute('''UPDATE proactive_chat_state SET last_user_at=?,activity_at=?,
-                unanswered_count=CASE WHEN ? THEN 0 ELSE unanswered_count END,
-                activity_revision=activity_revision+CASE WHEN ? AND EXISTS (
-                    SELECT 1 FROM main_conversation_generations WHERE status='generating' AND source='reply'
-                ) THEN 0 ELSE 1 END,
-                paused=CASE WHEN ? AND pause_reason='unanswered' THEN 0 ELSE paused END,
-                pause_reason=CASE WHEN ? AND pause_reason='unanswered' THEN 'none' ELSE pause_reason END,
-                next_due_at=?,updated_at=? WHERE id=1''',
-                       (now.isoformat(), now.isoformat(), replied, proactive_only, replied, replied,
-                        self._due(now, row=row, consumed=(row['sent_count'] if row['daily_date'] == now.date().isoformat() else 0)), now.isoformat()))
+            self._record_activity(db, row, now, companion=proactive_session, replied=replied)
             if content is not None:
                 if proactive_session and create_proactive_session:
                     self._proactive_session(db, create=True)
@@ -734,7 +741,7 @@ class ProactiveChatRecords(WorkContext):
             WHERE session_id=?""", (session_id,))
         db.execute('UPDATE main_conversation_sessions SET archived=0 WHERE id=?', (session_id,))
         db.execute('''UPDATE proactive_chat_state SET proactive_session_id=?,proactive_read_through=0,
-            generation_status='idle',activity_revision=activity_revision+1,updated_at=? WHERE id=1''',
+            generation_status='idle',companion_revision=companion_revision+1,updated_at=? WHERE id=1''',
                    (session_id, now))
         return session_id
 
@@ -940,14 +947,7 @@ class ProactiveChatRecords(WorkContext):
             if proactive_session and owner != self._proactive_session(db):
                 raise StateConflict('主动消息会话已变化。')
             # 目标检查必须发生在状态写入之前，旧 session 的失败请求不能改变 revision。
-            db.execute("""UPDATE proactive_chat_state SET last_user_at=?,activity_at=?,
-                activity_revision=activity_revision+1,
-                paused=CASE WHEN pause_reason='unanswered' THEN 0 ELSE paused END,
-                pause_reason=CASE WHEN pause_reason='unanswered' THEN 'none' ELSE pause_reason END,
-                next_due_at=?,updated_at=? WHERE id=1""",
-                       (now.isoformat(), now.isoformat(),
-                        self._due(now, row=row, consumed=(row['sent_count'] if row['daily_date'] == now.date().isoformat() else 0)),
-                        now.isoformat()))
+            self._record_activity(db, row, now, companion=proactive_session, replied=proactive_session)
             destination = {'proactive_session': True} if proactive_session else {'session_id': owner}
             user_id = self._append_message(db, 'user', 'user', prompt, now.isoformat(), **destination)
             reply_id = self._append_message(db, 'assistant', 'reply', result, now.isoformat(), **destination)
@@ -1066,7 +1066,8 @@ class ProactiveChatRecords(WorkContext):
             generation = db.execute('''INSERT INTO main_conversation_generations(
                 source,status,activity_at,started_at,activity_revision,proactive_session_id,main_session_id)
                 VALUES (?,'generating',?,?,?,?,?) RETURNING id''',
-                (source, row['activity_at'], now.isoformat(), row['activity_revision'], target_session, main_session)).fetchone()[0]
+                (source, row['last_user_at' if companion else 'activity_at'], now.isoformat(),
+                 row['companion_revision' if companion else 'activity_revision'], target_session, main_session)).fetchone()[0]
             if source == 'proactive':
                 db.execute('''UPDATE proactive_chat_state SET generation_status='generating',daily_date=?,
                     generated_count=?,sent_count=?,last_generated_at=?,next_due_at=?,updated_at=? WHERE id=1''',
@@ -1080,7 +1081,7 @@ class ProactiveChatRecords(WorkContext):
             state = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
             if row is None or row['status'] != 'generating':
                 raise StateConflict('聊天生成已终止')
-            if ((row['source'] != 'reply' and state['activity_revision'] != row['activity_revision'])
+            if ((row['source'] != 'reply' and state['companion_revision'] != row['activity_revision'])
                     or (row['proactive_session_id'] is not None and row['proactive_session_id'] != state['proactive_session_id'])
                     or has_runnable_work
                     or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
@@ -1088,7 +1089,8 @@ class ProactiveChatRecords(WorkContext):
 
     @staticmethod
     def _topic_control(text):
-        text = (text or '').strip().rstrip('。！？!?')
+        original = (text or '').strip()
+        text = original.rstrip('。！？!?')
         if re.fullmatch(r'(?:以后|今后|从现在开始)?(?:别|不要|不再|禁止)(?:再)?主动(?:聊|提起|谈)(?:这个|这个话题|这件事)', text):
             return 'block', None
         # 用户常在同一句补充“我主动问时仍然可以聊”。主题只取控制动词
@@ -1096,11 +1098,13 @@ class ProactiveChatRecords(WorkContext):
         topic_clause = r'(.{1,80}?)(?:[，,；;].*)?$'
         match = re.fullmatch(r'(?:以后|今后|从现在开始)?(?:别|不要|不再|禁止)(?:再)?主动(?:聊|提起|谈)(?:关于|有关)?' + topic_clause, text)
         if match:
-            topic = re.sub(r'(?:这个)?(?:话题|主题)$', '', match[1]).strip(' ，,；;：:')
+            topic = re.sub(r'(?:这个)?(?:话题|主题)$', '', match[1].removesuffix('了')).strip(' ，,；;：:')
             return ('block', topic) if topic else (None, None)
-        match = re.fullmatch(r'(?:以后|今后|从现在开始)?(?:可以|能|请继续)(?:主动)?(?:聊|提起|谈)(?:关于|有关)?' + topic_clause, text)
+        if (text.endswith(('吗', '么', '呢')) or '?' in original or '？' in original):
+            return None, None
+        match = re.fullmatch(r'(?:以后|今后|从现在开始)?(?:可以|能|请继续)主动(?:聊|提起|谈)(?:关于|有关)?' + topic_clause, text)
         if match:
-            topic = re.sub(r'(?:这个)?(?:话题|主题)$', '', match[1]).strip(' ，,；;：:')
+            topic = re.sub(r'(?:这个)?(?:话题|主题)$', '', match[1].removesuffix('了')).strip(' ，,；;：:')
             return ('unblock', topic) if topic else (None, None)
         return None, None
 
@@ -1123,11 +1127,8 @@ class ProactiveChatRecords(WorkContext):
                         ids = {int(number) for number, reason in zip(json.loads(row['memory_ids'] or '[]'), reasons)
                                if reason == 'interest'}
                 topic = '上一条主动聊天中的兴趣'
-            else:
-                matches = db.execute("""SELECT id FROM memories
-                    WHERE scope='global' AND status='confirmed' AND kind IN ('user','feedback','preference')
-                      AND instr(value,?)>0""", (topic,)).fetchall()
-                ids = {row['id'] for row in matches}
+            # 显式话题直接按文本持久化；不为寻找匹配 ID 扫描未授权的全局记忆。
+            db.execute('UPDATE proactive_chat_state SET companion_revision=companion_revision+1 WHERE id=1')
             if action == 'block':
                 for memory_id in ids or {None}:
                     db.execute("""INSERT INTO proactive_topic_blocks(topic,memory_id,source_message,created_at,revoked_at)
@@ -1137,15 +1138,14 @@ class ProactiveChatRecords(WorkContext):
                                 source_message, self.clock().isoformat()))
                 return {'action': action, 'topic': topic, 'memory_ids': sorted(ids)}
             rows = db.execute("""SELECT id,topic,memory_id FROM proactive_topic_blocks
-                WHERE revoked_at IS NULL AND (memory_id IN (SELECT value FROM json_each(?)) OR topic=?)""",
-                              (json.dumps(sorted(ids)), topic)).fetchall()
+                WHERE revoked_at IS NULL AND (topic=? OR topic=?||'#'||memory_id)""", (topic, topic)).fetchall()
             # 兼容旧版本把“摄影，我主动问时仍然可以聊”整句写成主题的记录。
             # 只清理由已知控制例外短语构成的旧别名，不把用户真正定义的逗号主题误删。
             legacy = re.compile(r'(?:我主动问|除非我先问|主动问时|仍然可以聊)')
             if topic:
                 legacy_rows = db.execute("""SELECT id,topic,memory_id FROM proactive_topic_blocks
                     WHERE revoked_at IS NULL AND memory_id IS NULL
-                      AND (topic LIKE ? OR topic LIKE ?)""", (topic + ',%', topic + '，%')).fetchall()
+                      AND (instr(topic,?)=1 OR instr(topic,?)=1)""", (topic + ',', topic + '，')).fetchall()
                 rows += [row for row in legacy_rows
                          if legacy.search(row['topic'][len(topic) + 1:])]
             if rows:
@@ -1153,13 +1153,14 @@ class ProactiveChatRecords(WorkContext):
                                ((self.clock().isoformat(), row['id']) for row in {row['id']: row for row in rows}.values()))
             return {'action': action, 'topic': topic, 'memory_ids': sorted(ids), 'revoked': len(rows)}
 
-    def active_proactive_topic_blocks(self):
+    def active_proactive_topic_blocks(self, db=None):
         now = self.clock().isoformat()
-        with self.store.session() as db:
+        with (self.store.session() if db is None else nullcontext(db)) as db:
             rows = db.execute("""SELECT topic,memory_id FROM proactive_topic_blocks
                 WHERE revoked_at IS NULL AND (expires_at IS NULL OR expires_at>?)""", (now,)).fetchall()
             return {'memory_ids': {row['memory_id'] for row in rows if row['memory_id'] is not None},
-                    'topics': {row['topic'].split('#', 1)[0] for row in rows if row['memory_id'] is None}}
+                    'topics': {row['topic'].removesuffix(f"#{row['memory_id']}") if row['memory_id'] is not None
+                               else row['topic'] for row in rows}}
 
     def last_proactive_interests(self):
         with self.store.session() as db:
@@ -1342,7 +1343,7 @@ class ProactiveChatRecords(WorkContext):
             row = db.execute('SELECT * FROM main_conversation_generations WHERE id=?', (generation,)).fetchone()
             state = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
             if (row is None or row['status'] != 'generating'
-                    or (row['source'] != 'reply' and state['activity_revision'] != row['activity_revision'])
+                    or (row['source'] != 'reply' and state['companion_revision'] != row['activity_revision'])
                     or (row['proactive_session_id'] is not None and row['proactive_session_id'] != state['proactive_session_id'])
                     or row['source'] == 'proactive' and (not state['enabled'] or state['paused'])):
                 raise StateConflict('聊天生成已过期，不发送原定消息')
@@ -1353,6 +1354,14 @@ class ProactiveChatRecords(WorkContext):
                     raise StateConflict('主动聊天回复与原会话不匹配')
             elif not row['main_session_id'] or row['main_session_id'] != (session_id or state['session_id']):
                 raise StateConflict('总会话回复与原会话不匹配')
+            if row['source'] == 'proactive':
+                awake, *_ = self._window(state, completed_at)
+                if (state['daily_date'] != completed_at.date().isoformat()
+                        or state['sent_count'] >= state['daily_limit']
+                        or not awake and state['sleep_sent_count'] >= state['sleep_limit']):
+                    raise StateConflict('主动聊天发送窗口已变化')
+                if mentions_blocked_topic(text, self.active_proactive_topic_blocks(db)['topics']):
+                    raise StateConflict('主动聊天内容命中禁聊限制')
             if check_memory is not None:
                 check_memory(db)
             if work_request is not None:
@@ -1473,7 +1482,7 @@ class ProactiveChatRecords(WorkContext):
             self._set_session_model(db, number, selection)
             db.execute('UPDATE main_conversation_sessions SET thinking_level=? WHERE id=?', (level, number))
             if space == 'proactive':
-                db.execute('UPDATE proactive_chat_state SET activity_revision=activity_revision+1 WHERE id=1')
+                db.execute('UPDATE proactive_chat_state SET companion_revision=companion_revision+1 WHERE id=1')
 
     def set_session_model(self, selection):
         with self.store.session() as db:
@@ -1557,7 +1566,7 @@ class ProactiveChatRecords(WorkContext):
         now = self.clock()
         consumed = state['sent_count'] if state['daily_date'] == now.date().isoformat() else 0
         db.execute('''UPDATE proactive_chat_state SET proactive_session_id=?,proactive_read_through=0,
-            generation_status='idle',next_due_at=?,activity_revision=activity_revision+1,updated_at=? WHERE id=1''',
+            generation_status='idle',next_due_at=?,companion_revision=companion_revision+1,updated_at=? WHERE id=1''',
                    (fallback, self._due(now, row=state, consumed=consumed), now.isoformat()))
         return True
 

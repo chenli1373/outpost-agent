@@ -1984,7 +1984,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 # Main/Companion use independent foreground lanes. Worker、工作流
                 # 和等待用户处理的任务不再把自动 Companion 当成排队任务；
                 # 共享模型预算仍由正式 dispatch budget 统一限制。
-                if pending_replies or foreground_busy():
+                if companion_reply_lock.locked():
                     try:
                         proactive.reserve(has_runnable_work=True)
                     except OperationalError:
@@ -4434,8 +4434,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if request.skill_no_arguments and (request.skill_scope != 'installed' or request.skill_version is None):
                 raise StateConflict('无参数调用需要指定已安装的 Skill 版本')
             if proactive is not None:
-                proactive.user_activity(proactive_only=True)
-                cancel_proactive_chat()
+                proactive.user_activity()
             scope, version = request.skill_scope, request.skill_version
             skill_catalog = {}
             selection = None
@@ -4750,8 +4749,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             require_task_model(task_id)
             receipt = runtime_service.runtime.inputs.enqueue(task_id, request.id, request.prompt)
             if proactive is not None:
-                proactive.user_activity(proactive_only=True)
-                cancel_proactive_chat()
+                proactive.user_activity()
             wake.set()
             return receipt
 
@@ -4779,8 +4777,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     raise HTTPException(422, '首轮指令仅用于后台分支')
                 require_task_model(task_id)
                 if proactive is not None:
-                    proactive.user_activity(proactive_only=True)
-                    cancel_proactive_chat()
+                    proactive.user_activity()
             handle = runtime_service.fork(task_id, request.artifact_id, name=request.name,
                                           background=request.background, prompt=request.prompt,
                                           source_session_id=request.source_session_id)
@@ -5404,8 +5401,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if not current or current['configuration'] != request.reference_configuration:
                     raise StateConflict('确认引用后模型配置已变化，请重新确认')
             if proactive is not None:
-                proactive.user_activity(proactive_only=True)
-                cancel_proactive_chat()
+                proactive.user_activity()
             reference_options = {'references': request.references} if request.references else {}
             if request.images:
                 reference_options['images'] = [ImageAttachment(item.path, item.mime_type) for item in request.images]
@@ -6186,7 +6182,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if source == 'reply':
                 return False
             if source == 'proactive':
-                return bool(pending_replies or foreground_busy())
+                return companion_reply_lock.locked()
             return bool(foreground_busy() or active or evaluation_job or repair_job
                         or extraction_job or runtime_runnable()
                         or store.has_runnable_ticket(workflows, model_id)
@@ -6201,6 +6197,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if current != selection:
                 raise StateConflict('主会话模型配置已变化，请重新发送')
         def notify_proactive(message_id):
+            if main_reply_lock.locked():
+                return  # 仅在陪伴会话保留未读，不打断前台工作。
             if clawbot is not None and clawbot.status == 'connected':
                 clawbot.connector.enqueue_proactive_reminder(message_id)
             if desktop_notifications is not None and not any(
@@ -6407,7 +6405,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 cancel_dream()
             except KeyError as error:
                 raise HTTPException(404, '主会话不存在') from error
-            cancel_proactive_chat()
             return {'model_selection': selection, 'api_changed': changed} if selection else {}
 
     @app.post('/main-conversation/fork')
@@ -6432,7 +6429,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             selection = daily_model_choice(request.alias)
             proactive.set_session_model(selection)
             cancel_dream()
-            cancel_proactive_chat()
             return selection
 
     @app.post('/main-conversation/sessions/{session_id}/manage')
@@ -6935,7 +6931,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 validate_share()
             elif is_proactive:
                 require_proactive_session(proactive_session_id)
-            interrupt_automatic_chat()
+            if is_proactive:
+                interrupt_automatic_chat()
             if card and proactive.active_session_id() != bound_owner:
                 raise StateConflict('请在原总会话核对任务。')
             if (request.entry == 'desktop' and not is_proactive and wechat_generation is None and session_id is None

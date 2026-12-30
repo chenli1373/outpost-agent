@@ -187,6 +187,8 @@ def backup_dispatch_upgrade(path, *, upgrade_runtime=True):
             for table, columns in required_columns.items())
         chat_upgrade = 'main_conversation_generations' in tables and not any(
             row[1] == 'main_session_id' for row in original.execute('PRAGMA table_info(main_conversation_generations)'))
+        if 'proactive_chat_state' in tables:
+            chat_upgrade |= not any(row[1] == 'companion_revision' for row in original.execute('PRAGMA table_info(proactive_chat_state)'))
         if 'main_conversation_messages' in tables:
             chat_upgrade |= not {'main_work_index', 'main_conversation_memory_recall'} <= tables
         if 'main_dream_queue' in tables:
