@@ -1294,6 +1294,7 @@ function noticeEntry(host,{item,time}) {
   const meta=element(open,'span','','notice-meta');
   element(meta,'span',states[item.status]||'状态更新','result-kind').dataset.tone=tone;
   if(item.session_id!==current.id)element(meta,'span','其他会话');
+  if(item.accessible&&item.failure_reason_text)element(open,'span',item.failure_reason_text,'notice-reason');
   if(item.opened_at)element(meta,'span','已打开成果');
   if(item.desktop_delivery==='sent')element(meta,'span','已发系统通知');
   if(!item.read_at) {

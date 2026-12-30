@@ -285,8 +285,14 @@ function updateTaskCards() {
     const article=messageNodes.get(notice.id)?.article;
     if(!article)continue;
     const available=messageNodes.get(notice.receipt)?.article.querySelector('[data-task]');
-    article.hidden=!!available;
-    if(!available) {
+    // 原卡可能已滚出视野；失败通知是本次执行的独立回复，不随原卡折叠。
+    const failure=notice.accessible&&notice.failure_reason_text;
+    article.hidden=!!available&&!failure;
+    if(failure) {
+      article.replaceChildren();
+      element(article,'div',`「${notice.title||'后台任务'}」未完成。${failure}`,'message-text');
+      button(article,'查看任务详情',()=>openNotice(notice),'receipt-link');
+    } else if(!available) {
       article.replaceChildren();
       const task=workStore.tasks.get(notice.task_id);
       if(task&&!task.restricted)button(article,`${notice.title||task.title} · ${states[notice.status]||'进展更新'}　›`,()=>openNotice(notice),'work-output');
