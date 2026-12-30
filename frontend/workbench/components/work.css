@@ -30,7 +30,7 @@
 .work-metrics{border:0;background:transparent;justify-content:flex-start;padding:2px 0;min-height:24px;}
 .work-metrics span+span:before{content:'·';margin-right:10px;}.work-metrics:hover{color:var(--blue)}
 .work-card p{margin:0}.work-card .button-row{margin:0;gap:6px;}
-.work-question{padding:10px 12px;border-radius:10px;background:var(--surface-soft);color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere;}
+.work-question{min-width:0;max-width:100%;box-sizing:border-box;padding:10px 12px;border-radius:10px;background:var(--surface-soft);color:var(--text);white-space:pre-wrap;overflow-wrap:anywhere;}
 .work-output,.work-option{display:grid;gap:3px;width:100%;text-align:left;color:var(--text);border:none;background:transparent;padding:10px 12px;border-radius:10px;line-height:1.45;overflow-wrap:anywhere;}
 .work-output{background:var(--surface-soft);color:var(--blue);font-size:var(--control)}
 .work-option strong{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;font-size:var(--control);font-weight:550;}

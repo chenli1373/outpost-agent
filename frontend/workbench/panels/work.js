@@ -663,7 +663,7 @@ function createWorkBoard(host,tab) {
         // 工作观察是任务失败的另一条可见入口。优先使用任务本身的
         // 可读失败原因，不能让观察摘要把它降级成笼统的“需要核对”。
         const observation=task ? workActivity(task) : null;
-        element(copy,'small',observation?.reason||suggestion.reason||'有一项工作状态需要核对。');
+        element(copy,'small',task?.question_title||observation?.reason||suggestion.reason||'有一项工作状态需要核对。');
         const actions=element(card,'span','','work-observation-actions');
         button(actions,'稍后',event=>{event.stopPropagation();control(suggestion,'snooze');},'work-observation-action');
         button(actions,'忽略',event=>{event.stopPropagation();control(suggestion,'dismiss');},'work-observation-action');
@@ -735,7 +735,7 @@ function boardTask(host,row,tuck,time) {
   const body=element(open,'span','','task-copy');
   element(body,'strong',task.title);
   const step=group==='进行中'&&task.steps?.find(s=>s.status==='running');
-  const detail=activity.reason||step?.title;
+  const detail=task.question_title||activity.reason||step?.title;
   if(!done)element(body,'span',[label,detail].filter(Boolean).join(' · '),'task-status').dataset.tone=tone||'queued';
   const meta=element(body,'span','','task-info');
   if(task.source_session_id&&task.source_session_id!==current.id)
@@ -977,7 +977,7 @@ function workDetail(task,tab='overview',previous=null,saved=null,back=null) {
   else if(task.timing)element(meta,'span',workClock(task)).dataset.workClock=task.id;
   if(task.desired_revision>1||waiting)element(host,'small',`要求第 ${task.desired_revision} 版 · ${task.applied_revision===task.desired_revision?'已采用':'尚未采用'}`);
   if(activity.reason)element(host,'p',activity.reason);
-  if(needsInput&&task.pending_question)element(host,'p',task.pending_question,'work-question');
+  if(needsInput&&task.pending_question)readReply(element(host,'div','','work-question message-text'),task.pending_question);
   initialDecision(host,task);
   if(!hasInitialAuthorization){
     if(activity.group==='异常'||task.status==='paused')button(host,'查看执行记录与可用操作',()=>detail(task),'result-link');
