@@ -1,4 +1,6 @@
 """给已提交的 work_notice 增加定位和阅读状态；不复制正文、产物或权限。"""
+import json
+
 from ..database import StateConflict
 from .work_presentation import WORK_TITLE_SQL
 
@@ -53,6 +55,18 @@ _DETAILS = '''    LEFT JOIN runtime_permissions p ON p.task_id=t.id
 _ACCESS = '''(p.state='declared' OR (p.state='authorized' AND
     julianday(p.expires_at)>julianday('now')))
     AND NOT EXISTS (SELECT 1 FROM runtime_events x WHERE x.task_id=t.id AND x.type='material_scope_reset' AND x.id>e.id)'''
+
+
+def attach_failures(db, rows, describe):
+    """按会话当前页回填原因，不依赖全局通知分页，也不把原因写回历史或模型上下文。"""
+    notices = {row['id']: row for row in rows if row['source'] == 'work_notice'}
+    if not notices:
+        return
+    query = """SELECT n.message, n.task, json_extract(e.detail,'$.status'), json_extract(e.detail,'$.reason')
+        """ + _VISIBLE + _DETAILS + _FILTER + ' AND ' + _ACCESS + ' AND n.message IN (SELECT value FROM json_each(?))'
+    for message, task, status, reason in db.execute(query, (json.dumps(list(notices)),)):
+        if text := describe(status, reason):
+            notices[message]['content'] = f'任务 #{task} 未完成。失败原因：{text}'
 
 
 def page(db, *, before=None, limit=40):

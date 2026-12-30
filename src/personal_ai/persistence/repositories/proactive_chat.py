@@ -28,7 +28,8 @@ class StaleQuestion(StateConflict):
 
 
 class ProactiveChatRecords(WorkContext):
-    def __init__(self, store, *, clock=None, interval=None):
+    def __init__(self, store, *, clock=None, interval=None, notice_failure=None):
+        self.notice_failure = notice_failure
         self.store = store
         self.clock = clock or (lambda: datetime.now().astimezone())
         self.interval = interval or random.uniform
@@ -2246,4 +2247,6 @@ class ProactiveChatRecords(WorkContext):
                 attach_receipts(db, rows)
                 attach_choices(db, rows)
                 attach_lookups(db, rows)
+                if self.notice_failure:
+                    work_notices.attach_failures(db, rows, self.notice_failure)
             return rows

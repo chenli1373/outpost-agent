@@ -1106,6 +1106,14 @@ class PersonaBindingRequest(BaseModel):
     version: int = Field(gt=0)
 
 
+def _notice_failure(status, reason):
+    if status not in {'failed', 'interrupted', 'context_limit', 'output_limit', 'iteration_limit'}:
+        return None
+    code = reason if isinstance(reason, str) else status
+    return (work_failure_message(code) or work_failure_message(status)
+            or '本次执行未记录具体原因，请查看任务详情中的执行过程。')
+
+
 def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *, model_id='test', weekly_inbox=None,
                context_budget=None, runtime_service=None, mcp_registry=None, desktop_notifications=None, model_catalog=None,
                work_rules_root=None, launch_directory=None, project_archive_root=None, persona_file=None, skill_install_root=None, wechat_client=None):
@@ -2081,7 +2089,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             material_inbox = InboxArchive(inbox_root, store) if unified_inbox else None
             load_registered_models()
             discovery = DiscoveryRecords(store)
-            proactive = ProactiveChatRecords(store)
+            proactive = ProactiveChatRecords(store, notice_failure=_notice_failure)
             proactive.restart()
             memory = Memory(store)
             skill_sets = {}
@@ -2901,12 +2909,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             # 重试会改变任务当前状态，历史通知只能引用自身的终态事件。
             for item in page['items']:
                 reason = item.pop('outcome_reason', None)
-                if item['accessible'] and item['status'] in {
-                    'failed', 'interrupted', 'context_limit', 'output_limit', 'iteration_limit',
-                }:
-                    code = reason if isinstance(reason, str) else item['status']
-                    item['failure_reason_text'] = (work_failure_message(code)
-                        or '本次执行未记录具体原因，请查看任务详情中的执行过程。')
+                if item['accessible'] and (text := _notice_failure(item['status'], reason)):
+                    item['failure_reason_text'] = text
             return page
 
         @app.post('/main-conversation/{session_id}/work-snapshot')
