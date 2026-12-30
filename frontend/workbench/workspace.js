@@ -4834,6 +4834,12 @@ async function detail(task) {
         element(next,'strong','下一步');
         element(next,'p',guidance);
       }
+      if (data.failure_reason_text) {
+        const failure = element(body,'section','','detail-card task-failure-reason');
+        element(failure,'strong','失败原因');
+        element(failure,'p',data.failure_reason_text);
+        element(failure,'small','这是本轮执行记录中的可读说明，不是泛化的状态提示。');
+      }
       if (data.issue) {
         const issue = element(body,'section','','detail-card');
         element(issue,'strong',data.status==='completed'?'需要核对结果':'发生了需要处理的情况');
