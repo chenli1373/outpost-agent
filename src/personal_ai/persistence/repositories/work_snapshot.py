@@ -4,7 +4,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
-from . import deliveries, work_notices
+from . import deliveries, work_notices, work_proactivity
 from .session_inputs import SessionInputs
 from .usage_view import task_usage
 from .work_presentation import WORK_TITLE_SQL
@@ -191,4 +191,5 @@ def snapshot(db, owner, known, runtime, *, statuses=(), query=None,
         next_before = dict(updated_at=rows[-1]['updated_at'], task_id=rows[-1]['id'])
     return dict(version=1, session_id=owner, scope='global', as_of=datetime.now(timezone.utc).isoformat(),
                 order=[r['id'] for r in rows], changed=changed, has_more=has_more,
-                next_before=next_before, notices=work_notices.page(db))
+                next_before=next_before, notices=work_notices.page(db),
+                suggestions=work_proactivity.evaluate(db, rows))

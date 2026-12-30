@@ -56,7 +56,7 @@ from ...application.task_learning import TaskLearning
 from ...application.project_work import ProjectWork
 from ...application.work_rules import project_work_prompt, revision
 from ...application.project_followup import ProjectFollowup
-from ...persistence.repositories import project_watch, work_notices, work_snapshot
+from ...persistence.repositories import project_watch, work_notices, work_snapshot, work_proactivity
 from ...persistence.repositories.project_watch import claim_notices
 from ...skills.management import SkillManagement
 from ...runtime.contracts import Message
@@ -2856,8 +2856,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             approvals = {item['task_id'] for item in pending if item['type'] not in {'runtime_watch', 'runtime_recovery'}}
             attention = {item['id'] for item in tasks if item['status'] in ATTENTION}
             attention.update(item['task_id'] for item in pending)
+            with store.session() as db:
+                suggestions = work_proactivity.evaluate(db, tasks, limit=6)
             return {'total': len(tasks), 'running': sum(item['status'] in {'running', 'pending'} for item in tasks),
-                    'pending_approval': len(approvals), 'needs_attention': len(attention - approvals)}
+                    'pending_approval': len(approvals), 'needs_attention': len(attention - approvals),
+                    'suggestions': suggestions}
 
         @app.post('/main-conversation/{session_id}/work-snapshot')
         def main_work_snapshot(session_id: int, request: WorkSnapshotRequest):
