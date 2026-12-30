@@ -847,7 +847,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             if re.fullmatch(r'/(?:main-conversation|proactive-chat/session|runtime/tasks)/[1-9][0-9]{0,18}/usage'
                             r'|/main-conversation/[1-9][0-9]{0,18}/tasks/[1-9][0-9]{0,18}/requirements'
                             r'|/runtime/(?:project-permissions(?:\?.*)?|smart-trust\?desktop_mode=(?:auto|full))'
-                            r'|/runtime/work-notices(?:/preferences|\?before=[1-9][0-9]{0,18})?|/proactive-access\?session_id=[1-9][0-9]{0,18}', self.path):
+                            r'|/runtime/work-notices(?:/preferences|\?before=[1-9][0-9]{0,18})?', self.path):
                 return self.workbench_data()
             if re.fullmatch(r'/conversation-models(?:/(?:main|work|proactive)/[0-9]{1,18})?|/conversations/work(?:/[1-9][0-9]{0,17})?|/console/(?:sandbox|system|recovery|trace/[1-9][0-9]*|budget|skills|connections|quality)|/model-connections', self.path):
                 return self.console_request()
@@ -946,7 +946,9 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 self.reply((directory / 'workspace.js').read_bytes(), 'text/javascript')
             elif self.path == '/settings':
                 self.chat(None)
-            elif self.path in ('/proactive', '/proactive-sessions') or re.fullmatch(r'/proactive-session/[1-9][0-9]*', self.path):
+            elif (self.path in ('/proactive', '/proactive-sessions')
+                  or re.fullmatch(r'/proactive-session/[1-9][0-9]*', self.path)
+                  or re.fullmatch(r'/proactive-access\?session_id=[1-9][0-9]*', self.path)):
                 self.chat(None)
             elif self.path == '/memory':
                 self.chat(None)
