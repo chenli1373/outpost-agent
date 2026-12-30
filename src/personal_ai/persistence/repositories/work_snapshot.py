@@ -135,11 +135,20 @@ def result_evidence(db, task, artifacts):
     return ' · '.join(notes)
 
 
-def _card(db, row):
+def _card(db, row, owner):
     item = {key:row[key] for key in ('id', 'status', 'created_at', 'updated_at', 'latest_receipt', 'first_receipt',
             'origin', 'permission_state', 'input_revision', 'desired_revision', 'applied_revision', 'result_revision',
             'work_display', 'execution_priority', 'attempt_id', 'block_reason')}
     item['source_session_id'] = row['source_session']
+    # 工作台是全局成果视图，但要求修改仍须在任务来源会话完成，避免把
+    # 当前会话的补充误写入另一会话的任务上下文。这里返回展示层能力提示，
+    # 最终提交仍由 requirements 接口用 edit_base 重新校验。
+    editable_status = row['status'] in ('running', 'completed') or (
+        row['status'] == 'blocked' and row['block_reason'] == 'user_input_required')
+    item['can_edit_requirements'] = bool(
+        owner == row['source_session'] and editable_status and
+        row['permission_state'] in ('declared', 'authorized')
+    )
     if row['permission_state'] not in ('declared', 'authorized'):
         return dict(item, restricted=True)
     task = row['id']
@@ -189,7 +198,7 @@ def snapshot(db, owner, known, runtime, *, statuses=(), query=None,
         revision = sha256(json.dumps([tuple(row), deps], sort_keys=True).encode()).hexdigest()
         if known.get(str(row['id'])) == revision:
             continue
-        item = _card(db, row)
+        item = _card(db, row, owner)
         if item.get('timing', {}).get('phase') == 'queued':
             item['wait_reason'] = runtime.execution_wait_reason(row['id'], db=db)
         if row['status'] == 'blocked' and row['permission_state'] == 'declared':
