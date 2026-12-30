@@ -1980,7 +1980,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     except OperationalError:
                         logger.info('本周反馈暂未整理，空闲后再试')
             if (proactive_clock_ready and runner is not None and chat_job is None
-                    and (proactive_defer_pending or proactive.ready())):
+                    and (proactive_defer_pending or proactive.ready(check_budget=True))):
                 # Main/Companion use independent foreground lanes. Worker、工作流
                 # 和等待用户处理的任务不再把自动 Companion 当成排队任务；
                 # 共享模型预算仍由正式 dispatch budget 统一限制。

@@ -1,5 +1,10 @@
 """主动交流的内容边界。手动回复不受主动选题限制。"""
+import re
 import unicodedata
+from datetime import timedelta
+from typing import Literal
+
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 def topic_key(text: str) -> str:
@@ -27,3 +32,51 @@ def permitted_turns(history, topics):
     return [item for turn in turns
             if not any(mentions_blocked_topic(row['content'], topics) for row in turn)
             for item in turn]
+
+
+# 只接收独立的直接表达。引用、疑问、假设和泛泛道别不作为设置变更。
+_REST_TODAY = re.compile(
+    r'(?:^|[，,。；;！!\n])\s*(?:今天|今晚|今晚上)(?:就)?(?:先)?'
+    r'(?:(?:聊)?到这(?:儿|里)?|不聊了|(?:别|不要)(?:再)?(?:主动)?(?:找我聊天|打扰我|发消息))'
+    r'(?:了)?(?:吧|啦|哈)?[。！!\s]*$')
+
+
+def quiet_until(content, now):
+    if _REST_TODAY.search(content):
+        return (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+    return None
+
+
+class Decision(BaseModel):
+    """一次调用只评估一个已占用机会；理由只保存枚举，不存模型推理。"""
+    model_config = ConfigDict(extra='forbid', strict=True, str_strip_whitespace=True)
+    candidate: int = Field(gt=0)
+    action: Literal['SEND', 'SKIP', 'DEFER']
+    reason: Literal['follow_up', 'interest', 'casual', 'timing', 'repeated', 'resolved', 'weak', 'restricted']
+    text: str = Field(default='', max_length=400)
+    minutes: int | None = Field(default=None, ge=15, le=1440)
+
+    @model_validator(mode='after')
+    def consistent(self):
+        send = self.action == 'SEND'
+        if send != bool(self.text) or send != (self.reason in {'follow_up', 'interest', 'casual'}):
+            raise ValueError('主动决策与正文不一致')
+        if (self.action == 'DEFER') != (self.minutes is not None):
+            raise ValueError('只有延后决策需要复核时间')
+        return self
+
+
+def decision_instruction(item):
+    return (f'你是陪伴聊天助手。现在只是一次交流机会评估，不是必须发消息。候选编号 {item["id"]}，'
+            f'类型 {item["kind"]}。判断现在开口是否自然、有新意、值得打扰。'
+            'conversation 表示可选接续，experience 表示可能值得回访，casual 表示自由闲聊而非追问旧事。'
+            '无历史时可以分享一个轻松、有趣的小想法，不假装认识用户。无需每次都提问。'
+            '尊重用户表明的休息期限，期限内不得发送。不催回复，不接续已结束、取消、重复、禁聊或缺乏依据的话题；没有合适的内容就跳过。'
+            '未获回复时不要换词追问。没有可靠日期时用“上次”。禁止声称获得实时信息。'
+            '只输出一个 JSON 对象，candidate 必须是本次候选编号（整数）。'
+            '值得发送时：{"candidate":编号,"action":"SEND","reason":"casual","text":"简短自然的中文正文"}，'
+            'reason 按实际选择 follow_up、interest 或 casual。'
+            '时机稍早时：{"candidate":编号,"action":"DEFER","reason":"timing","minutes":60}，'
+            'minutes 是 15 到 1440 之间的整数。'
+            '不值得发时：{"candidate":编号,"action":"SKIP","reason":"weak"}，'
+            'reason 可选 repeated、resolved、weak、restricted。不要输出代码围栏、分析或其他字段。')
