@@ -15,7 +15,7 @@ class WorkStore {
     this.controller=new AbortController();
     this.epoch++;
     this.key=key; this.space=space; this.owner=id;
-    this.tasks.clear(); this.order=[]; this.notices=null; this.usage=null;
+    this.tasks.clear(); this.order=[]; this.notices=null; this.suggestions=[]; this.usage=null;
     this.error=null; this.loading=false; this.again=false; this.usageSeq=0;
     this.ready=false;this.highlight=null;
     if(id !== null && id !== undefined && id !== '') {this.initial=this.refresh(); this.readUsage();}
@@ -51,14 +51,15 @@ class WorkStore {
       if(data.order.some(id=>!next.has(id))) {this.tasks.clear();this.order=[];throw Error('正在重新核对任务');}
       const dirty=!this.ready || this.error || data.changed.length || next.size!==this.tasks.size ||
         data.order.some((id,i)=>this.order[i]!==id) ||
-        JSON.stringify(data.notices)!==JSON.stringify(this.notices);
+        JSON.stringify(data.notices)!==JSON.stringify(this.notices) ||
+        JSON.stringify(data.suggestions)!==JSON.stringify(this.suggestions);
       if(this.ready) {
         const watermark=this.notices?.items?.[0]?.id||0;
         const latest=data.notices?.items?.find(i=>i.session_id===this.owner&&i.status==='completed'&&!i.read_at&&i.accessible);
         this.highlight=latest&&(latest.id>watermark||latest.id===this.highlight)?latest.id:null;
       }
       if(this.error)this.readUsage();
-      this.tasks=next; this.order=data.order; this.notices=data.notices;
+      this.tasks=next; this.order=data.order; this.notices=data.notices; this.suggestions=Array.isArray(data.suggestions)?data.suggestions:[];
       this.error=null; this.ready=true;
       if(dirty) this.changed('tasks');
     } catch(error) {
