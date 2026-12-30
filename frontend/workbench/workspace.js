@@ -3531,7 +3531,9 @@ function hubChoices(content, plan) {
     if (row.needs_decision?.length) {
       element(card,'p',row.needs_decision.join('。'));
       button(card,'核对待处理事项',()=>show('待我处理'),'secondary');
-    } else if (row.blocker) element(card,'p','这一步遇到了问题，请查看任务详情。');
+    } else if (row.blocker) {
+      element(card,'p',row.blocker_text || '这一步遇到了问题，请查看任务详情。','hub-failure');
+    }
     if (row.next_step) element(card,'p',`已完成 ${row.steps_done} 步，下一步是${row.next_step}`);
     if (row.artifacts?.length || row.deliveries.length || row.sources?.length || row.completed_steps?.length) {
       const details = element(card,'details');
