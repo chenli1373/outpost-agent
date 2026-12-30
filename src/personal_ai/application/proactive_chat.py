@@ -18,7 +18,7 @@ from sqlite3 import OperationalError
 
 from ..adapters.pi.runner import WorkerError, WorkRoute
 from ..domain.client_controls import CLIENT_CONTROLS, DESKTOP_CONTROLS, INBOX_CONTROLS, WECHAT_READ, SCHEDULE_ACTIONS
-from ..domain.proactivity import Decision, decision_instruction, mentions_blocked_topic, permitted_turns
+from ..domain.proactivity import Decision, decision_instruction, mentions_blocked_topic, permitted_turns, repeated_wording, slower_until
 from ..domain.questions import QUESTION_GUIDE
 from ..domain.session import ImageAttachment
 from ..domain.work_versions import DRAFT_GUIDE
@@ -191,9 +191,6 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         if not workspace_chat or source != 'reply' or proactive_session:
             runner.session_cwd = None
         runner.replay_shell = False
-        model_budget = budget = await agent_budget(runner, budget)
-        if budget is None:
-            raise StateConflict('聊天需要已配置的上下文和输出额度')
         history = records.messages(limit=64, proactive_session=proactive_session, session_id=session_id, include_notices=False)
         # 原始聊天供用户回查。网络确认、工作检索和两个聊天角色只使用过滤后的历史。
         with records.store.session() as db:
@@ -250,6 +247,12 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             message_id = records.complete(generation, text, proactive_session=proactive_session,
                                           session_id=session_id)
             return message_id
+        if proactive_session and source == 'reply' and (until := slower_until(previous['content'], records.clock())):
+            return records.complete(generation, f'好，我会少些主动打扰，到 {until:%m 月 %d 日 %H:%M} 自动恢复原来的频率。',
+                                    proactive_session=True)
+        model_budget = budget = await agent_budget(runner, budget)
+        if budget is None:
+            raise StateConflict('聊天需要已配置的上下文和输出额度')
         if proactive_session:
             proactive_meta = records.proactive_session()
             handoff = proactive_meta.get('handoff_summary') or ''
@@ -689,7 +692,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 records.settle_silently(generation, decision, check_memory)
                 return None
             text = decision.text
-            if any(row['source'] == 'proactive' and row['content'].strip() == text for row in history):
+            recent = [row['content'] for row in history if row['source'] == 'proactive'][-6:]
+            if repeated_wording(text, recent) or records.cooling_down(generation, decision):
                 records.settle_silently(generation, Decision(candidate=decision.candidate,
                                          action='SKIP', reason='repeated'), check_memory)
                 return None

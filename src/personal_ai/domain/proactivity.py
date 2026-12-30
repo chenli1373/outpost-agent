@@ -54,11 +54,15 @@ class Decision(BaseModel):
     action: Literal['SEND', 'SKIP', 'DEFER']
     reason: Literal['follow_up', 'interest', 'casual', 'timing', 'repeated', 'resolved', 'weak', 'restricted']
     text: str = Field(default='', max_length=400)
+    topic: str = Field(default='', max_length=32)
+    intent: Literal['ask', 'share', 'revisit'] | None = None
     minutes: int | None = Field(default=None, ge=15, le=1440)
 
     @model_validator(mode='after')
     def consistent(self):
         send = self.action == 'SEND'
+        if send and not (topic_key(self.topic) and self.intent):
+            raise ValueError('发送必须包含主题和意图')
         if send != bool(self.text) or send != (self.reason in {'follow_up', 'interest', 'casual'}):
             raise ValueError('主动决策与正文不一致')
         if (self.action == 'DEFER') != (self.minutes is not None):
@@ -74,9 +78,39 @@ def decision_instruction(item):
             '尊重用户表明的休息期限，期限内不得发送。不催回复，不接续已结束、取消、重复、禁聊或缺乏依据的话题；没有合适的内容就跳过。'
             '未获回复时不要换词追问。没有可靠日期时用“上次”。禁止声称获得实时信息。'
             '只输出一个 JSON 对象，candidate 必须是本次候选编号（整数）。'
-            '值得发送时：{"candidate":编号,"action":"SEND","reason":"casual","text":"简短自然的中文正文"}，'
-            'reason 按实际选择 follow_up、interest 或 casual。'
+            '值得发送时：{"candidate":编号,"action":"SEND","reason":"casual","topic":"核心主题","intent":"share","text":"简短自然的中文正文"}，'
+            'reason 按实际选择 follow_up、interest 或 casual。topic 用不含身份信息的简短主题名，同义词统一。intent 选 ask、share 或 revisit。历史主动消息若已表达过相同意图，换词也应 SKIP，除非用户提供了实质新进展。'
             '时机稍早时：{"candidate":编号,"action":"DEFER","reason":"timing","minutes":60}，'
             'minutes 是 15 到 1440 之间的整数。'
             '不值得发时：{"candidate":编号,"action":"SKIP","reason":"weak"}，'
             'reason 可选 repeated、resolved、weak、restricted。不要输出代码围栏、分析或其他字段。')
+
+
+def repeated_wording(text, recent):
+    """精确与高重合改写本地拦截；低重合的语义重复由同轮主题/意图判断补足。"""
+    key = topic_key(text)
+    grams = set(zip(key, key[1:]))
+    for old in recent:
+        previous = topic_key(old)
+        if key == previous:
+            return True
+        if len(grams) >= 6:
+            other = set(zip(previous, previous[1:]))
+            if 2 * len(grams & other) >= 0.8 * (len(grams) + len(other)):
+                return True
+    return False
+
+
+_LESS_OFTEN = re.compile(
+    r'(?:^|[，,。；;！!\n])\s*(今天|这几天|最近)?(?:我)?(?:有点|比较|很)?(?:忙|没空)?[，, ]*'
+    r'(?:请|先)?(?:少(?:主动)?(?:找我|跟我)(?:聊天|说话|聊聊)?|少(?:发|给我发)(?:点|些)?消息|降低主动聊天频率)'
+    r'(?:吧|了|啦)?[。！!\s]*$')
+
+
+def slower_until(content, now):
+    match = _LESS_OFTEN.search(content)
+    if match:
+        if match[1] == '今天':
+            return (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+        return now + timedelta(days=3)
+    return None

@@ -1,7 +1,7 @@
 """陪伴整理只引用已授权的用户发言，不持久化模型生成的私人摘要。"""
 from datetime import datetime, timedelta
 
-from ...domain.proactivity import mentions_blocked_topic
+from ...domain.proactivity import mentions_blocked_topic, topic_key
 from ...personalization.privacy import contains_credential
 from ...personalization.retirement import SourceFilter, revision
 from ..database import StateConflict
@@ -49,7 +49,7 @@ def _materials(records, db, owner, after, now):
 
     def safe(mid, text):
         return (0 < len(text) <= 800 and not contains_credential(text) and not mentions_blocked_topic(text, topics)
-                and policy.project(mid, text) == text and not records._topic_control(text)[0])
+                and policy.project(mid, text) == text and not records.is_companion_control(text, now))
 
     return ([dict(row) for row in reversed(rows) if safe(row['id'], row['content'])],
             [dict(id=row['id'], content=row['content']) for row in active
@@ -125,7 +125,7 @@ def apply(records, db, job, result):
             revision=opportunities.signature(text), kind=idea.kind, now=now, available=start,
             expires=start+timedelta(days=idea.window_days), source=idea.source,
             priority=3 if idea.kind == 'experience' else 2, confidence=0.8,
-            cooldown=opportunities.signature(idea.topic.casefold()))
+            cooldown=opportunities.signature('revisit:' + topic_key(idea.topic)))
     # 一次即时发言先成为待判断项；整理后无可接续内容（包括取消本身）就撤下，
     # 否则同一次取消会同时关闭旧经历并派生新的回访。
     db.executemany("""UPDATE proactive_opportunities SET status='cancelled',reason='no_follow_up',updated=?

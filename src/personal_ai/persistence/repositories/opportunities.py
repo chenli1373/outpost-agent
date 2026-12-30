@@ -1,8 +1,8 @@
 """主动机会：与消息、生成共用事务；只引用来源，不另存聊天内容。"""
-from datetime import timedelta
+from datetime import datetime, timedelta
 from hashlib import sha256
 
-from ...domain.proactivity import mentions_blocked_topic
+from ...domain.proactivity import mentions_blocked_topic, topic_key
 from ...personalization.retirement import SourceFilter
 from ..database import StateConflict
 
@@ -86,7 +86,11 @@ def select(db, owner, now, topics, slot):
         ORDER BY priority DESC,confidence DESC,expires,id LIMIT 16""", (owner, stamp, stamp)).fetchall()
     for row in rows:
         if _permitted(db, row, topics, visibility):
-            return row['id']
+            if not recently_sent(db, owner, row['cooldown_key'], now):
+                return row['id']
+            db.execute("UPDATE proactive_opportunities SET status='skipped',reason='cooldown',updated=? WHERE id=?",
+                       (stamp, row['id']))
+            continue
         db.execute("UPDATE proactive_opportunities SET status='cancelled',reason='restricted',updated=? WHERE id=?",
                    (stamp, row['id']))
     # 到期时钟是独立的自然交流机会，无需用户先输入。相同时间槽只评估一次。
@@ -116,3 +120,49 @@ def finish(db, generation, now, *, status, reason, message=None, review=None):
     db.execute("""UPDATE proactive_opportunities SET status=?,reason=?,updated=?,message=?,
         next_check=coalesce(?,next_check) WHERE generation=? AND status='claimed'""",
         (status, reason, now.timestamp(), message, review.timestamp() if review else None, generation))
+
+
+def mark_reply(db, owner, text, now, *, control=False):
+    """只关联紧随其后的第一条用户发言，不将无关长答或简短礼貌回复升级为喜好。"""
+    row = db.execute("""SELECT o.id,m.content FROM proactive_opportunities o
+        JOIN main_conversation_messages m ON m.id=o.message AND m.session_id=o.binding
+        WHERE o.scope='companion' AND o.binding=? AND o.status='sent' AND o.updated>=?
+          AND (o.feedback IS NULL OR o.feedback='opened')
+          AND m.id=(SELECT max(id) FROM main_conversation_messages WHERE session_id=?)""",
+        (owner, now.timestamp()-86400, owner)).fetchone()
+    if not row:
+        return
+    key = topic_key(text)
+    reply_terms = set(zip(key, key[1:], key[2:]))
+    prompt = topic_key(row['content'])
+    overlap = reply_terms & set(zip(prompt, prompt[1:], prompt[2:]))
+    feedback = 'brief' if len(key) <= 6 else 'continued' if len(overlap) >= 2 else 'answered'
+    if control or any(term in key for term in ('不想聊', '别再问', '没兴趣', '不感兴趣', '不想再聊')):
+        feedback = 'control' if control else 'declined'
+    db.execute('UPDATE proactive_opportunities SET feedback=? WHERE id=?', (feedback, row['id']))
+
+
+def pace(db, owner, now):
+    """只用本会话最近的实际互动，慢下来不改变永久偏好和用户的配置。"""
+    until = db.execute("SELECT value FROM settings WHERE key='companion_slower_until'").fetchone()
+    if until and now.timestamp() < float(until[0]):
+        return 2.0
+    rows = db.execute("""SELECT feedback,updated FROM proactive_opportunities
+        WHERE scope='companion' AND binding=? AND status='sent' AND updated>=?
+        ORDER BY updated DESC LIMIT 8""", (owner, now.timestamp()-28*86400)).fetchall()
+    if not rows:
+        return 1.0
+    if rows[0]['feedback'] in (None, 'opened'):
+        return 1.4 if len(rows) > 1 and rows[1]['feedback'] in (None, 'opened') else 1.05
+    # 只有多个不同日期的独立接续才轻微偏向相应时段，仍不突破用户设定的硬门槛。
+    days = {datetime.fromtimestamp(row['updated'], now.tzinfo).date() for row in rows
+            if row['feedback'] == 'continued' and
+            abs(datetime.fromtimestamp(row['updated'], now.tzinfo).hour-now.hour) <= 2}
+    return 0.9 if len(days) >= 3 else 1.0
+
+
+def recently_sent(db, owner, cooldown, now):
+    return bool(cooldown and db.execute("""SELECT 1 FROM proactive_opportunities
+        WHERE scope='companion' AND binding=? AND status='sent' AND cooldown_key=?
+        AND updated>=? AND (feedback IS NULL OR feedback!='continued') LIMIT 1""",
+        (owner, cooldown, now.timestamp()-3*86400)).fetchone())
