@@ -637,20 +637,19 @@ function createWorkBoard(host,tab) {
     if(inbox&&rows.length)element(list,'p',restore?'恢复后会回到待处理或异常。':'收起仅隐藏提醒，不会批准或取消任务。','task-hint');
     const overview=state.filter==='概览'&&!state.query;
     const live=overview?rows.filter(row=>row.group!=='已结束'):[];
-    if (overview && rows.length) {
-      const completed=records.filter(row=>row.group==='已结束').length;
-      const pending=waiting+errors;
+    const showSummary=overview&&Boolean(rows.length||waiting||errors);
+    if(showSummary) {
       const hero=element(list,'section','','work-overview-card');
       const copy=element(hero,'div','','work-overview-copy');
       element(copy,'span','工作总览','memory-kicker');
-      element(copy,'strong',live.length?`${live.length} 项工作正在推进`:'最近工作已整理完');
-      element(copy,'small',pending?`${pending} 项需要你处理 · ${completed} 项已完成`:`${completed} 项已完成 · 继续查看下面的执行记录`);
+      element(copy,'strong',live.length?'工作正在推进':'当前没有运行中的任务');
+      const summary=boardSummary(records,waiting,errors);
+      if(summary)element(copy,'small',summary);
       const count=element(hero,'div','','work-overview-count');
       element(count,'strong',String(live.length));
       element(count,'small','进行中');
     }
-    const visibleSuggestions=overview?(workStore.suggestions||[]).filter(suggestion=>
-      !(suggestion.task_ids||[]).some(id=>tuckedTasks.has(`${current.id}:${id}`))):[];
+    const visibleSuggestions=overview?boardSuggestions(records,workStore.suggestions||[]):[];
     if(visibleSuggestions.length) {
       const section=boardSection(list,'工作观察',visibleSuggestions.length,'attention');
       const control=async(suggestion,action)=>{
@@ -697,7 +696,10 @@ function createWorkBoard(host,tab) {
       const section=boardSection(list,day,null,'queued');
       for(const {item,time} of items)boardTask(section,item,tuck,time);
     }
-    if(!rows.length)element(list,'p',overview?'暂无执行中或已结束的任务。':inbox&&!state.query?'这里暂时没有任务。':'没有匹配的任务。');
+    if(!rows.length&&!showSummary&&!visibleSuggestions.length) {
+      const empty=counts.get('已收起')?'可在「已收起」查看之前的提醒。':'暂无任务。';
+      element(list,'p',overview?empty:inbox&&!state.query?'这里暂时没有任务。':'没有匹配的任务。');
+    }
     boardMore(list,state,history.length,draw);
     if(state.selected)list.querySelector(`[data-board-key="${state.selected}"]`)?.setAttribute('aria-current','true');
     if(selected)list.querySelector(`[data-board-key="${selected}"]`)?.focus({preventScroll:true});

@@ -157,10 +157,22 @@ function boardRows(tasks,owner) {
     const group=activity.group==='最近更新'?'已结束':activity.group;
     const canTuck=['等你处理','异常'].includes(group);
     const key=`${owner}:${task.id}`;
-    const tucked=canTuck&&Boolean(task.revision)&&tuckedTasks.get(key)===task.revision;
     const artifacts=[...(task.artifacts||[])].sort((a,b)=>Number(a.kind==='runtime_response')-Number(b.kind==='runtime_response'));
-    return {task,activity,group,artifacts,key,canTuck,tucked};
+    // A local hide/restore redraws the same rows without fetching a new snapshot.
+    return {task,activity,group,artifacts,key,canTuck,
+      get tucked(){return canTuck&&Boolean(task.revision)&&tuckedTasks.get(key)===task.revision;}
+    };
   });
+}
+function boardSuggestions(records,suggestions) {
+  const hidden=new Set(records.filter(row=>row.tucked).map(row=>String(row.task.id)));
+  return suggestions.filter(item=>!(item.task_ids||[]).some(id=>hidden.has(String(id))));
+}
+function boardSummary(records,waiting,errors) {
+  const completed=records.filter(row=>row.group==='已结束'&&row.task.status==='completed').length;
+  const cancelled=records.filter(row=>row.group==='已结束'&&row.task.status==='cancelled').length;
+  return [[waiting,'等你处理'],[errors,'异常'],[completed,'已完成'],[cancelled,'已取消']]
+    .filter(([count])=>count).map(([count,label])=>`${count} 项${label}`).join(' · ');
 }
 function visibleBoardRows(rows,filter,query) {
   const needle=query.trim().toLowerCase();
