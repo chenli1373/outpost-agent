@@ -271,6 +271,7 @@ def evaluate(db, rows, *, limit=24, now=None):
             label, reason = _ATTENTION[status]
             streak = _failure_streak(db, row['id']) if status in {'failed', 'interrupted'} else 0
             if streak >= 2:
+                label = f'连续失败 {streak} 次'
                 reason = f'最近连续 {streak} 次执行失败或中断，当前任务仍未形成可交付结果，建议先核对原因，不自动重试。'
             suggestions.append(_suggestion(kind, [row], reason=reason, label=label,
                                            priority='high' if status in {'blocked', 'awaiting_user'} else 'normal',
@@ -286,17 +287,7 @@ def evaluate(db, rows, *, limit=24, now=None):
                                        label='成果冲突', priority='high', evidence={'artifact_ids': artifacts}))
         handled.add(task)
 
-    # 3. 只有连续两次明确失败才提出“检查重复失败”，避免一次瞬时错误造成打扰。
-    for row in visible:
-        if row['id'] in handled:
-            continue
-        failures = _failure_streak(db, row['id'])
-        if failures >= 2:
-            suggestions.append(_suggestion('repeated_failure', [row],
-                                           reason=f'已核实最近连续 {failures} 次失败或中断，建议先检查原因，不自动重试。',
-                                           label='连续失败', priority='high',
-                                           evidence={'failed_attempts': failures}))
-            handled.add(row['id'])
+    # 任务重新执行时旧失败不再代表当前状态，连续失败只在上面的失败终态归并。
 
     # 4. 只比较未修改、尚未完成的任务，补充要求后原始目标不足以证明重复。
     # 这是观察，不是去重器：不自动合并、取消、重试或改变授权。

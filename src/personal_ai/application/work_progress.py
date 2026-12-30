@@ -224,6 +224,13 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
         elif not topics and (intent in ACTIONS or not target):
             folded = text.casefold()
             named = [t for t in rows if t.get('title') and t['title'].casefold() in folded]
+            # 用户引用工作台标题时允许提案包含修饰语。仅收窄本机确认预览，
+            # 不把模型生成的标题当作执行凭据，也不接受用户没说过的目标。
+            if not named and intent in ACTIONS and local_owner is not None and target.casefold() in folded:
+                named = [t for t in rows if len(label := (t.get('display_title') or '').strip().casefold()) >= 3
+                         and label in folded and (label in target.casefold() or target.casefold() in label)]
+                if named:
+                    target = ''
             if named:
                 rows = named
             elif (intent in ACTIONS and not target and not route.workspace and not route.state
