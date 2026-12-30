@@ -171,8 +171,8 @@ function boardSuggestions(records,suggestions) {
 function boardSummary(records,waiting,errors) {
   const completed=records.filter(row=>row.group==='已结束'&&row.task.status==='completed').length;
   const cancelled=records.filter(row=>row.group==='已结束'&&row.task.status==='cancelled').length;
-  return [[waiting,'等你处理'],[errors,'异常'],[completed,'已完成'],[cancelled,'已取消']]
-    .filter(([count])=>count).map(([count,label])=>`${count} 项${label}`).join(' · ');
+  const line=items=>items.filter(([count])=>count).map(([count,label])=>`${count} 项${label}`).join(' · ');
+  return [line([[waiting,'等你处理'],[errors,'异常']]),line([[completed,'已完成'],[cancelled,'已取消']])].filter(Boolean);
 }
 function visibleBoardRows(rows,filter,query) {
   const needle=query.trim().toLowerCase();
