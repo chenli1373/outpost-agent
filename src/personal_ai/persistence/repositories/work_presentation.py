@@ -126,7 +126,9 @@ def edit_base(db, owner, task_id):
             max(m.id) AS receipt, g.updated_at AS permission_at
         FROM runtime_tasks t JOIN runtime_permissions g ON g.task_id=t.id
         JOIN main_work_tasks l ON l.task=t.id JOIN main_conversation_messages m ON m.id=l.receipt
-        WHERE t.id=? AND m.session_id=? AND t.mode='interactive' AND t.status IN ('running','completed')
+        WHERE t.id=? AND m.session_id=? AND t.mode='interactive'
+          AND (t.status IN ('running','completed') OR (t.status='blocked' AND
+               (SELECT reason FROM runtime_attempts WHERE task_id=t.id ORDER BY id DESC LIMIT 1)='user_input_required'))
           AND ({work_identity.OWN_TASK_SQL} OR m.id IN (SELECT value FROM json_each(?)))
           AND NOT t.session_archived AND t.session_deleted_at IS NULL
           AND (g.state='declared' OR (g.state='authorized' AND julianday(g.expires_at)>julianday('now')))

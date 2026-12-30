@@ -694,7 +694,7 @@ class ConversationPrediction(BaseModel):
 
 class RequirementBase(BaseModel):
     model_config = {'extra': 'forbid'}
-    status: Literal['running', 'completed']
+    status: Literal['running', 'completed', 'blocked']
     revision: int = Field(gt=0, le=2**63-1, strict=True)
     receipt: int = Field(gt=0, le=2**63-1, strict=True)
     permission_at: str = Field(max_length=64)
