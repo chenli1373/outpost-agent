@@ -118,6 +118,20 @@ class ProjectWork:
         return None
 
     @staticmethod
+    def has_related_work(prompt, candidates):
+        """仅提示 Main 存在主题线索，不据此读取正文、选定或续办任务。"""
+        terms = {term for term in RuntimeStore.reference_terms(prompt) if len(term) >= 3}
+        if not terms:
+            return False
+        for row in candidates:
+            if row.get('permission_state') not in ('declared', 'authorized'):
+                continue
+            title = row.get('display_title') or row['title'][:100]
+            if terms.intersection(RuntimeStore.reference_terms(title)):
+                return True
+        return False
+
+    @staticmethod
     def continuation(prompt, target, candidates):
         """续办必须有用户本轮给出的唯一任务引用，目录和更新时间不是引用。"""
         numbers = set(re.findall(r'[#＃]([1-9][0-9]*)', prompt))

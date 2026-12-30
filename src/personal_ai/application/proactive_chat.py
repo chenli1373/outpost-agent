@@ -534,6 +534,10 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                     raise StateConflict('本轮输入已变化，请重新提交。')
                 prior = history[:-1]
                 pending = any(item.get('kind') == '等待用户补充的任务引用' for item in work)
+                related = ('本机有主题相关的任务，尚未选定。若本轮要修改先前成果，直接调用 delegate_work(action=resume)，'
+                           'target 摘录本轮主题，由系统核对并列出候选。原文保存在工作会话，不能因当前摘录缺失而要求重贴或搜索目录。'
+                           '仅有主题重合不代表用户要求续办，普通聊天和明确新任务不受影响。\n'
+                           if not proactive_session and (hints or {}).get('related_work') and not draft_base else '')
                 current = ('\n以上仅为历史资料。以下是本轮唯一的用户输入。若用户明确交办后台工作，'
                            '本轮必须调用 delegate_work，即使只需文字也一样。定时执行和提醒除外，使用定时计划操作。提案必须单独调用，不能与即时工具并发。只有系统能生成受理回执；'
                            '拆分多项工作时，每个新任务只能看到本项原文和共同前后缀。逐项检查：若本项目标或必要材料仅在另一项中出现，'
@@ -550,7 +554,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                            '普通回答不会派发任务，不能声称已派发。历史助手自述不代表实际执行。\n'
                            + ('当前任务正在等待用户补充。本轮若为该任务提供信息或要求继续产出，即使只写一句，也必须调用 delegate_work(action=resume)，'
                               'target 从当前输入逐字摘录任务编号（含 #），不填选项序号，不留空。不在总会话代答。补充答案沿用原 Worker，省略 fresh_context 和 context_quotes，除非本轮明确排除旧材料。\n' if pending else '')
-                           + history[-1]['content'])
+                           + related + history[-1]['content'])
             access_notice = ('当前 Agent 是主动聊天 Companion：只可读取当前主动聊天上下文，以及用户明确共享的通用互动偏好；不可读取总会话工作记忆、后台任务、Main 原文。\n'
                              if proactive_session else
                              '当前 Agent 是总会话 Main。三 Agent 的固定边界是：Main 可按相关性读取已授权的全局个人偏好和当前工作资料，但不可读取 Companion 私聊原文；Companion 只读取主动聊天上下文和用户明确共享的通用互动偏好，不读取工作记忆、任务或 Main 原文；Worker 不直接读取全局个人记忆，只能接收任务授权的工作/偏好快照。回答关于读取范围的问题时必须直接遵守这条系统规则，不能说资料未说明。\n')

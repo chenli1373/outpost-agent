@@ -7197,6 +7197,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 hints['dispatch'] = dict(request_id=request_id, origin=origin, prompt=content)
                 if bound_owner is not None and request.entry == 'desktop' and wechat_generation is None:
                     hints['named_work'] = ProjectWork.named_work(content, original_tasks)
+                    if not hints['named_work'] and ProjectWork.has_related_work(content, original_tasks):
+                        hints['related_work'] = True
                 def preview_work(route, fragment=request.prompt):
                     if len(fragment) > 4000:
                         raise StateConflict('控制要求过长，请缩短后单独提交。')
