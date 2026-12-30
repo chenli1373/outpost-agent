@@ -527,7 +527,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             if re.fullmatch(r'/(?:main-conversation|proactive-chat/session|runtime/tasks)/[1-9][0-9]{0,18}/usage'
                             r'|/main-conversation/[1-9][0-9]{0,18}/tasks/[1-9][0-9]{0,18}/requirements'
                             r'|/runtime/(?:project-permissions|smart-trust\?desktop_mode=(?:auto|full))'
-                            r'|/runtime/work-notices(?:/preferences|\?before=[1-9][0-9]{0,18})?', self.path):
+                            r'|/runtime/work-notices(?:/preferences|\?before=[1-9][0-9]{0,18})?|/proactive-access\?session_id=[1-9][0-9]{0,18}', self.path):
                 return self.workbench_data()
             workspace = urlsplit(self.path)
             if workspace.path == '/workspace-tree':
@@ -640,6 +640,18 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             if re.fullmatch(r'/main-conversation/[1-9][0-9]{0,18}/(?:work-snapshot|tasks/[1-9][0-9]{0,18}/'
                             r'(?:requirements|choice|initial-authorization))|/runtime/project-permissions|/runtime/work-notices/(?:read|preferences)', self.path):
                 return self.workbench_data(write=True)
+            if self.path == '/proactive-access':
+                try:
+                    body = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+                    session_id = body.get('session_id'); mode = body.get('mode')
+                    if not isinstance(session_id, int) or session_id <= 0 or mode not in {'autonomous','on_request','offline'}:
+                        return self.send_error(400)
+                    result = call(f'/proactive-chat/session/{session_id}/access', 'PUT', {'mode': mode})
+                    return self.reply(json.dumps(result, ensure_ascii=False).encode())
+                except HTTPError as error:
+                    return self.reply(json.dumps(self.upstream_payload(error), ensure_ascii=False).encode(), status=error.code)
+                except (OSError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=502)
             allowed = ('/runtime/work-progress/dialogue', '/runtime/work-progress/confirm', '/chat', '/switch', '/task', '/clipboard-image', '/clipboard-file', '/memory/action', '/decision',
                        '/settings/action', '/proactive-read', '/proactive-send', '/proactive-create', '/artifact-action',
                        '/artifact-feedback', '/artifact-revise', '/main-conversation/handoffs', '/workspace-action',
@@ -847,6 +859,12 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             if history_match:
                 try:
                     return self.reply(json.dumps(call(f'/proactive-chat/session/{history_match.group(1)}')).encode())
+                except (OSError, HTTPError, KeyError, TypeError, ValueError):
+                    return self.reply(b'{}', status=502)
+            access_match = re.fullmatch(r'/proactive-access\?session_id=([1-9][0-9]*)', self.path)
+            if access_match:
+                try:
+                    return self.reply(json.dumps(call(f'/proactive-chat/session/{access_match.group(1)}/access')).encode())
                 except (OSError, HTTPError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=502)
             if self.path == '/settings':
