@@ -46,7 +46,8 @@ def _practice_suggestions(db, rows, handled):
         """, (owner_row[0],)).fetchall()
     except sqlite3.OperationalError:
         return []
-    visible = {int(row['id']): row for row in rows if row.get('id') is not None}
+    visible = {int(row['id']): row for row in rows
+               if row.get('id') is not None and row.get('permission_state') not in {'expired', 'revoked'}}
     result = []
     seen = set()
     for candidate in candidates:
