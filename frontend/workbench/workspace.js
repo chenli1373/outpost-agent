@@ -2806,16 +2806,15 @@ function syncResponsiveLayout() {
 function layoutMetrics() {
   const width = workspace?.getBoundingClientRect().width || innerWidth;
   const expanded = Boolean(workspace?.classList.contains('expanded'));
-  const inspectorOverlay = width < 1400;
   const divider = 12;
   const mainMin = clampLayout(width * 0.34, 560, 900);
   const sidebarMin = clampLayout(width * 0.17, 220, 280);
   const inspectorMin = clampLayout(width * 0.25, 360, 460);
-  const sidebarMax = Math.max(sidebarMin, width - divider - mainMin - (expanded && !inspectorOverlay ? divider + inspectorMin : 0));
+  const sidebarMax = Math.max(sidebarMin, width - divider - mainMin - (expanded ? inspectorMin : 0));
   const sidebarWidth = clampLayout(width * Number(layoutPreferences.sidebarRatio || defaultLayout.sidebarRatio), sidebarMin, Math.min(width * .22, sidebarMax));
   const inspectorMax = Math.max(inspectorMin, width - divider - mainMin - sidebarWidth);
   const inspectorWidth = clampLayout(width * Number(layoutPreferences.inspectorRatio || defaultLayout.inspectorRatio), inspectorMin, Math.min(width * .28, inspectorMax));
-  return {width, expanded, inspectorOverlay, divider, mainMin, sidebarMin, sidebarMax, inspectorMin, inspectorMax, sidebarWidth, inspectorWidth};
+  return {width, expanded, divider, mainMin, sidebarMin, sidebarMax, inspectorMin, inspectorMax, sidebarWidth, inspectorWidth};
 }
 function applyLayoutPreferences() {
   if (!workspace) return;
