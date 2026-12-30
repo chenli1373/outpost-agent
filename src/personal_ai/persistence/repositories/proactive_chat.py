@@ -9,6 +9,7 @@ import time
 from datetime import time as clock_time
 
 from ...config import settings
+from ...domain.public_lookup import lookup_turn
 from ...domain.proactivity import mentions_blocked_topic, quiet_until, slower_until, topic_key
 from ...personalization.retirement import SourceFilter
 
@@ -621,7 +622,7 @@ class ProactiveChatRecords(WorkContext):
 
     @classmethod
     def is_companion_control(cls, text, now):
-        return bool(cls._topic_control(text)[0] or slower_until(text, now) or quiet_until(text, now))
+        return bool(lookup_turn(text) or cls._topic_control(text)[0] or slower_until(text, now) or quiet_until(text, now))
 
     def user_activity(self, *, now=None, content=None, proactive_session=False, image_count=0,
                       create_proactive_session=False, session_id=None, answer_to=None, defer_dream=False):

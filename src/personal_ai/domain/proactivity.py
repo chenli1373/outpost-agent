@@ -4,6 +4,8 @@ import unicodedata
 from datetime import timedelta
 from typing import Literal
 
+from .public_lookup import lookup_turn
+
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
@@ -21,16 +23,14 @@ def mentions_blocked_topic(text: str, topics: set[str]) -> bool:
 
 def permitted_turns(history, topics):
     """禁聊时只保留完整且无命中的轮次。截断或撤回后没有用户来源的答复不能独立成为选题。"""
-    if not topics:
-        return history
     turns = []
     for item in history:
-        if item['role'] == 'user':
+        if item['role'] == 'user' or (not topics and item.get('source') == 'proactive'):
             turns.append([])
         if turns:
             turns[-1].append(item)
     return [item for turn in turns
-            if not any(mentions_blocked_topic(row['content'], topics) for row in turn)
+            if not lookup_turn(turn[0]['content']) and not any(mentions_blocked_topic(row['content'], topics) for row in turn)
             for item in turn]
 
 

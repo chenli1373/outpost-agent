@@ -2,6 +2,7 @@
 from datetime import datetime, timedelta
 from hashlib import sha256
 
+from ...domain.public_lookup import lookup_turn
 from ...domain.proactivity import mentions_blocked_topic, topic_key
 from ...personalization.retirement import SourceFilter
 from ..database import StateConflict
@@ -72,7 +73,7 @@ def _permitted(db, item, topics, visibility):
         WHERE id=? AND session_id=? AND role='user'""", (item['source_message'], item['binding'])).fetchone()
     return (row is not None and signature(row['content']) == item['revision']
             and visibility.project(row['id'], row['content']) == row['content']
-            and not mentions_blocked_topic(row['content'], topics))
+            and not lookup_turn(row['content']) and not mentions_blocked_topic(row['content'], topics))
 
 
 def select(db, owner, now, topics, slot):

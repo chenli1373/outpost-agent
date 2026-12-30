@@ -7,16 +7,8 @@ import secrets
 from .approval_review import candidate_link, candidate_query, public_source
 from .conversation_hardening import ConversationLedger
 from ..persistence.database import StateConflict
+from ..domain.public_lookup import PUBLIC_LOOKUP, PUBLIC_PAGE, LOOKUP_REJECTION
 from ..policy.permissions import ToolDecision
-
-
-# 这是数据出口的范围校验，不做工作路由。目标只能取自本轮的明确请求，不能由模型补全。
-_PUBLIC_LOOKUP = re.compile(
-    r'(?:请(?:你)?|能不能|能否|可以|麻烦你?)?(?:帮我|替我)?'
-    r'(?:(?:联网|上网|在网上|从网上)(?:帮我)?(?:查查|查找|查询|查|搜搜|搜索|搜|检索|看看)|'
-    r'搜索|搜搜|搜一下|检索公开资料|查一下公开资料)(?:一下)?[，,：: ]*(.+)')
-_PUBLIC_PAGE = re.compile(r'(?:请(?:你)?|能不能|能否|可以|麻烦你?)?(?:帮我)?(?:打开|阅读|读读|看看|查看|读一下)'
-                          r'(?:一下)?(?:这个|这篇|这个公开)?(?:网页|链接|页面|文章)?[：: ]*(https://\S+)')
 
 
 def _public_request(message):
@@ -25,7 +17,7 @@ def _public_request(message):
     text = message['content'].strip().rstrip('。！？!?')
     if len(text) > 512 or re.search(r'不要|不用|禁止|不许|别(?:查|搜|联网|上网)|无需|[「“"].*(?:联网|上网|搜索)', text):
         return None
-    if page := _PUBLIC_PAGE.fullmatch(text):
+    if page := PUBLIC_PAGE.fullmatch(text):
         url = candidate_link(text)
         if url == page[1] and public_source(url):
             return {'tool': 'web_fetch', 'arguments': {'url': url}}
@@ -35,7 +27,7 @@ def _public_request(message):
     if len(parts) > 1 and re.search(r'如果|假如|假设|要是|比如|例如|转述|引用|说|翻译|复述|解释|举例', parts[0]):
         return None
     for fragment in (text, '，'.join(parts[-2:]), parts[-1]):
-        if match := _PUBLIC_LOOKUP.fullmatch(fragment.strip()):
+        if match := PUBLIC_LOOKUP.fullmatch(fragment.strip()):
             query = candidate_query('搜索' + match[1])
             if query:
                 return {'tool': 'web_search', 'arguments': {'query': query}}
@@ -43,13 +35,6 @@ def _public_request(message):
 
 
 class NetworkConsent:
-    _NETWORK_ACTION = r'(?:联网|上网|搜索|查询|查(?:网页|资料)?)'
-    _REJECTION = re.compile(
-        r'(?:(?:算了|谢谢)[，,\s]*)?(?:先|暂时)?'
-        rf'(?:算了|(?:不用|不要|拒绝|取消){_NETWORK_ACTION}?|(?:别|不){_NETWORK_ACTION})'
-        r'(?:了|吧)?(?:[，,\s]*谢谢)?[。！!，,、\s]*'
-    )
-
     def __init__(self, store, owner, session, history, model):
         self.ledger = ConversationLedger(store)
         self.owner, self.session, self.model = owner, session, model
@@ -78,7 +63,7 @@ class NetworkConsent:
                     self.approved = saved['request']
                     return
             raise StateConflict('联网确认已失效，请重新提出请求。')
-        if self._REJECTION.fullmatch(content):
+        if LOOKUP_REJECTION.fullmatch(content):
             # 只消费紧邻上一条联网确认提示的待处理项，避免旧请求被无关聊天误取消。
             row = self.ledger.peek_pending(self.key)
             if row and row['expected_revision'] == revision:
