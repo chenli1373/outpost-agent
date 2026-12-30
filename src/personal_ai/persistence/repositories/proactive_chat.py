@@ -446,7 +446,9 @@ class ProactiveChatRecords(WorkContext):
             now = self.clock()
             today = now.date().isoformat()
             if state['daily_date'] != today:
-                state.update(daily_date=today, generated_count=0, sent_count=0)
+                # 先按原日期核对夜间额度，避免换日后把昨日次数归给今天。
+                state.update(daily_date=today, generated_count=0, sent_count=0,
+                             sleep_sent_count=self._sleep_count(state, now))
             if not main:
                 owner = state['proactive_session_id']
                 # 状态页可以在用户首次开启 Companion 前访问；此时还没有
