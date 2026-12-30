@@ -291,7 +291,7 @@ function updateTaskCards() {
     if(failure) {
       article.replaceChildren();
       element(article,'div',`「${notice.title||'后台任务'}」未完成。${failure}`,'message-text');
-      button(article,'查看任务详情',()=>openNotice(notice),'receipt-link');
+      button(element(article,'div','','message-actions'),'查看任务详情',()=>openNotice(notice));
     } else if(!available) {
       article.replaceChildren();
       const task=workStore.tasks.get(notice.task_id);
