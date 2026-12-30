@@ -643,8 +643,7 @@ function createWorkBoard(host,tab) {
       const copy=element(hero,'div','','work-overview-copy');
       element(copy,'span','工作总览','memory-kicker');
       element(copy,'strong',live.length?'工作正在推进':'当前没有运行中的任务');
-      const summary=boardSummary(records,waiting,errors);
-      if(summary)element(copy,'small',summary);
+      for(const line of boardSummary(records,waiting,errors))element(copy,'small',line);
       const count=element(hero,'div','','work-overview-count');
       element(count,'strong',String(live.length));
       element(count,'small','进行中');
