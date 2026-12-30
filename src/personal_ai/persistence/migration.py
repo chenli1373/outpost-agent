@@ -185,8 +185,9 @@ def backup_dispatch_upgrade(path, *, upgrade_runtime=True):
         runtime_upgrade = upgrade_runtime and any(
             table in tables and not columns.issubset(row[1] for row in original.execute(f'PRAGMA table_info({table})'))
             for table, columns in required_columns.items())
-        chat_upgrade = 'main_conversation_generations' in tables and not any(
-            row[1] == 'main_session_id' for row in original.execute('PRAGMA table_info(main_conversation_generations)'))
+        chat_upgrade = 'main_conversation_generations' in tables and not {
+            'main_session_id', 'opportunity_id', 'decision_reason', 'review_at',
+        }.issubset(row[1] for row in original.execute('PRAGMA table_info(main_conversation_generations)'))
         if 'proactive_chat_state' in tables:
             chat_upgrade |= not any(row[1] == 'companion_revision' for row in original.execute('PRAGMA table_info(proactive_chat_state)'))
         if 'main_conversation_messages' in tables:
@@ -207,7 +208,7 @@ def backup_dispatch_upgrade(path, *, upgrade_runtime=True):
                                               'runtime_messages', 'runtime_events', 'runtime_model_calls',
                                               'runtime_attempts', 'runtime_input_queue', 'runtime_artifacts',
                                               'runtime_delivery_attempts', 'main_conversation_messages',
-                                              'main_conversation_generations', 'main_conversation_tool_events',
+                                              'main_conversation_generations', 'main_conversation_tool_events', 'proactive_opportunities',
                                               'main_dream_queue', 'main_dream_versions'}):
                 count = f'SELECT count(*) FROM {table}'
                 if original.execute(count).fetchone() != check.execute(count).fetchone():

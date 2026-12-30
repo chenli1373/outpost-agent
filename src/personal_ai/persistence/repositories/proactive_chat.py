@@ -212,6 +212,8 @@ class ProactiveChatRecords(WorkContext):
             # 会在新版本代码查询新表时直接失败。
             work_dreams.upgrade(db)
             opportunities.install(db)
+            if upgrade:
+                opportunities.upgrade_decisions(db)
             companion_dreams.install(db)
             chat_schema.finish_upgrade(db, upgrade)
             # 该表是独立的幂等业务迁移；不能只依赖旧 schema 指纹，
@@ -624,6 +626,19 @@ class ProactiveChatRecords(WorkContext):
             self._last_tick = (upper, has_boottime)
         return resumed
 
+    def _resume_due(self, db, row, now):
+        # 未来的复核不是错过的招呼。只保留当前绑定仍在等待的原时间，
+        # 不从旧候选恢复被用户调整过的排期；到点仍走完整的资格和来源检查。
+        slot = datetime.fromisoformat(row['next_due_at']) if row['next_due_at'] else None
+        if (slot and slot.utcoffset() == now.utcoffset() and slot > now and db.execute("""
+                SELECT 1 FROM proactive_opportunities WHERE scope='companion' AND binding=?
+                AND status='deferred' AND next_check=? AND next_check<expires LIMIT 1""",
+                (row['proactive_session_id'], slot.timestamp())).fetchone()):
+            return row['next_due_at']
+        consumed = row['sent_count'] if row['daily_date'] == now.date().isoformat() else 0
+        return self._due(now, row=row, consumed=consumed,
+                         pace=opportunities.pace(db, row['proactive_session_id'], now))
+
     def restart(self, *, after_suspend=False):
         now = self.clock()
         with self.store.session() as db:
@@ -641,8 +656,7 @@ class ProactiveChatRecords(WorkContext):
             status = row['generation_status'] if after_suspend and not interrupted else 'idle'
             db.execute('''UPDATE proactive_chat_state SET generation_status=?,next_due_at=?,
                 activity_at=?,activity_revision=activity_revision+?,updated_at=? WHERE id=1''',
-                       (status, self._due(now, row=row, consumed=(row['sent_count'] if row['daily_date'] == now.date().isoformat() else 0),
-                            pace=opportunities.pace(db, row['proactive_session_id'], now)), now.isoformat(),
+                       (status, self._resume_due(db, row, now), now.isoformat(),
                         int(not after_suspend), now.isoformat()))
 
     def invalidate_generation(self):
@@ -1183,6 +1197,7 @@ class ProactiveChatRecords(WorkContext):
             else:
                 main_session = session_id or row['session_id']
                 self.require_main_session(main_session, db=db)
+            opportunity = None
             if source == 'proactive':
                 opportunity = opportunities.select(db, target_session, now,
                     self.active_proactive_topic_blocks(db)['topics'], row['next_due_at'])
@@ -1191,10 +1206,10 @@ class ProactiveChatRecords(WorkContext):
                                (self._due(now, row=row, consumed=count),))
                     return None
             generation = db.execute('''INSERT INTO main_conversation_generations(
-                source,status,activity_at,started_at,activity_revision,proactive_session_id,main_session_id)
-                VALUES (?,'generating',?,?,?,?,?) RETURNING id''',
+                source,status,activity_at,started_at,activity_revision,proactive_session_id,main_session_id,opportunity_id)
+                VALUES (?,'generating',?,?,?,?,?,?) RETURNING id''',
                 (source, row['last_user_at' if companion else 'activity_at'], now.isoformat(),
-                 row['companion_revision' if companion else 'activity_revision'], target_session, main_session)).fetchone()[0]
+                 row['companion_revision' if companion else 'activity_revision'], target_session, main_session, opportunity)).fetchone()[0]
             if source == 'proactive':
                 opportunities.claim(db, opportunity, generation, now)
                 db.execute('''UPDATE proactive_chat_state SET generation_status='generating',daily_date=?,

@@ -26,6 +26,24 @@ def install(db):
     db.execute('''CREATE INDEX IF NOT EXISTS proactive_origin ON proactive_opportunities(source_message)''')
 
 
+def upgrade_decisions(db):
+    """机会可反复评估；每次生成只记录自己的关联、原因和复核时间，不复制来源正文。"""
+    columns = {r[1] for r in db.execute('PRAGMA table_info(main_conversation_generations)')}
+    if 'opportunity_id' in columns:
+        return
+    db.execute('''ALTER TABLE main_conversation_generations ADD COLUMN opportunity_id INTEGER
+        REFERENCES proactive_opportunities(id) ON DELETE SET NULL''')
+    db.execute('ALTER TABLE main_conversation_generations ADD COLUMN decision_reason TEXT')
+    db.execute('ALTER TABLE main_conversation_generations ADD COLUMN review_at REAL')
+    # 旧库只能证明当前关联；已被后续评估覆盖的回合保持未知，不按时间猜测。
+    db.execute("""UPDATE main_conversation_generations AS g SET opportunity_id=o.id,
+        decision_reason=CASE WHEN g.status=o.status OR (g.status='completed' AND o.status='sent') THEN o.reason END,
+        review_at=CASE WHEN g.status='deferred' AND o.status='deferred' THEN o.next_check END
+        FROM proactive_opportunities AS o WHERE o.generation=g.id AND o.scope='companion'
+        AND g.source='proactive' AND g.proactive_session_id=o.binding""")
+    db.execute('CREATE INDEX proactive_generation_opportunity ON main_conversation_generations(opportunity_id)')
+
+
 def offer(db, *, scope, binding, key, revision, kind, now, available, expires,
           source=None, priority=0, confidence=1.0, cooldown=None):
     """相同事件只提升尚未决定的候选；迟到批次不能重开已消费、撤回或延期的机会。"""
@@ -115,7 +133,7 @@ def select(db, owner, now, topics, slot):
 
 
 def claim(db, item, generation, now):
-    if db.execute("""UPDATE proactive_opportunities SET status='claimed',generation=?,updated=?
+    if db.execute("""UPDATE proactive_opportunities SET status='claimed',generation=?,reason=NULL,updated=?
             WHERE id=? AND status IN ('pending','deferred')""", (generation, now.timestamp(), item)).rowcount != 1:
         raise StateConflict('主动机会已被处理')
 
@@ -129,9 +147,13 @@ def current(db, generation, owner, now, topics):
 
 
 def finish(db, generation, now, *, status, reason, message=None, review=None):
-    db.execute("""UPDATE proactive_opportunities SET status=?,reason=?,updated=?,message=?,
+    review_at = review.timestamp() if review else None
+    changed = db.execute("""UPDATE proactive_opportunities SET status=?,reason=?,updated=?,message=?,
         next_check=coalesce(?,next_check) WHERE generation=? AND status='claimed'""",
-        (status, reason, now.timestamp(), message, review.timestamp() if review else None, generation))
+        (status, reason, now.timestamp(), message, review_at, generation)).rowcount
+    if changed:
+        db.execute("""UPDATE main_conversation_generations SET decision_reason=?,review_at=?
+            WHERE id=? AND source='proactive'""", (reason, review_at, generation))
 
 
 def mark_reply(db, owner, text, now, *, control=False):
