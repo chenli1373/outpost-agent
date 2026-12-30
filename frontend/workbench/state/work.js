@@ -124,6 +124,7 @@ const workPhases={
   queued:['排队中','排队中'],dependency:['排队中','等待前置工作'],approval:['等你处理','等待授权'],
   waiting:['等你处理','等待处理'],paused:['等你处理','已暂停'],blocked:['等你处理','需要处理'],
   awaiting_user:['等你处理','等待确认'],failed:['异常','执行失败'],interrupted:['异常','执行中断'],
+  context_limit:['异常','上下文已达上限'],output_limit:['异常','模型输出已达上限'],
   iteration_limit:['异常','已达到执行上限'],running:['进行中','正在处理'],executing:['进行中','执行中'],
   pending:['排队中','排队中'],scheduled:['排队中','等待计划时间'],
   rejected:['异常','已拒绝授权 · 未重试'],authorization:['等你处理','等你授权'],input_required:['等你处理','等待补充信息']
@@ -137,7 +138,7 @@ function workActivity(task) {
   const [group,label]=workPhases[key]||['最近更新',null];
   const reason=key==='queued'?task.wait_reason||'等待开始执行':
     key==='dependency'?'等待前置工作交付':
-    ['failed','interrupted','iteration_limit'].includes(key)
+    group==='异常'&&key!=='rejected'
       ? task.failure_reason_text || '本轮执行未正常完成，请打开任务详情核对。'
       : null;
   return {group,label,reason};
