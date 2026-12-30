@@ -872,10 +872,10 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     result = call('/proactive-chat')
                     budget = result.get('shared_budget') or {}
                     session = call('/proactive-chat/session')
+                    fields = ('pause_reason', 'quiet_until', 'unanswered_count', 'max_unanswered', 'min_idle_minutes',
+                              'next_due_at', 'generation_status', 'generated_count', 'daily_limit')
                     result = {'enabled': bool(result.get('enabled')), 'paused': bool(result.get('paused')),
-                              'pause_reason': result.get('pause_reason'), 'min_hours': result.get('min_hours'),
-                              'max_hours': result.get('max_hours'), 'next_due_at': result.get('next_due_at'),
-                              'generation_status': result.get('generation_status'),
+                              **{field: result.get(field) for field in fields},
                               'shared_budget': {k: budget.get(k) for k in ('used', 'limit')},
                               'unread': bool(session.get('unread'))}
                 except (OSError, KeyError, TypeError, ValueError):
