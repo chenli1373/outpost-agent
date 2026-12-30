@@ -4151,8 +4151,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 proactive.require_main_session(session_id, allow_archived=True)
                 session_mode = proactive.session_permission_mode(session_id)
                 if session_mode:
+                    if session_mode == 'auto':
+                        runtime_service.restore_session_permission(session_mode)
                     settings['desktop_mode'] = session_mode
                     settings['session_bound'] = True
+                    if session_mode == 'auto' and not runtime_service.approval_reviewer.delegated:
+                        settings['review_expired'] = True
             if project_path:
                 settings.update(runtime_service.directory_trust(project_work().resolve(project_path)))
             return settings
@@ -4201,7 +4205,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     return {'mode': updated, 'revision': revision}
             elif session_id:
                 proactive.set_session_permission_mode(session_id, desktop_mode or 'ask')
-            return {'mode': updated, 'desktop_mode': desktop_mode or 'ask', 'session_bound': bool(session_id)}
+            return {'mode': updated, 'desktop_mode': desktop_mode or 'ask',
+                    'session_bound': bool(session_id)}
 
         @app.put('/runtime/project-trust')
         def update_project_trust(project_path: str, action: Literal['always', 'revoke'], identity: str | None = None):
@@ -4343,6 +4348,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 input_ref['input_id'] = input_id
 
             access = runtime_service.directory_trust(root)
+            # "替我审批" / "完全访问" is an explicit session-level choice. For
+            # the desktop launch workspace, materialize that choice as the
+            # existing project-trust grant before creating the Worker binding.
+            # This remains bounded to the launch directory; other projects and
+            # protected paths still require their own explicit trust decision.
+            if (not access['trusted'] and wechat_generation is None
+                    and root == Path(launch_directory).resolve()
+                    and session_permission in {'auto', 'full'}):
+                access = runtime_service.directory_trust(root, 'always')
             if not access['trusted'] and (wechat_generation is not None or root != Path(launch_directory).resolve()):
                 raise StateConflict('请先在本机核对并授权目标目录，尚未派发。')
             trust = 'saved' if access['trusted'] else None

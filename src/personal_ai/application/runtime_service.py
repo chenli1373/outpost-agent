@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from uuid import uuid4
 from collections import deque
 from contextlib import asynccontextmanager, contextmanager, suppress
@@ -589,8 +590,24 @@ class RuntimeService:
             return None
         return (*access, scheduled or self.runtime.project_permission_mode() == 'unattended', scheduled)
 
+    def restore_session_permission(self, session_permission):
+        """Restore the persisted session mode after a service restart.
+
+        The session preference is durable, while the independent reviewer is an
+        in-process component. Recreate only the explicitly selected delegated
+        mode; never infer permission from a task or from a tool proposal.
+        """
+        if session_permission != 'auto' or self.approval_reviewer is None:
+            return False
+        if not os.environ.get('DEEPSEEK_API_KEY', '').strip():
+            return False
+        if not self.approval_reviewer.delegated:
+            self.approval_reviewer.configure(True, delegated=True)
+        return True
+
     def desktop_review(self, instruction, *, session_permission=None):
         """Freeze the approval choice before preparing a local Main → Worker turn."""
+        self.restore_session_permission(session_permission)
         profile = self.runtime.office_trust()
         if session_permission == 'ask':
             return None
