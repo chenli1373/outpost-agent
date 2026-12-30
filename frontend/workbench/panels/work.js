@@ -637,8 +637,22 @@ function createWorkBoard(host,tab) {
     if(inbox&&rows.length)element(list,'p',restore?'恢复后会回到待处理或异常。':'收起仅隐藏提醒，不会批准或取消任务。','task-hint');
     const overview=state.filter==='概览'&&!state.query;
     const live=overview?rows.filter(row=>row.group!=='已结束'):[];
-    if(overview && workStore.suggestions?.length) {
-      const section=boardSection(list,'工作观察',workStore.suggestions.length,'attention');
+    if (overview && rows.length) {
+      const completed=records.filter(row=>row.group==='已结束').length;
+      const pending=waiting+errors;
+      const hero=element(list,'section','','work-overview-card');
+      const copy=element(hero,'div','','work-overview-copy');
+      element(copy,'span','工作总览','memory-kicker');
+      element(copy,'strong',live.length?`${live.length} 项工作正在推进`:'最近工作已整理完');
+      element(copy,'small',pending?`${pending} 项需要你处理 · ${completed} 项已完成`:`${completed} 项已完成 · 继续查看下面的执行记录`);
+      const count=element(hero,'div','','work-overview-count');
+      element(count,'strong',String(live.length));
+      element(count,'small','进行中');
+    }
+    const visibleSuggestions=overview?(workStore.suggestions||[]).filter(suggestion=>
+      !(suggestion.task_ids||[]).some(id=>tuckedTasks.has(`${current.id}:${id}`))):[];
+    if(visibleSuggestions.length) {
+      const section=boardSection(list,'工作观察',visibleSuggestions.length,'attention');
       const control=async(suggestion,action)=>{
         try {
           await workStore.request('/runtime/work-observations/control',{
@@ -649,7 +663,7 @@ function createWorkBoard(host,tab) {
           await workStore.refresh();
         } catch { $('#notice').textContent='工作观察暂时无法更新，请稍后重试。'; }
       };
-      for(const suggestion of workStore.suggestions) {
+      for(const suggestion of visibleSuggestions) {
         const task=workStore.tasks.get(Number(suggestion.task_ids?.[0]));
         const card=element(section,'article','','work-observation-card');
         card.dataset.boardKey=`suggestion-${suggestion.id}`;
