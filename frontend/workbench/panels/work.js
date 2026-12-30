@@ -685,11 +685,16 @@ function createWorkBoard(host,tab) {
         card.onkeydown=event=>{if((event.key==='Enter'||event.key===' ')&&!event.target.closest('button')){event.preventDefault();open();}};
         element(card,'span',suggestion.label||'工作建议','work-observation-label');
         const copy=element(card,'span','','work-observation-copy');
-        element(copy,'strong',suggestion.titles?.[0]||'查看相关任务');
+        const related=(suggestion.task_ids||[]).map(id=>workStore.tasks.get(Number(id))).filter(row=>row&&!row.restricted);
+        if(related.length<2)element(copy,'strong',suggestion.titles?.[0]||'查看相关任务');
         // 工作观察是任务失败的另一条可见入口。优先使用任务本身的
         // 可读失败原因，不能让观察摘要把它降级成笼统的“需要核对”。
         const observation=task ? workActivity(task) : null;
         element(copy,'small',task?.question_title||observation?.reason||suggestion.reason||'有一项工作状态需要核对。');
+        if(related.length>1){
+          const sources=element(copy,'span','','observation-sources');
+          for(const row of related)button(sources,row.title||'查看相关任务',()=>workDetail(row,'overview'),'work-observation-link');
+        }
         const actions=element(card,'span','','work-observation-actions');
         button(actions,'稍后',event=>{event.stopPropagation();control(suggestion,'snooze');},'work-observation-action');
         button(actions,'忽略',event=>{event.stopPropagation();control(suggestion,'dismiss');},'work-observation-action');
@@ -887,6 +892,21 @@ function deliveryExcerpt(text,withFiles){
   if(end>limit/3)return head.slice(0,end);
   return taskExcerpt(text)||head+'…';
 }
+function acceptResult(host,task,asset,status) {
+  const action=button(host,'接受这份结果',async()=>{
+    action.disabled=true;
+    try {
+      const result=await desktopRequest('/artifact-action',{task_id:task.id,artifact_id:asset.id});
+      if(result.accepted!==true||result.task_id!==task.id||result.artifact_id!==asset.id)throw Error();
+      status.textContent='已接受';
+      action.remove();
+    } catch {
+      status.textContent='接受状态待核实，请刷新';
+      action.disabled=false;
+    }
+    await workStore.refresh();
+  },'secondary');
+}
 async function deliveryReply(host,task,asset,withFiles,saved) {
   const box=element(host,'section','','delivery-reading');
   const hint=element(box,'small','正在读取回复…');
@@ -896,6 +916,11 @@ async function deliveryReply(host,task,asset,withFiles,saved) {
     hint.remove();
     const tools=element(box,'div','','reading-tools');
     if(withFiles)element(tools,'strong','交付说明');
+    if(asset.status==='accepted')element(tools,'span','✓ 已接受','delivery-accepted');
+    else if(asset.status==='ready'&&!task.restricted){
+      const status=element(tools,'small');status.setAttribute('role','status');
+      acceptResult(tools,task,asset,status);
+    }
     copyText(tools,text,'复制全文');
     const full=parent=>{
       const content=element(parent,'div');renderDelivery(content,asset,text);

@@ -398,7 +398,7 @@ body[data-reduce-motion] *,body[data-reduce-motion] *::before,body[data-reduce-m
 .delivery-list:not(:empty){border-top:1px solid var(--rule);padding:8px}.delivery-choice{display:block;width:100%;padding:8px 12px;text-align:left;background:none;color:var(--ink);font-size:.9375rem;overflow-wrap:anywhere}
 .delivery-choice[aria-pressed=true]{color:var(--action);background:var(--blue-soft)}.delivery-choice[aria-pressed=true]:before{content:'✓ ';font-weight:600}
 .delivery-list summary,.delivery-old summary,.reading-fold summary{cursor:pointer;color:var(--action);padding:6px 10px}
-.delivery-reading{display:flex;flex-direction:column;gap:8px;margin:14px 0 24px}.reading-tools{font-size:.9375rem}.reading-tools .copy{margin-left:auto;font-size:.9375rem;color:var(--action)}
+.delivery-reading{display:flex;flex-direction:column;gap:8px;margin:14px 0 24px}.reading-tools{font-size:.9375rem;flex-wrap:wrap;gap:8px}.reading-tools small:empty{display:none}.delivery-accepted{color:var(--green,var(--action));font-size:var(--label)}.reading-tools .copy{margin-left:auto;font-size:.9375rem;color:var(--action)}
 .delivery-reading .message-text{font-size:1rem;line-height:1.75;color:var(--ink);overflow-wrap:anywhere;min-width:0}
 .delivery-reading .message-text>:first-child{margin-top:0}.delivery-reading .message-text>:last-child{margin-bottom:0}
 .reading-fold{order:2}.reading-fold[open] summary{margin-bottom:10px}.reading-fold summary{padding-left:0;font-size:.9375rem}.delivery-old{margin-top:14px}
@@ -461,16 +461,17 @@ body[data-reduce-motion] *,body[data-reduce-motion] *::before,body[data-reduce-m
 .memory-conflict{border-color:color-mix(in srgb,var(--warning,#c88700) 45%,var(--line))}.memory-conflict strong{color:var(--warning,#9a6500)}
 .work-observation-list{margin:0 2px 6px;padding:0 8px 8px;border:1px solid var(--line);border-radius:16px;background:var(--surface-soft)}
 .work-observation-list h3{margin:12px 0 7px!important;color:var(--text)}
-.work-observation-card{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:10px;width:100%;padding:10px 8px;border:0;border-top:1px solid var(--line);background:transparent;color:var(--text);text-align:left;border-radius:10px}
+.work-observation-card{display:grid;grid-template-columns:minmax(0,1fr) auto;align-items:center;gap:6px 10px;width:100%;padding:10px 8px;border:0;border-top:1px solid var(--line);background:transparent;color:var(--text);text-align:left;border-radius:10px}
 .work-observation-card:first-of-type{border-top:0}
 .work-observation-card:hover,.work-observation-card:focus{background:var(--surface);outline:none}
 .work-observation-label{color:var(--orange,#b06a00);font-size:var(--caption);font-weight:600;white-space:nowrap}
-.work-observation-copy{display:grid;gap:2px;min-width:0}
+.work-observation-copy{grid-column:1/-1;display:grid;gap:4px;min-width:0}
 .work-observation-copy strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--label);font-weight:600}
 .notice-reason{grid-column:1/-1;overflow-wrap:anywhere;line-height:1.5;font-size:var(--label)}
 .work-observation-copy small{overflow-wrap:anywhere;white-space:normal;line-height:1.5;color:var(--muted);font-size:var(--caption)}
-.work-observation-link{color:var(--blue);font-size:var(--caption);white-space:nowrap}
-.work-observation-actions{display:flex;gap:4px;align-items:center;opacity:0;transition:opacity .15s ease}
-.work-observation-card:hover .work-observation-actions,.work-observation-card:focus-within .work-observation-actions,.work-observation-card:focus .work-observation-actions{opacity:1}
+.observation-sources{display:grid;gap:4px;max-height:9em;overflow:auto}
+.observation-sources .work-observation-link{padding:3px 0;color:var(--action);background:none;border:0;text-align:left;font-size:var(--label);white-space:normal;overflow-wrap:anywhere}
+.observation-sources .work-observation-link:hover{text-decoration:underline}
+.work-observation-actions{grid-area:1/2;display:flex;gap:4px;align-items:center}
 .work-observation-action{padding:4px 6px;border:1px solid var(--line);border-radius:7px;background:var(--surface);color:var(--muted);font:500 var(--caption)/1 var(--font);white-space:nowrap}
 .work-observation-action:hover,.work-observation-action:focus-visible{color:var(--text);border-color:var(--blue);outline:none}
