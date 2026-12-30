@@ -91,7 +91,7 @@ from ...application.companion_dreams import consolidate as consolidate_companion
 from ...application import dream_dialogue, personal_controls
 from ...application.conversation_hardening import (ConversationLedger, ExecutionAdmission, ForegroundExecutionRegistry, make_request,
                                                     resolve_target, normalize_request_id)
-from ...persistence.repositories import work_dreams, companion_dreams
+from ...persistence.repositories import work_dreams, companion_dreams, companion_access
 from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, ATTENTION, DISPLAY_POLICIES, PRIORITY_ACTIONS, WorkChoice, WorkConfirmation, work_failure_message, workspace_rows, preview as work_progress_preview
 from ...application.proactive_chat import DraftMemoryRestricted, generate_proactive_chat, require_draft_access, work_preview_text
 from ...persistence.repositories.proactive_chat import ProactiveChatRecords, StaleQuestion
@@ -159,6 +159,7 @@ class ReviewFormatDecision(BaseModel):
 
 
 class ProactiveChatSettings(BaseModel, extra="forbid"):
+    network_mode: Literal['autonomous', 'on_request', 'offline'] | None = None
     enabled: bool | None = Field(default=None, strict=True)
     paused: bool | None = Field(default=None, strict=True)
     daily_limit: int | None = Field(default=None, ge=0, le=100, strict=True)
@@ -6652,6 +6653,21 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     desktop_notifications.withdraw_proactive()
         return {'session': session, 'messages': messages,
                 'conversation_space': 'proactive', 'session_kind': 'proactive_message'}
+
+    @app.get('/proactive-chat/session/{session_id}/access')
+    async def proactive_session_access(session_id: int):
+        require_proactive_session(session_id)
+        with store.session() as db:
+            return companion_access.policy(db, session_id)
+
+    @app.put('/proactive-chat/session/{session_id}/access')
+    async def set_proactive_session_access(session_id: int, request: dict):
+        require_proactive_session(session_id, writable=True)
+        mode = request.get('mode') if isinstance(request, dict) else None
+        with store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            companion_access.configure(db, session_id, mode)
+            return companion_access.policy(db, session_id)
 
     @app.put('/proactive-chat/session/{session_id}/read/{through}')
     async def mark_proactive_read(session_id: int, through: int):

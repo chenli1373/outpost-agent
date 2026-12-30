@@ -181,6 +181,8 @@ class AgentExecutionService:
                                       private_roots=private, allowed_commands=RUNTIME_SHELL_COMMANDS)
             if gateway is None and foreground.gateway_factory:
                 gateway = foreground.gateway_factory()
+            if request.profile.role == AgentRole.COMPANION and request.profile.tools:
+                gateway = request.network_consent.bind(gateway)
             bindings = (*ToolRegistry().list(), DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL)
             registry = ToolRegistry(tool for tool in bindings if tool.pi_name in request.profile.tools
                                     and (root is not None or tool.pi_name not in {'read', 'bash'}))
@@ -258,11 +260,12 @@ class AgentExecutionService:
         if request.profile.role == AgentRole.COMPANION:
             if request.work_routing or request.client_controls or request.images or runner.session_cwd is not None:
                 raise ValueError('Companion agent cannot access work context or controls')
+            from .companion_network import CompanionNetwork
             consent = request.network_consent
-            target = consent.public_request if consent and consent.owner == 'proactive' else None
-            allowed = (target['tool'],) if target and not request.automatic else ()
-            if request.profile.tools and (request.profile.tools != allowed or
-                                          request.profile.capabilities != ('network.read',)):
+            if request.profile.tools and not (
+                    isinstance(consent, CompanionNetwork) and consent.records.store is self.store
+                    and consent.generation == request.owner and consent.automatic == request.automatic
+                    and request.profile.tools == consent.tools and request.profile.capabilities == ('network.read',)):
                 raise ValueError('Companion agent requires a matching public request')
         if request.profile.role == AgentRole.WORKER and request.context_budget is None:
             # Worker budgets are normally supplied by Runtime; make the invariant explicit.

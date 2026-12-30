@@ -76,7 +76,7 @@ def decision_instruction(item):
             'conversation 表示可选接续，experience 表示可能值得回访，casual 表示自由闲聊而非追问旧事。'
             '无历史时可以分享一个轻松、有趣的小想法，不假装认识用户。无需每次都提问。'
             '尊重用户表明的休息期限，期限内不得发送。不催回复，不接续已结束、取消、重复、禁聊或缺乏依据的话题；没有合适的内容就跳过。'
-            '未获回复时不要换词追问。没有可靠日期时用“上次”。禁止声称获得实时信息。'
+            '未获回复时不要换词追问。没有可靠日期时用“上次”。本轮未读取可靠公开原文时，禁止声称获得实时信息。'
             '只输出一个 JSON 对象，candidate 必须是本次候选编号（整数）。'
             '值得发送时：{"candidate":编号,"action":"SEND","reason":"casual","topic":"核心主题","intent":"share","text":"简短自然的中文正文"}，'
             'reason 按实际选择 follow_up、interest 或 casual。topic 用不含身份信息的简短主题名，同义词统一。intent 选 ask、share 或 revisit。历史主动消息若已表达过相同意图，换词也应 SKIP，除非用户提供了实质新进展。'

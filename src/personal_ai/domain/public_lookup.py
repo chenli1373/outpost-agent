@@ -23,3 +23,11 @@ def lookup_turn(text):
     return bool(LOOKUP_REJECTION.fullmatch(text) or re.fullmatch(r'确认联网\s*#[0-9a-f]{8}', text)
                 or PUBLIC_PAGE.fullmatch(text)
                 or any(PUBLIC_LOOKUP.fullmatch(part.strip()) for part in re.split(r'[，,。！]', text)))
+
+
+MODE_NAMES = {'离线陪伴': 'offline', '仅提问时联网': 'on_request', '自主陪伴': 'autonomous'}
+
+
+def access_command(text):
+    match = re.fullmatch(r'(?:请)?(?:切换到|切换成|改成|开启|启用)(离线陪伴|仅提问时联网|自主陪伴)(?:模式)?[。！!]?', text.strip())
+    return match[1] if match else None

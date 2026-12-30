@@ -9,13 +9,13 @@ import time
 from datetime import time as clock_time
 
 from ...config import settings
-from ...domain.public_lookup import lookup_turn
+from ...domain.public_lookup import access_command, lookup_turn
 from ...domain.proactivity import mentions_blocked_topic, quiet_until, slower_until, topic_key
 from ...personalization.retirement import SourceFilter
 
 from ..database import StateConflict
 from .. import chat_schema
-from . import companion_dreams, opportunities, work_dreams, work_identity, work_items, work_outputs, work_notices
+from . import companion_access, companion_dreams, opportunities, work_dreams, work_identity, work_items, work_outputs, work_notices
 from .session_inputs import SessionInputs
 from .usage_view import conversation_calls, conversation_usage, summarize
 from .work_presentation import attach_choices, attach_lookups, attach_receipts
@@ -440,6 +440,9 @@ class ProactiveChatRecords(WorkContext):
             today = self.clock().date().isoformat()
             if state['daily_date'] != today:
                 state.update(daily_date=today, generated_count=0, sent_count=0)
+            if not main:
+                state['network_mode'] = companion_access.policy(db, state['proactive_session_id'])['mode']
+                state['discovery_rounds'] = len(companion_access.usage(db, self.clock())['rounds'])
             state['cost'] = {'status': 'unknown', 'amount': None}
             owner = (session_id or state['session_id']) if main else state['proactive_session_id']
             state['usage'] = summarize(conversation_calls(db, owner, main=main))
@@ -517,11 +520,13 @@ class ProactiveChatRecords(WorkContext):
         return next_begin.isoformat() if target >= finish else target.isoformat()
 
     def configure(self, *, enabled=None, paused=None, daily_limit=None, awake_start=None, awake_end=None,
-                  sleep_limit=None, min_idle_minutes=None, jitter_minutes=None, max_unanswered=None):
+                  sleep_limit=None, min_idle_minutes=None, jitter_minutes=None, max_unanswered=None, network_mode=None):
         now = self.clock()
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
+            if network_mode is not None:
+                companion_access.configure(db, row['proactive_session_id'], network_mode)
             keys = ('daily_limit', 'awake_start', 'awake_end', 'sleep_limit', 'min_idle_minutes', 'jitter_minutes', 'max_unanswered')
             values = {key: row[key] for key in keys}
             for key, value in {'daily_limit': daily_limit, 'awake_start': awake_start, 'awake_end': awake_end,
@@ -622,7 +627,7 @@ class ProactiveChatRecords(WorkContext):
 
     @classmethod
     def is_companion_control(cls, text, now):
-        return bool(lookup_turn(text) or cls._topic_control(text)[0] or slower_until(text, now) or quiet_until(text, now))
+        return bool(access_command(text) or lookup_turn(text) or cls._topic_control(text)[0] or slower_until(text, now) or quiet_until(text, now))
 
     def user_activity(self, *, now=None, content=None, proactive_session=False, image_count=0,
                       create_proactive_session=False, session_id=None, answer_to=None, defer_dream=False):
@@ -1484,7 +1489,7 @@ class ProactiveChatRecords(WorkContext):
                                               session_id=row['main_session_id'] if on_reply else session_id)
             if companion_control is not None:
                 if not companion or source != 'reply':
-                    raise StateConflict('只能在陪伴会话中设置聊天整理')
+                    raise StateConflict('只能在陪伴会话中调整陪伴设置')
                 companion_control(db, row['proactive_session_id'], completed_at)
             if on_reply is not None:
                 if companion or session_id is not None or work_request or new_draft or draft_base:
