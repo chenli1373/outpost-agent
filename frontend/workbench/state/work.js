@@ -135,7 +135,11 @@ function workActivity(task) {
     task.status==='blocked'&&blockReason==='user_input_required'?'input_required':task.authorization_rejected?'rejected':
     task.status==='running'&&workPhases[phase]?phase:task.status;
   const [group,label]=workPhases[key]||['最近更新',null];
-  const reason=key==='queued'?task.wait_reason||'等待开始执行':key==='dependency'?'等待前置工作交付':null;
+  const reason=key==='queued'?task.wait_reason||'等待开始执行':
+    key==='dependency'?'等待前置工作交付':
+    ['failed','interrupted','iteration_limit'].includes(key)
+      ? task.failure_reason_text || '本轮执行未正常完成，请打开任务详情核对。'
+      : null;
   return {group,label,reason};
 }
 function workGroups(tasks) {
