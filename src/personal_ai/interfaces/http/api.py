@@ -62,7 +62,7 @@ from ...skills.management import SkillManagement
 from ...runtime.contracts import Message
 from ...runtime.context import ContextLimit
 from ...domain.session import ImageAttachment
-from ...domain.calls import ModelAuthenticationError, ModelDispatchBlocked, is_completed_read_error
+from ...domain.calls import CORRECTABLE_READ_ERRORS, ModelAuthenticationError, ModelDispatchBlocked, is_completed_read_error
 from ...domain.skill_repair import PACKAGE_COMPARISON_MAX_CASES, failed_skill_validations, VALIDATION_RULES_CHANGED
 from ...capabilities.mcp import McpError
 from ...capabilities.mcp.isolated import selected_servers
@@ -4429,9 +4429,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 text_only = (selected['status'] == 'blocked'
                              and blocked_reason in {'permission_not_authorized', 'command_not_authorized', 'tool_requests_denied'}
                              and route.get('requires_file') is False and not route.get('fresh_context'))
+                # 用户更正读取目标时沿用 Runtime 的续办权限、版本与副作用检查，不重新派单。
+                correctable = (selected['status'] == 'failed' and blocked_reason in CORRECTABLE_READ_ERRORS)
+                waiting = (selected['status'] == 'blocked' and blocked_reason in {'user_input_required', 'file_delivery_missing'})
                 resumable = selected['status'] in {'completed', 'context_limit'} or (
-                    selected['status'] == 'blocked' and blocked_reason in {'user_input_required', 'file_delivery_missing'}
-                    and not route.get('fresh_context'))
+                    (correctable or waiting) and not route.get('fresh_context'))
                 if not resumable and not text_only:
                     reason = work_failure_message(blocked_reason) or '请打开任务详情，核对状态和待处理事项。'
                     return {'started': False, 'message': f'任务 #{task_id} 当前不能直接续办。{reason}'}

@@ -28,7 +28,7 @@ from ...domain.calls import (
 )
 from ...domain.session import Message
 from ...domain.usage import TOKEN_FIELDS
-from ...persistence.repositories.runtime import GenerationReplaced, RuntimeStore
+from ...persistence.repositories.runtime import GLOBAL_WORK_RULES, PROJECT_WORK_RULES, GenerationReplaced, RuntimeStore
 from ...policy.approval_flow import current_review, reviewing
 from ...policy.permissions import WEB_FETCH_ONCE, WEB_SEARCH_ONCE, ToolDecision
 from ...runtime.web_evidence import WebEvidence
@@ -69,6 +69,14 @@ def _office_command(command: str, workspace: Path | None) -> str:
 
 
 def runtime_prompt(messages: list[Message]) -> str:
+    # 同一目录可能同时提供全局与项目规则。仅在渲染时合并完全相同的正文，
+    # 保留两个来源、项目优先级和持久化快照，后续规则变更仍可独立生效。
+    rules = {m.name: m.content.partition('\n\n') for m in messages
+             if m.role == 'system' and m.name in (GLOBAL_WORK_RULES, PROJECT_WORK_RULES)}
+    if (len(rules) == 2 and rules[GLOBAL_WORK_RULES][2]
+            and rules[GLOBAL_WORK_RULES][2] == rules[PROJECT_WORK_RULES][2]):
+        messages = [replace(m, content=rules[GLOBAL_WORK_RULES][0] + '正文与下方项目规则相同。')
+                    if m.role == 'system' and m.name == GLOBAL_WORK_RULES else m for m in messages]
     transcript = '\n\n'.join(
         f'[{message.role}]\n' + ('工具批次 Hook 停止原因：\n' if message.name == 'tool_batch_hook_blocked' else '')
         + ('上一轮已中断，以下为未完成的输出。\n' if message.name == 'interrupted_reply' else '')
@@ -629,7 +637,9 @@ class PiModelAdapter:
                            '只需新建时，write 会检查文件是否已存在，新建前不需要用 read 探测。'
                            '遵守授权范围，不能覆盖时保留原件。根据工具回执报告结果，不重复已成功的操作。')
             else:
-                prompt += ('仅撰写或修改文字时，只返回用户要的正文，不附工具、权限或写回说明。'
+                prompt += ('先判断交付是否依赖外部材料。仅凭本轮要求和已给材料即可完成的文字任务，直接交付正文，不探测目录或猜测文件名。'
+                           '项目开发和验收规则仅在涉及相应工作时适用，目录绑定本身不代表需要读取项目文件。'
+                           '仅撰写或修改文字时，不附工具、权限或写回说明。'
                            '如确需操作文件或外部服务，仍须遵守权限并按真实执行回执报告。')
         if self._permission is not None and not self._permission.unattended:
             prompt = QUESTION_GUIDE + prompt

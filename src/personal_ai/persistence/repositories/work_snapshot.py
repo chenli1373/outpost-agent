@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
+from ...domain.questions import model_question
 from . import deliveries, work_notices, work_proactivity
 from .session_inputs import SessionInputs
 from .usage_view import task_usage
@@ -174,6 +175,8 @@ def _card(db, row, owner):
                 ORDER BY s.attempt DESC, m.id DESC LIMIT 1''', (task,)).fetchone()
             if question:
                 item['pending_question'] = question['content']
+                if parsed := model_question(question['content'], marked_only=True):
+                    item['question_title'] = parsed.title
     tools = db.execute('''SELECT count(*) AS calls FROM runtime_tool_calls WHERE task_id=?
         AND status NOT IN ('proposed','denied')''', (task,)).fetchone()
     item['tool_calls'] = tools['calls']
