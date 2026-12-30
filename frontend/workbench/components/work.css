@@ -468,3 +468,7 @@ body[data-reduce-motion] *,body[data-reduce-motion] *::before,body[data-reduce-m
 .work-observation-copy strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--label);font-weight:600}
 .work-observation-copy small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:var(--caption)}
 .work-observation-link{color:var(--blue);font-size:var(--caption);white-space:nowrap}
+.work-observation-actions{display:flex;gap:4px;align-items:center;opacity:0;transition:opacity .15s ease}
+.work-observation-card:hover .work-observation-actions,.work-observation-card:focus-within .work-observation-actions,.work-observation-card:focus .work-observation-actions{opacity:1}
+.work-observation-action{padding:4px 6px;border:1px solid var(--line);border-radius:7px;background:var(--surface);color:var(--muted);font:500 var(--caption)/1 var(--font);white-space:nowrap}
+.work-observation-action:hover,.work-observation-action:focus-visible{color:var(--text);border-color:var(--blue);outline:none}
