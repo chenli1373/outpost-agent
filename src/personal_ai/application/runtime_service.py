@@ -3316,8 +3316,12 @@ class RuntimeService:
         if (pending := self._local_approvals.get(task_id)) and not pending[1].done() and task['status'] == 'running':
             task['pending_local_approval'] = pending[0]
         task['attempts'] = self.runtime.attempts(task_id)
-        if task['status'] in {'blocked', 'failed'} and task['attempts']:
+        if task['status'] in {'blocked', 'failed', 'interrupted'} and task['attempts']:
             task['block_reason'] = task['attempts'][-1]['reason']
+            task['failure_reason_text'] = (
+                work_failure_message(task['block_reason'])
+                or '本轮执行未正常完成，请核对执行记录后再决定是否重试。'
+            )
             if task['status'] == 'blocked' and task['block_reason'] == 'user_input_required':
                 if question := self.runtime.pending_work_question(task_id):
                     task['pending_question'] = question
