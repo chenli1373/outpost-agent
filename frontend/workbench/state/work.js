@@ -130,7 +130,7 @@ const workPhases={
 };
 function workActivity(task) {
   const phase=task.timing?.phase;
-  const key=task.initial_authorization?'authorization':task.authorization_rejected?'rejected':
+  const key=task.initial_authorization&&task.status==='blocked'?'authorization':task.authorization_rejected?'rejected':
     task.status==='running'&&workPhases[phase]?phase:task.status;
   const [group,label]=workPhases[key]||['最近更新',null];
   const reason=key==='queued'?task.wait_reason||'等待开始执行':key==='dependency'?'等待前置工作交付':null;

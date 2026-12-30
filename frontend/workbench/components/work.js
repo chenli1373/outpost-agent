@@ -358,7 +358,8 @@ function paintTaskCard(card) {
   }
   const activity=workActivity(task);
   const pending=task.desired_revision>1 && task.desired_revision>task.applied_revision && ['running','completed'].includes(task.status);
-  const settled=task.status==='completed'&&!pending&&!task.initial_authorization;
+  const hasInitialAuthorization=task.initial_authorization&&task.status==='blocked';
+  const settled=task.status==='completed'&&!pending&&!hasInitialAuthorization;
   const label=pending&&activity.group==='进行中'?'要求待采用':(activity.label||states[task.status]||'待核对');
   const name=task.title||ref.title||'工作任务';
   const assets=(task.artifacts||[]).filter(a=>a.kind!=='runtime_response'||a.revision!==ref.revision);
@@ -389,7 +390,7 @@ function paintTaskCard(card) {
   if(steps.length>1&&task.status==='running')element(status,'span',`已完成 ${done} / ${steps.length} 步`);
   if(task.applied_revision&&task.desired_revision>1)element(status,'span',`已采用第 ${task.applied_revision} 版`);
   if(pending)element(status,'span',`第 ${task.desired_revision} 版尚未生效`);
-  if(task.initial_authorization)button(card,'核对授权',()=>workDetail(task,'approval'),'primary');
+  if(hasInitialAuthorization)button(card,'核对授权',()=>workDetail(task,'approval'),'primary');
   if(assets.length)receiptDeliveries(card,task,assets);
   const footer=element(card,'div','','receipt-footer');
   const metrics=button(footer,'',()=>workDetail(task,'usage'),'work-metrics');
@@ -399,7 +400,7 @@ function paintTaskCard(card) {
   metrics.title='查看耗时与用量明细';
   const actions=element(footer,'div','','button-row');
   if(!settled||task.desired_revision>1)button(actions,'要求历史',()=>workDetail(task,'history'),'receipt-details');
-  if(!task.initial_authorization&&['completed','running'].includes(task.status))button(actions,'补充要求',()=>requirementEditor(card,task),'receipt-link receipt-update');
+  if(!hasInitialAuthorization&&['completed','running'].includes(task.status))button(actions,'补充要求',()=>requirementEditor(card,task),'receipt-link receipt-update');
   const draft=editDrafts.get(`${current.id}:${task.id}`);
   if(draft?.open && !draft.node.isConnected)card.append(draft.node);
 }
