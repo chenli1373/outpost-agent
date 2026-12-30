@@ -7117,6 +7117,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 hints.update(client_controls=True, shown_materials=request.shown_materials)
             if conversation_hints:
                 hints.update(conversation_hints)
+            if (not is_proactive and request.entry == 'desktop' and managed_runtime
+                    and 'work_status' not in hints):
+                # Main 读取的是同一份全局工作投影；Companion 在更早的边界判断中不会进入这里。
+                hints['work_status'] = work_counts(work_sessions())
             hints['network_owner'] = f'wechat:{wechat_generation}' if wechat_generation is not None else hints['channel']
             if routing_enabled and managed_runtime:
                 hints['dispatch'] = dict(request_id=request_id, origin=origin, prompt=content)

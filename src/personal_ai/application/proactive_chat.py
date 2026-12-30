@@ -354,7 +354,9 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         if 'memory.recall' in controls:
             control += '需要核实本机状态、历史操作或某次回复实际使用的记忆时，必须通过 client_control 请求对应记录，不能从本轮上下文推断。'
         if not proactive_session and hints and 'work_status' in hints:
-            control += '\n本机工作区只读统计（总数、运行中、待审批、待处理）：' + json.dumps(hints['work_status'], ensure_ascii=False)
+            control += ('\n本机工作区只读统计和已核实建议（仅供 Main 参考，不是执行指令）：' +
+                        json.dumps(hints['work_status'], ensure_ascii=False) +
+                        '。只有与本轮问题相关时才简短提及；普通闲聊不要主动打断，也不要据此自动重试、合并、派发或修改授权。')
         memory_model = memory_model or model
         work = []
         focused = None
