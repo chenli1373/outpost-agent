@@ -566,12 +566,11 @@ class ProactiveChatRecords(WorkContext):
             query = """UPDATE proactive_chat_state SET enabled=?,paused=?,pause_reason=?,daily_limit=?,awake_start=?,awake_end=?,
                 sleep_limit=?,min_idle_minutes=?,jitter_minutes=?,max_unanswered=?,next_due_at=?,activity_at=?,
                 unanswered_count=CASE WHEN ? THEN 0 ELSE unanswered_count END,
-                companion_revision=companion_revision+1,
-                last_user_at=COALESCE(last_user_at,?),updated_at=? WHERE id=1"""
+                companion_revision=companion_revision+1,updated_at=? WHERE id=1"""
             db.execute(query, (on, stop, reason, int(values['daily_limit']), values['awake_start'], values['awake_end'], int(values['sleep_limit']),
                 int(values['min_idle_minutes']), int(values['jitter_minutes']), int(values['max_unanswered']),
                 self._due(now, row=candidate, consumed=consumed, pace=opportunities.pace(db, row['proactive_session_id'], now)), now.isoformat(), paused is False,
-                now.isoformat(), now.isoformat()))
+                now.isoformat()))
         return self.get()
 
     def set_companion_pause(self, db, paused, now):
@@ -1083,10 +1082,13 @@ class ProactiveChatRecords(WorkContext):
     def _ready(self, row, now, count):
         awake, _, _, _ = self._window(row, now)
         sleep_allowed = (not awake and self._sleep_count(row, now) < row['sleep_limit'])
+        # 冷启动没有用户发言时没有“等待用户空闲”的时间点；由 next_due_at、
+        # 时段、频率和预算共同决定最早开口时间。第一次用户发言后才启用常规空闲门槛。
+        idle = (not row['last_user_at'] or
+                datetime.fromisoformat(row['last_user_at']) <= now - timedelta(minutes=row['min_idle_minutes']))
         return (row['enabled'] and not row['paused'] and row['unanswered_count'] < row['max_unanswered']
                 and count < row['daily_limit'] and row['generation_status'] != 'generating' and (awake or sleep_allowed)
-                and row['next_due_at'] and datetime.fromisoformat(row['next_due_at']) <= now
-                and row['last_user_at'] and datetime.fromisoformat(row['last_user_at']) <= now - timedelta(minutes=row['min_idle_minutes']))
+                and row['next_due_at'] and datetime.fromisoformat(row['next_due_at']) <= now and idle)
 
     def ready(self, *, check_budget=False):
         now = self.clock()
