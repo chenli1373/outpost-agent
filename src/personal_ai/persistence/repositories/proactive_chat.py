@@ -15,7 +15,7 @@ from ...personalization.retirement import SourceFilter
 
 from ..database import StateConflict
 from .. import chat_schema
-from . import companion_access, companion_dreams, opportunities, work_dreams, work_identity, work_items, work_outputs, work_notices
+from . import companion_access, companion_dreams, opportunities, work_dreams, work_identity, work_items, work_outputs, work_notices, work_proactivity
 from .session_inputs import SessionInputs
 from .usage_view import conversation_calls, conversation_usage, summarize
 from .work_presentation import attach_choices, attach_lookups, attach_receipts
@@ -219,6 +219,7 @@ class ProactiveChatRecords(WorkContext):
             )""")
             db.execute("CREATE INDEX IF NOT EXISTS proactive_topic_blocks_memory ON proactive_topic_blocks(memory_id, revoked_at, expires_at)")
             work_notices.install(db)
+            work_proactivity.install(db)
             db.execute("""CREATE TABLE IF NOT EXISTS work_receipt_queue (
                 receipt INTEGER PRIMARY KEY REFERENCES main_conversation_messages(id) ON DELETE CASCADE,
                 queue_id INTEGER NOT NULL REFERENCES runtime_input_queue(id) ON DELETE CASCADE

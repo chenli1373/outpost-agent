@@ -269,6 +269,13 @@ class WorkNotificationPreference(BaseModel, extra='forbid'):
     mode: Literal['system', 'quiet', 'off']
 
 
+class WorkObservationControl(BaseModel, extra='forbid'):
+    suggestion_id: str = Field(min_length=8, max_length=240, pattern=r'^work:[A-Za-z0-9_,:-]+$')
+    revision: str = Field(min_length=64, max_length=64, pattern=r'^[0-9a-f]{64}$')
+    action: Literal['snooze', 'dismiss', 'restore']
+    snooze_minutes: int | None = Field(default=None, ge=1, le=7 * 24 * 60, strict=True)
+
+
 class NoticeRead(BaseModel, extra='forbid'):
     session_id: int = Field(strict=True, gt=0, lt=2**63)
     through: int = Field(strict=True, gt=0, lt=2**63)
@@ -2885,6 +2892,19 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             with store.session() as db:
                 work_notices.set_delivery_mode(db, request.mode)
             return notification_preferences()
+
+        @app.post('/runtime/work-observations/control')
+        def control_work_observation(request: WorkObservationControl):
+            with store.session() as db:
+                db.execute('BEGIN IMMEDIATE')
+                try:
+                    result = work_proactivity.set_control(
+                        db, request.suggestion_id, request.revision, request.action,
+                        snooze_minutes=request.snooze_minutes)
+                except ValueError as error:
+                    raise HTTPException(422, str(error)) from error
+                return {'suggestion_id': request.suggestion_id, 'action': request.action,
+                        'control': result}
 
         @app.get('/runtime/work-notices')
         def work_notice_page(before: int | None = Query(None, gt=0, lt=2**63), limit: int = Query(40, ge=1, le=100)):

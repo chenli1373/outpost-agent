@@ -4,6 +4,9 @@
 可解释、可去重的观察结果，供总会话和工作台展示。Companion 不会读取这份投影。
 """
 from collections import defaultdict
+from datetime import datetime, timedelta, timezone
+from hashlib import sha256
+import json
 import re
 
 
@@ -15,6 +18,76 @@ _ATTENTION = {
 }
 _ACTIVE = {'pending', 'running', 'paused', 'blocked', 'awaiting_user', 'failed', 'interrupted'}
 _TERMINAL = {'completed', 'succeeded', 'cancelled'}
+
+
+def install(db):
+    """Install durable user controls for evidence-backed observations.
+
+    Controls are keyed by the stable observation identity, not by a task status.
+    A new evidence revision therefore reappears automatically without changing the
+    underlying task or notification state.
+    """
+    db.execute("""CREATE TABLE IF NOT EXISTS work_observation_controls (
+        suggestion_id TEXT PRIMARY KEY,
+        dismissed_revision TEXT,
+        snoozed_until TEXT,
+        updated_at TEXT NOT NULL
+    )""")
+    db.execute('CREATE INDEX IF NOT EXISTS work_observation_snooze ON work_observation_controls(snoozed_until)')
+
+
+def _now(value=None):
+    return value if isinstance(value, datetime) else datetime.now(timezone.utc)
+
+
+def _revision(item):
+    payload = {key: item.get(key) for key in ('kind', 'task_ids', 'titles', 'evidence', 'reason')}
+    return sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def control(db, suggestion_id):
+    row = db.execute("SELECT * FROM work_observation_controls WHERE suggestion_id=?", (suggestion_id,)).fetchone()
+    return dict(row) if row else None
+
+
+def set_control(db, suggestion_id, revision, action, *, snooze_minutes=None, now=None):
+    if not isinstance(suggestion_id, str) or not suggestion_id.startswith('work:') or len(suggestion_id) > 240:
+        raise ValueError('无效的工作观察标识')
+    if not isinstance(revision, str) or not re.fullmatch(r'[0-9a-f]{64}', revision):
+        raise ValueError('无效的工作观察版本')
+    if action not in {'snooze', 'dismiss', 'restore'}:
+        raise ValueError('未知的工作观察操作')
+    current = _now(now)
+    if action == 'restore':
+        db.execute('DELETE FROM work_observation_controls WHERE suggestion_id=?', (suggestion_id,))
+        return None
+    until = None
+    if action == 'snooze':
+        minutes = 60 if snooze_minutes is None else int(snooze_minutes)
+        if not 1 <= minutes <= 7 * 24 * 60:
+            raise ValueError('稍后提醒时间必须在 1 分钟到 7 天之间')
+        until = (current + timedelta(minutes=minutes)).isoformat()
+    db.execute("""INSERT INTO work_observation_controls(suggestion_id,dismissed_revision,snoozed_until,updated_at)
+        VALUES(?,?,?,?) ON CONFLICT(suggestion_id) DO UPDATE SET
+        dismissed_revision=excluded.dismissed_revision,snoozed_until=excluded.snoozed_until,updated_at=excluded.updated_at""",
+        (suggestion_id, revision if action == 'dismiss' else None, until, current.isoformat()))
+    return control(db, suggestion_id)
+
+
+def _controlled(db, item, now):
+    row = control(db, item['id'])
+    if not row:
+        return False
+    if row['dismissed_revision'] == item['revision']:
+        return True
+    until = row['snoozed_until']
+    if until:
+        try:
+            if datetime.fromisoformat(until) > now:
+                return True
+        except ValueError:
+            pass
+    return False
 
 
 def _text(value):
@@ -48,7 +121,7 @@ def _suggestion(kind, rows, *, reason, label, priority='normal', evidence=None):
     }
 
 
-def evaluate(db, rows, *, limit=24):
+def evaluate(db, rows, *, limit=24, now=None):
     """只根据当前可见任务和 Runtime 证据生成建议。
 
     相同任务只产生一个主建议；解决、取消或权限失效的任务不会继续被催促。
@@ -141,6 +214,11 @@ def evaluate(db, rows, *, limit=24):
         return max(values, default='')
     # 同一优先级下优先展示最近变化的事项，避免旧验收任务长期占据建议位。
     suggestions.sort(key=lambda item: item['id'])
+    suggestions.sort(key=freshness, reverse=True)
+    for item in suggestions:
+        item['revision'] = _revision(item)
+    current = _now(now)
+    suggestions = [item for item in suggestions if not _controlled(db, item, current)]
     suggestions.sort(key=freshness, reverse=True)
     suggestions.sort(key=lambda item: order.get(item['priority'], 9))
     return suggestions[:max(1, int(limit))]
