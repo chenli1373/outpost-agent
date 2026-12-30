@@ -446,6 +446,16 @@ body[data-reduce-motion] *,body[data-reduce-motion] *::before,body[data-reduce-m
 .memory-hero>div:first-child{display:grid;gap:4px}.memory-kicker{color:var(--accent);font-size:var(--label)}
 .memory-hero small{color:var(--muted);line-height:1.5}.memory-hero-count{flex:none;text-align:right;display:grid;gap:2px}.memory-hero-count strong{font-size:28px;font-weight:650}.memory-toolbar{display:flex;justify-content:flex-end;gap:8px;margin:10px 0 2px}
 
+/* Hero cards are reserved for overview surfaces where they create hierarchy;
+   detail lists and notifications remain compact by design. */
+.work-overview-card,.schedule-hero{display:flex;align-items:center;justify-content:space-between;gap:18px;margin:4px 0 18px;padding:18px;border:1px solid var(--line);border-radius:18px;background:linear-gradient(135deg,var(--surface-soft),var(--surface));}
+.work-overview-copy,.schedule-hero-copy{display:grid;gap:4px;min-width:0}
+.work-overview-copy strong,.schedule-hero-copy strong{font-size:1.12rem;line-height:1.35;font-weight:650;overflow-wrap:anywhere}
+.work-overview-copy small,.schedule-hero-copy small{color:var(--muted);line-height:1.5;overflow-wrap:anywhere}
+.work-overview-count,.schedule-hero-count{flex:none;display:grid;gap:2px;text-align:right}
+.work-overview-count strong,.schedule-hero-count strong{font-size:28px;line-height:1;font-weight:650;font-variant-numeric:tabular-nums}
+.work-overview-count small,.schedule-hero-count small{color:var(--muted);white-space:nowrap}
+@container (max-width:380px){.work-overview-card,.schedule-hero{gap:12px;padding:15px}.work-overview-copy strong,.schedule-hero-copy strong{font-size:1rem}.work-overview-count strong,.schedule-hero-count strong{font-size:24px}}
 .memory-access-card,.memory-explanation,.memory-conflict{display:grid;gap:6px;margin:16px 0;padding:14px 16px;border:1px solid var(--line);border-radius:16px;background:var(--surface-soft)}
 .memory-access-card>small,.memory-explanation>small,.memory-conflict>small{color:var(--muted);line-height:1.5}.memory-access-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:8px}.memory-access-item{display:grid;gap:4px;padding:10px;border-radius:12px;background:var(--surface)}.memory-access-item span{color:var(--muted);font-size:var(--caption)}.memory-access-item strong{font-size:var(--label);font-weight:600}.memory-access-item small{color:var(--muted);line-height:1.4}@media(max-width:560px){.memory-access-grid{grid-template-columns:1fr}}
 .memory-conflict{border-color:color-mix(in srgb,var(--warning,#c88700) 45%,var(--line))}.memory-conflict strong{color:var(--warning,#9a6500)}
