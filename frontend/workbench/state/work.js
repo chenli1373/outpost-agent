@@ -126,11 +126,13 @@ const workPhases={
   awaiting_user:['等你处理','等待确认'],failed:['异常','执行失败'],interrupted:['异常','执行中断'],
   iteration_limit:['异常','已达到执行上限'],running:['进行中','正在处理'],executing:['进行中','执行中'],
   pending:['排队中','排队中'],scheduled:['排队中','等待计划时间'],
-  rejected:['异常','已拒绝授权 · 未重试'],authorization:['等你处理','等你授权']
+  rejected:['异常','已拒绝授权 · 未重试'],authorization:['等你处理','等你授权'],input_required:['等你处理','等待补充信息']
 };
 function workActivity(task) {
   const phase=task.timing?.phase;
-  const key=task.initial_authorization&&task.status==='blocked'?'authorization':task.authorization_rejected?'rejected':
+  const blockReason=task.block_reason||task.attempts?.at(-1)?.reason;
+  const key=task.initial_authorization&&task.status==='blocked'?'authorization':
+    task.status==='blocked'&&blockReason==='user_input_required'?'input_required':task.authorization_rejected?'rejected':
     task.status==='running'&&workPhases[phase]?phase:task.status;
   const [group,label]=workPhases[key]||['最近更新',null];
   const reason=key==='queued'?task.wait_reason||'等待开始执行':key==='dependency'?'等待前置工作交付':null;
