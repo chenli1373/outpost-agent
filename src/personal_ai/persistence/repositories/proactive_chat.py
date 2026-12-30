@@ -1179,7 +1179,9 @@ class ProactiveChatRecords(WorkContext):
     def claimed_opportunity(self, generation):
         with self.store.session() as db:
             db.execute('BEGIN')
-            item = dict(self._claimed(db, generation, self.clock())[1])
+            now = self.clock()
+            state, claimed = self._claimed(db, generation, now)
+            item = dict(claimed, in_chat_window=self._window(state, now)[0])
             if item['source_message']:
                 item['anchor'] = dict(db.execute('''SELECT content,created_at FROM main_conversation_messages
                     WHERE id=? AND session_id=?''', (item['source_message'], item['binding'])).fetchone())
