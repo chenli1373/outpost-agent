@@ -69,6 +69,7 @@ def _index(db, owner, *, statuses=(), query=None, before_updated_at=None, before
             (SELECT max(id) FROM runtime_artifacts WHERE task_id=t.id) AS artifact_watermark,
             (SELECT max(coalesce(finished_at,started_at)) FROM runtime_delivery_attempts WHERE task_id=t.id) AS delivery_at,
             (SELECT max(id) FROM runtime_attempts WHERE task_id=t.id) AS attempt_id,
+            (SELECT reason FROM runtime_attempts WHERE task_id=t.id ORDER BY id DESC LIMIT 1) AS block_reason,
             g.updated_at AS grant_at,CASE WHEN g.state='authorized' AND
                 coalesce(julianday(g.expires_at),0)<=julianday('now') THEN 'expired' ELSE g.state END AS permission_state
         FROM owned JOIN runtime_tasks t ON t.id=owned.task
@@ -137,7 +138,7 @@ def result_evidence(db, task, artifacts):
 def _card(db, row):
     item = {key:row[key] for key in ('id', 'status', 'created_at', 'updated_at', 'latest_receipt', 'first_receipt',
             'origin', 'permission_state', 'input_revision', 'desired_revision', 'applied_revision', 'result_revision',
-            'work_display', 'execution_priority', 'attempt_id')}
+            'work_display', 'execution_priority', 'attempt_id', 'block_reason')}
     item['source_session_id'] = row['source_session']
     if row['permission_state'] not in ('declared', 'authorized'):
         return dict(item, restricted=True)
@@ -153,6 +154,17 @@ def _card(db, row):
             WHERE e.task_id=? AND s.attempt_id=? AND e.type='initial_authorization_rejected'
             AND e.id>(SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=e.task_id AND type='user_message')
             LIMIT 1''', (task,row['attempt_id'])).fetchone())
+        if row['block_reason'] == 'user_input_required':
+            question = db.execute('''SELECT m.content
+                FROM runtime_sessions s
+                JOIN runtime_messages m ON m.session_id=s.id
+                WHERE s.task_id=? AND s.role='executor'
+                  AND m.role='assistant' AND m.name='work_question'
+                  AND m.id > coalesce((SELECT max(u.id) FROM runtime_messages u
+                      WHERE u.session_id=s.id AND u.role='user'), 0)
+                ORDER BY s.attempt DESC, m.id DESC LIMIT 1''', (task,)).fetchone()
+            if question:
+                item['pending_question'] = question['content']
     tools = db.execute('''SELECT count(*) AS calls FROM runtime_tool_calls WHERE task_id=?
         AND status NOT IN ('proposed','denied')''', (task,)).fetchone()
     item['tool_calls'] = tools['calls']
