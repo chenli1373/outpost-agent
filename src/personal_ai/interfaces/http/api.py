@@ -2852,6 +2852,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                      ORDER BY id DESC LIMIT 1) AS latest_version,
                     (SELECT id FROM runtime_sessions WHERE task_id=t.id AND role='executor'
                      ORDER BY attempt DESC,id DESC LIMIT 1) AS session_id,
+                    (SELECT reason FROM runtime_attempts WHERE task_id=t.id ORDER BY number DESC,id DESC LIMIT 1) AS block_reason,
                     EXISTS(SELECT 1 FROM runtime_artifacts WHERE task_id=t.id) AS has_artifacts
                     FROM runtime_tasks t LEFT JOIN runtime_project_sessions p ON p.task_id=t.id
                     WHERE t.session_deleted_at IS NULL AND t.session_archived=0 ORDER BY t.updated_at DESC,t.id DESC""", (owner,))
@@ -2859,6 +2860,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                              runtime_task_id=row['id'], parent_session_id=('project:' + row['project_id'] if row['project_id'] else 'work_progress'),
                              memory_scope=('project:' + row['project_id'] if row['project_id'] else f"task:{row['id']}"),
                              project_label=Path(row['directory']).name if row['directory'] else row['work_progress_project'],
+                             failure_reason_text=(work_failure_message(row['block_reason'])
+                                                  if row['status'] in {'failed', 'interrupted', 'blocked'} and row['block_reason']
+                                                  else None),
                              **runtime_service.runtime.work_display(row['work_display'], row['status'])) for row in rows]
 
         def work_counts(tasks):

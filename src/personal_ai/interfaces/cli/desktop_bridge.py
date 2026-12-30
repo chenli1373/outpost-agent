@@ -266,6 +266,10 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                         'pinned': row['pinned'],
                         'collapsed': row['collapsed'],
                         'has_artifacts': row.get('has_artifacts'),
+                        # Keep the desktop workbench's task list consistent with
+                        # the detail endpoint: failed work must expose the same
+                        # readable reason before the user opens the task.
+                        'failure_reason_text': row.get('failure_reason_text'),
                         'needs_attention': row['id'] in attention,
                         'recovery_message': recovery.get(row['id']),
                     } for row in tasks],
@@ -325,6 +329,9 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
         if failures and not any(row.get('conflict') for row in failures) and task['status'] == 'completed':
             actions.append('save')
         return dict(status=task['status'], files=files, actions=actions, deliveries=attempts,
+                    # The desktop bridge is the actual frontend backend in desktop
+                    # mode; do not drop the human-readable execution failure here.
+                    failure_reason_text=task.get('failure_reason_text'),
                     resume={'total': plan.get('total_count'), 'done': plan.get('completed_count'),
                             'next': (plan.get('next_step') or {}).get('title')},
                     tokens=task.get('usage', {}).get('reported_tokens'),
