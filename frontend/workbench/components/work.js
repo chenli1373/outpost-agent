@@ -290,7 +290,11 @@ function updateTaskCards() {
     article.hidden=!!available&&!failure;
     if(failure) {
       article.replaceChildren();
-      element(article,'div',`「${notice.title||'后台任务'}」未完成。${failure}`,'message-text');
+      const reply=element(article,'div','','message-text');
+      element(reply,'div',`「${notice.title||'后台任务'}」未完成`);
+      const cause=element(reply,'div');
+      element(cause,'strong','失败原因：');
+      element(cause,'span',failure);
       button(element(article,'div','','message-actions'),'查看任务详情',()=>openNotice(notice));
     } else if(!available) {
       article.replaceChildren();
