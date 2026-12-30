@@ -234,7 +234,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         if (proactive_session and source == 'reply' and (hints or {}).get('channel') in {'desktop', 'cli'}
                 and (label := access_command(previous['content']))):
             return records.complete(generation, f'已切换到{label}模式。', proactive_session=True,
-                companion_control=lambda db, owner, now: companion_access.configure(db, MODE_NAMES[label]))
+                companion_control=lambda db, owner, now: companion_access.configure(db, owner, MODE_NAMES[label]))
         if (proactive_session and source == 'reply' and (hints or {}).get('channel') in {'desktop', 'cli'}
                 and (match := re.fullmatch(r'(开启|关闭)(?:主动聊天的|陪伴)?(?:聊天|空闲)整理[。！!]?',
                                            previous['content'].strip()))):
