@@ -511,19 +511,27 @@ class ProactiveChatRecords(WorkContext):
     def _sleep_count(row, now):
         return row['sleep_sent_count'] if row['daily_date'] == now.date().isoformat() else 0
 
-    def _due(self, now, *, row, consumed, pace=1.0):
+    @staticmethod
+    def _evaluations(row, now):
+        return row['generated_count'] if row['daily_date'] == now.date().isoformat() else 0
+
+    def _due(self, db, now, row, *, reserving=False):
+        # 日限按评估次数消耗，夜间限制按实际发送计；跳过也必须保留用户的降频要求。
+        consumed = self._evaluations(row, now) + int(reserving)
         awake, _, finish, next_begin = self._window(row, now)
         limit = max(0, int(row['daily_limit']))
-        consumed = int(consumed or 0)
         if not awake:
             sleep_limit = max(0, int(row.get('sleep_limit', 0) if isinstance(row, dict) else row['sleep_limit']))
             sleep_sent = self._sleep_count(row, now)
             if sleep_sent >= sleep_limit:
                 return next_begin.isoformat()
-            target = now + timedelta(seconds=max(1.0, (next_begin - now).total_seconds()) / (sleep_limit - sleep_sent + 1))
-            return target.isoformat()
+            # 夜间仅应用明确的降频要求，未读等弱信号不改变夜间分配。
+            pace = opportunities.pace(db, row['proactive_session_id'], now, feedback=False)
+            target = now + (next_begin - now) * pace / (sleep_limit - sleep_sent + 1)
+            return min(target, next_begin).isoformat()
         if limit <= consumed:
             return next_begin.isoformat()
+        pace = opportunities.pace(db, row['proactive_session_id'], now)
         slots = limit - consumed
         target = now + timedelta(seconds=max(1.0, (finish - now).total_seconds()) * pace / (slots + 1))
         jitter = int(row['jitter_minutes'] or 0)
@@ -574,7 +582,6 @@ class ProactiveChatRecords(WorkContext):
                 self._proactive_session(db, create=True)
             elif row['enabled']:
                 opportunities.cancel_binding(db, self._proactive_session(db), now)
-            consumed = row['sent_count'] if row['daily_date'] == now.date().isoformat() else 0
             candidate = dict(row)
             candidate.update(values)
             query = """UPDATE proactive_chat_state SET enabled=?,paused=?,pause_reason=?,daily_limit=?,awake_start=?,awake_end=?,
@@ -583,7 +590,7 @@ class ProactiveChatRecords(WorkContext):
                 companion_revision=companion_revision+1,updated_at=? WHERE id=1"""
             db.execute(query, (on, stop, reason, int(values['daily_limit']), values['awake_start'], values['awake_end'], int(values['sleep_limit']),
                 int(values['min_idle_minutes']), int(values['jitter_minutes']), int(values['max_unanswered']),
-                self._due(now, row=candidate, consumed=consumed, pace=opportunities.pace(db, row['proactive_session_id'], now)), now.isoformat(), paused is False,
+                self._due(db, now, candidate), now.isoformat(), paused is False,
                 now.isoformat()))
         return self.get()
 
@@ -594,17 +601,13 @@ class ProactiveChatRecords(WorkContext):
         row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
         if not row or not row['proactive_session_id']:
             raise StateConflict('主动聊天会话不存在')
-        consumed = row['sent_count'] if row['daily_date'] == now.date().isoformat() else 0
-        candidate = dict(row)
+        if not paused:
+            db.execute("DELETE FROM settings WHERE key IN ('companion_quiet_until','companion_slower_until')")
         reason = 'manual' if paused else 'none'
         db.execute("""UPDATE proactive_chat_state SET paused=?,pause_reason=?,unanswered_count=CASE WHEN ? THEN 0 ELSE unanswered_count END,
             next_due_at=?,companion_revision=companion_revision+1,updated_at=? WHERE id=1""",
                    (int(paused), reason, int(not paused),
-                    self._due(now, row=candidate, consumed=consumed,
-                              pace=opportunities.pace(db, row['proactive_session_id'], now)),
-                    now.isoformat()))
-        if not paused:
-            db.execute("DELETE FROM settings WHERE key IN ('companion_quiet_until','companion_slower_until')")
+                    self._due(db, now, row), now.isoformat()))
 
     def observe_tick(self, monotonic=None, *, boottime=None):
         read_system_clocks = monotonic is None
@@ -635,9 +638,7 @@ class ProactiveChatRecords(WorkContext):
                 AND status='deferred' AND next_check=? AND next_check<expires LIMIT 1""",
                 (row['proactive_session_id'], slot.timestamp())).fetchone()):
             return row['next_due_at']
-        consumed = row['sent_count'] if row['daily_date'] == now.date().isoformat() else 0
-        return self._due(now, row=row, consumed=consumed,
-                         pace=opportunities.pace(db, row['proactive_session_id'], now))
+        return self._due(db, now, row)
 
     def restart(self, *, after_suspend=False):
         now = self.clock()
@@ -670,14 +671,12 @@ class ProactiveChatRecords(WorkContext):
             db.execute("""UPDATE proactive_chat_state SET activity_at=?,activity_revision=activity_revision+1,
                           updated_at=? WHERE id=1""", (stamp, stamp))
             return
-        sent = row['sent_count'] if row['daily_date'] == now.date().isoformat() else 0
         db.execute("""UPDATE proactive_chat_state SET last_user_at=?,companion_revision=companion_revision+1,
             unanswered_count=CASE WHEN ? THEN 0 ELSE unanswered_count END,
             paused=CASE WHEN ? AND pause_reason='unanswered' THEN 0 ELSE paused END,
             pause_reason=CASE WHEN ? AND pause_reason='unanswered' THEN 'none' ELSE pause_reason END,
             next_due_at=?,updated_at=? WHERE id=1""",
-            (stamp, replied, replied, replied, self._due(now, row=row, consumed=sent,
-                pace=opportunities.pace(db, row['proactive_session_id'], now)), stamp))
+            (stamp, replied, replied, replied, self._due(db, now, row), stamp))
 
     @classmethod
     def is_companion_control(cls, text, now):
@@ -1157,7 +1156,7 @@ class ProactiveChatRecords(WorkContext):
                 shared = self.store.daily_budget(db)
                 if shared['limit'] is None or shared['used'] >= shared['limit']:
                     return False
-        count = row['generated_count'] if row['daily_date'] == now.date().isoformat() else 0
+        count = self._evaluations(row, now)
         return self._ready(row, now, count)
 
     def reserve(self, *, now=None, has_runnable_work=False, source='proactive', proactive_session=False, session_id=None):
@@ -1169,7 +1168,7 @@ class ProactiveChatRecords(WorkContext):
             # 不能因为 Main 或 Companion 另一侧正在生成而被拒绝。
             if row['generation_status'] == 'generating' and source != 'reply':
                 return None
-            count = row['generated_count'] if row['daily_date'] == now.date().isoformat() else 0
+            count = self._evaluations(row, now)
             sent = row['sent_count'] if row['daily_date'] == now.date().isoformat() else 0
             if source == 'proactive':
                 awake, _, _, _ = self._window(row, now)
@@ -1181,7 +1180,7 @@ class ProactiveChatRecords(WorkContext):
                                        and due_at <= now and row['last_user_at']
                                        and datetime.fromisoformat(row['last_user_at']).date() < now.date())
                 if (not awake and not sleep_allowed) or due_at is None or due_at.date() != now.date() or woke_without_a_slot:
-                    next_due = self._due(now, row=row, consumed=sent)
+                    next_due = self._due(db, now, row)
                     db.execute('UPDATE proactive_chat_state SET next_due_at=?,updated_at=? WHERE id=1',
                                (next_due, now.isoformat()))
                     return None
@@ -1208,7 +1207,7 @@ class ProactiveChatRecords(WorkContext):
                     self.active_proactive_topic_blocks(db)['topics'], row['next_due_at'])
                 if opportunity is None:
                     db.execute('UPDATE proactive_chat_state SET next_due_at=? WHERE id=1',
-                               (self._due(now, row=row, consumed=count),))
+                               (self._due(db, now, row),))
                     return None
             generation = db.execute('''INSERT INTO main_conversation_generations(
                 source,status,activity_at,started_at,activity_revision,proactive_session_id,main_session_id,opportunity_id)
@@ -1220,7 +1219,7 @@ class ProactiveChatRecords(WorkContext):
                 db.execute('''UPDATE proactive_chat_state SET generation_status='generating',daily_date=?,
                     generated_count=?,sent_count=?,sleep_sent_count=?,last_generated_at=?,next_due_at=?,updated_at=? WHERE id=1''',
                            (now.date().isoformat(), count + 1, sent, self._sleep_count(row, now), now.isoformat(),
-                            self._due(now, row=row, consumed=sent + 1), now.isoformat()))
+                            self._due(db, now, row, reserving=True), now.isoformat()))
             return generation
 
     def _claimed(self, db, generation, now):
@@ -1650,8 +1649,7 @@ class ProactiveChatRecords(WorkContext):
             if proactive:
                 reason = (recall or {}).get('diagnostics', {}).get('proactive_reason', 'send')
                 opportunities.finish(db, generation, completed_at, status='sent', reason=reason, message=message_id)
-                next_due = self._due(completed_at, row=state, consumed=generated,
-                    pace=opportunities.pace(db, row['proactive_session_id'], completed_at))
+                next_due = self._due(db, completed_at, dict(state, sleep_sent_count=sleep_sent))
                 db.execute('''UPDATE proactive_chat_state SET generation_status='idle',daily_date=?,generated_count=?,sent_count=?,sleep_sent_count=?,
                     next_due_at=?, unanswered_count=unanswered_count+?,
                     paused=CASE WHEN unanswered_count+?>=max_unanswered THEN 1 ELSE paused END,
@@ -1805,10 +1803,10 @@ class ProactiveChatRecords(WorkContext):
             db.execute('UPDATE main_conversation_sessions SET archived=0 WHERE id=?', (fallback,))
         state = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
         now = self.clock()
-        consumed = state['sent_count'] if state['daily_date'] == now.date().isoformat() else 0
+        schedule = dict(state, proactive_session_id=fallback)
         db.execute('''UPDATE proactive_chat_state SET proactive_session_id=?,proactive_read_through=0,
             generation_status='idle',next_due_at=?,companion_revision=companion_revision+1,updated_at=? WHERE id=1''',
-                   (fallback, self._due(now, row=state, consumed=consumed), now.isoformat()))
+                   (fallback, self._due(db, now, schedule), now.isoformat()))
         return True
 
     def _delete_proactive_session_in_transaction(self, db, session_id):

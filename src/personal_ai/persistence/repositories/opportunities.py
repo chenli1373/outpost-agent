@@ -205,11 +205,13 @@ def mark_reply(db, owner, text, now, *, control=False):
     db.execute('UPDATE proactive_opportunities SET feedback=? WHERE id=?', (feedback, row['id']))
 
 
-def pace(db, owner, now):
+def pace(db, owner, now, *, feedback=True):
     """只用本会话最近的实际互动，慢下来不改变永久偏好和用户的配置。"""
     until = db.execute("SELECT value FROM settings WHERE key='companion_slower_until'").fetchone()
     if until and now.timestamp() < float(until[0]):
         return 2.0
+    if not feedback:
+        return 1.0
     rows = db.execute("""SELECT feedback,updated FROM proactive_opportunities
         WHERE scope='companion' AND binding=? AND status='sent' AND updated>=?
         ORDER BY updated DESC LIMIT 8""", (owner, now.timestamp()-28*86400)).fetchall()
