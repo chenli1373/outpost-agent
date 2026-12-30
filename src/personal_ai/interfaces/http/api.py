@@ -2900,10 +2900,19 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             with store.session() as db:
                 db.execute('BEGIN')
                 proactive.require_main_session(session_id, db=db)
-                return work_snapshot.snapshot(db, session_id, request.known, runtime_service.runtime,
-                                               statuses=request.statuses, query=request.query,
-                                               before_updated_at=request.before_updated_at,
-                                               before_task_id=request.before_task_id, limit=request.limit)
+                result = work_snapshot.snapshot(db, session_id, request.known, runtime_service.runtime,
+                                                statuses=request.statuses, query=request.query,
+                                                before_updated_at=request.before_updated_at,
+                                                before_task_id=request.before_task_id, limit=request.limit)
+                # 快照供任务卡片直接展示。保留内部 block_reason 供状态判断，
+                # 同时提供统一的人类可读摘要，避免前端各自维护错误码映射。
+                for item in result['changed']:
+                    if item.get('block_reason'):
+                        item['failure_reason_text'] = (
+                            work_failure_message(item['block_reason'])
+                            or '本轮执行未正常完成，请打开任务详情核对。'
+                        )
+                return result
 
         @app.get('/runtime/work-notices/preferences')
         def notification_preferences():
