@@ -199,10 +199,12 @@ class ProactiveChatRecords(WorkContext):
             proactive_id = db.execute('SELECT proactive_session_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
             if proactive_id is not None:
                 self._ensure_proactive_meta(db, proactive_id)
-            # 补齐旧库的暂停原因，也恢复旧版 resume 错误清除的自动暂停标记。
-            db.execute("""UPDATE proactive_chat_state SET paused=1,
-                pause_reason=CASE WHEN unanswered_count>=max_unanswered THEN 'unanswered' ELSE 'manual' END
-                WHERE pause_reason='none' AND (paused=1 OR unanswered_count>=max_unanswered)""")
+            # 修复旧库计数与开关不一致；无法区分的旧暂停按用户手动暂停保留。
+            state = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
+            reason = self._pause_reason(state, state['max_unanswered'])
+            if reason != state['pause_reason'] or state['paused'] != (reason != 'none'):
+                db.execute('UPDATE proactive_chat_state SET paused=?,pause_reason=? WHERE id=1',
+                           (int(reason != 'none'), reason))
 
             # Dreaming 自身也有独立的幂等升级（包括运行时元数据表）。
             # 不能只在主 schema 版本变化时执行，否则已存在的旧验收库或生产库
@@ -438,7 +440,8 @@ class ProactiveChatRecords(WorkContext):
         with self.store.session() as db:
             db.execute('BEGIN')
             state = dict(db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone())
-            today = self.clock().date().isoformat()
+            now = self.clock()
+            today = now.date().isoformat()
             if state['daily_date'] != today:
                 state.update(daily_date=today, generated_count=0, sent_count=0)
             if not main:
@@ -447,7 +450,8 @@ class ProactiveChatRecords(WorkContext):
                 # 绑定会话，不能把 None 传给按会话存储的联网策略。
                 state['network_mode'] = (companion_access.policy(db, owner)['mode']
                                          if owner is not None else 'autonomous')
-                state['discovery_rounds'] = len(companion_access.usage(db, self.clock())['rounds'])
+                state['discovery_rounds'] = len(companion_access.usage(db, now)['rounds'])
+                state['quiet_until'] = self._quiet_until(db, now)
             state['cost'] = {'status': 'unknown', 'amount': None}
             owner = (session_id or state['session_id']) if main else state['proactive_session_id']
             state['usage'] = summarize(conversation_calls(db, owner, main=main))
@@ -524,6 +528,15 @@ class ProactiveChatRecords(WorkContext):
         target = max(now + timedelta(minutes=15), target)
         return next_begin.isoformat() if target >= finish else target.isoformat()
 
+    @staticmethod
+    def _pause_reason(row, limit, paused=None):
+        if paused is not None:
+            return 'manual' if paused else 'none'
+        if row['pause_reason'] == 'manual' or (row['paused'] and row['pause_reason'] == 'none'):
+            return 'manual'
+        # 零上限是配置禁止发送，不是用户没有回复。
+        return 'unanswered' if 0 < limit <= row['unanswered_count'] else 'none'
+
     def configure(self, *, enabled=None, paused=None, daily_limit=None, awake_start=None, awake_end=None,
                   sleep_limit=None, min_idle_minutes=None, jitter_minutes=None, max_unanswered=None, network_mode=None):
         now = self.clock()
@@ -549,11 +562,8 @@ class ProactiveChatRecords(WorkContext):
             if int(values['min_idle_minutes']) < 45 or int(values['daily_limit']) < 0 or int(values['sleep_limit']) < 0:
                 raise StateConflict('主动聊天配置不合法：空闲时间至少 45 分钟，次数不能为负数')
             on = row['enabled'] if enabled is None else int(enabled)
-            reason = row['pause_reason']
-            if paused is True:
-                reason = 'manual'
-            elif paused is False:
-                reason = 'none'
+            reason = self._pause_reason(row, values['max_unanswered'], paused)
+            if paused is False:
                 db.execute("DELETE FROM settings WHERE key IN ('companion_quiet_until','companion_slower_until')")
             stop = int(reason != 'none')
             if on:
@@ -1075,9 +1085,13 @@ class ProactiveChatRecords(WorkContext):
         return message_id
 
     @staticmethod
-    def _quiet(db, now):
+    def _quiet_until(db, now):
         until = db.execute("SELECT value FROM settings WHERE key='companion_quiet_until'").fetchone()
-        return bool(until and now < datetime.fromisoformat(until[0]))
+        return until[0] if until and now < datetime.fromisoformat(until[0]) else None
+
+    @classmethod
+    def _quiet(cls, db, now):
+        return cls._quiet_until(db, now) is not None
 
     def _ready(self, row, now, count):
         awake, _, _, _ = self._window(row, now)
