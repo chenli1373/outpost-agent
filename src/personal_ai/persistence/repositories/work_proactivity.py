@@ -85,6 +85,26 @@ def _practice_suggestions(db, rows, handled):
     return result
 
 
+def _failure_streak(db, task_id):
+    """Count only the trailing failed runtime attempts.
+
+    Historical failures must not keep nagging after a later attempt has started
+    or completed. The latest runtime event must therefore be a failed
+    ``session_finished`` before a streak is considered active.
+    """
+    rows = db.execute("""
+        SELECT json_extract(detail,'$.status') AS status
+        FROM runtime_events
+        WHERE task_id=? AND type='session_finished'
+        ORDER BY id DESC
+    """, (task_id,)).fetchall()
+    failure_statuses = {'failed', 'interrupted', 'output_limit', 'context_limit'}
+    if not rows or rows[0]['status'] not in failure_statuses:
+        return 0
+    return next((index for index, row in enumerate(rows)
+                 if row['status'] not in failure_statuses), len(rows))
+
+
 def install(db):
     """Install durable user controls for evidence-backed observations.
 
@@ -226,9 +246,13 @@ def evaluate(db, rows, *, limit=24, now=None):
         if status in _ATTENTION:
             kind = 'blocked' if status in {'blocked', 'awaiting_user'} else 'failure'
             label, reason = _ATTENTION[status]
+            streak = _failure_streak(db, row['id']) if status in {'failed', 'interrupted'} else 0
+            if streak >= 2:
+                reason = f'最近连续 {streak} 次执行失败或中断，当前任务仍未形成可交付结果，建议先核对原因，不自动重试。'
             suggestions.append(_suggestion(kind, [row], reason=reason, label=label,
                                            priority='high' if status in {'blocked', 'awaiting_user'} else 'normal',
-                                           evidence={'status': status, 'updated_at': row['updated_at']}))
+                                           evidence={'status': status, 'updated_at': row['updated_at'],
+                                                     **({'failed_attempts': streak} if streak else {})}))
             handled.add(row['id'])
 
     # 2. 明确的交付冲突单独提示；不根据文件名猜测冲突。
@@ -246,13 +270,10 @@ def evaluate(db, rows, *, limit=24, now=None):
     for row in visible:
         if row['id'] in handled:
             continue
-        failures = db.execute("""SELECT count(*) FROM runtime_events
-            WHERE task_id=? AND type='session_finished'
-              AND json_extract(detail,'$.status') IN ('failed','interrupted','output_limit','context_limit')""",
-                              (row['id'],)).fetchone()[0]
+        failures = _failure_streak(db, row['id'])
         if failures >= 2:
             suggestions.append(_suggestion('repeated_failure', [row],
-                                           reason=f'已核实有 {failures} 次失败或中断记录，建议先检查原因，不自动重试。',
+                                           reason=f'已核实最近连续 {failures} 次失败或中断，建议先检查原因，不自动重试。',
                                            label='连续失败', priority='high',
                                            evidence={'failed_attempts': failures}))
             handled.add(row['id'])
