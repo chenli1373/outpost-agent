@@ -1545,7 +1545,7 @@ function showPermissionFeedback(label,restore) {
 }
 window.addEventListener('resize',hidePermissionFeedback);
 function syncPermissionPicker(force=false) {
-  permissionPicker.hidden=!desktop || area!=='daily' || !stamp;
+  permissionPicker.hidden=!desktop || !['daily','proactive'].includes(area) || !stamp;
   const session=permissionPicker.hidden ? null : current;
   if (!force && session===permissionSession) return;
   permissionSession=session;
@@ -1561,11 +1561,12 @@ function displayPermission(mode,label) {
 }
 async function readPermissions(open=false) {
   const read=++permissionRead;
+  const companion=area==='proactive';
   try {
     const sessionId = current?.id ? `?session_id=${encodeURIComponent(current.id)}` : '';
-    const data=await desktopRequest(permissionPath+sessionId,undefined,AbortSignal.timeout(10000));
+    const data=await desktopRequest(companion?`/proactive-access?session_id=${encodeURIComponent(current.id)}`:permissionPath+sessionId,undefined,AbortSignal.timeout(10000));
     if (read!==permissionRead) return;
-    const {mode,label}=permissionChoice(data);
+    const {mode,label}=companion ? companionPermissionChoice(data) : permissionChoice(data);
     displayPermission(mode,label);
     if (open && !permissionMenu.hidden) showPermissionModes(mode,data);
   } catch {
@@ -1576,10 +1577,35 @@ async function readPermissions(open=false) {
     closePermissions();
   }
 }
+function companionPermissionChoice(data) {
+  const mode=data.network_mode || 'autonomous';
+  const labels={autonomous:'自主陪伴',on_request:'仅提问时联网',offline:'离线陪伴'};
+  return {mode,label:labels[mode] || '自主陪伴'};
+}
+const companionPermissionModes={
+  autonomous:['自主陪伴','聊天时可自主查询公开信息，也可在后台发现值得分享的内容。'],
+  on_request:['仅提问时联网','只在你明确询问实时或公开信息时查询，后台不会主动搜索。'],
+  offline:['离线陪伴','不使用公开网络，只使用主动聊天允许的会话和记忆。']
+};
 function showPermissionModes(selected,data) {
+  const companion=area==='proactive';
   permissionMenu.replaceChildren();
-  element(permissionMenu,'strong','工作权限 · 当前会话');
+  element(permissionMenu,'strong',companion?'主动聊天 · 联网权限':'工作权限 · 当前会话');
   if (!selected) element(permissionMenu,'small',`当前沿用旧设置：${permissionPicker.textContent}。选择后替换。`);
+  if (companion) {
+    const details=element(permissionMenu,'details');
+    element(details,'summary','主动聊天可以做什么');
+    element(details,'p','公开联网仅用于读取公开资料；不会读取工作区、执行命令、创建任务或向第三方发送信息。搜索词不携带工作内容和私人身份信息。');
+    for (const [mode,[label,summary]] of Object.entries(companionPermissionModes)) {
+      const active=selected===mode;
+      const choice=button(permissionMenu,'',()=>active?closePermissions():savePermission({mode}),'model-choice');
+      choice.setAttribute('aria-pressed',String(active)); choice.dataset.mode=mode;
+      element(choice,'span',active?'✓':''); element(choice,'span',label); element(choice,'small',summary);
+    }
+    permissionMenu.append(details);
+    (permissionMenu.querySelector('[aria-pressed=true]') || permissionMenu.querySelector('button'))?.focus({preventScroll:true});
+    return;
+  }
   if (data.review_expired) element(permissionMenu,'small','本次服务的代审未开启，已恢复询问。');
   const details=element(permissionMenu,'details');
   element(details,'summary','权限范围与模型用量');
@@ -1618,11 +1644,12 @@ async function savePermission(payload) {
   permissionPicker.textContent='核对权限…';
   try {
     const sessionId = current?.id ? {session_id:Number(current.id)} : {};
-    const data=await desktopRequest(permissionPath,{...payload,...sessionId},AbortSignal.timeout(15000));
-    const {mode,label}=permissionChoice(data);
+    const companion=area==='proactive';
+    const data=await desktopRequest(companion?'/proactive-access':permissionPath, companion?{session_id:Number(current.id),mode:payload.mode}:{...payload,...sessionId},AbortSignal.timeout(15000));
+    const {mode,label}=companion ? companionPermissionChoice(data) : permissionChoice(data);
     if (mode!==payload.mode) throw Error('权限设置已变化，请重新核对。');
     displayPermission(mode,label);
-    if (!permissionPicker.hidden) showPermissionFeedback(label,mode!=='ask');
+    if (!permissionPicker.hidden) showPermissionFeedback(label,!companion && mode!=='ask');
   } catch (error) {
     if (!permissionPicker.hidden) $('#notice').textContent=error.message || '切换未确认，请核对权限。';
     if (!permissionPicker.hidden) readPermissions();
