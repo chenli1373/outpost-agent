@@ -637,6 +637,19 @@ function createWorkBoard(host,tab) {
     if(inbox&&rows.length)element(list,'p',restore?'恢复后会回到待处理或异常。':'收起仅隐藏提醒，不会批准或取消任务。','task-hint');
     const overview=state.filter==='概览'&&!state.query;
     const live=overview?rows.filter(row=>row.group!=='已结束'):[];
+    if(overview && workStore.suggestions?.length) {
+      const section=boardSection(list,'工作观察',workStore.suggestions.length,'attention');
+      for(const suggestion of workStore.suggestions) {
+        const task=workStore.tasks.get(Number(suggestion.task_ids?.[0]));
+        const card=button(section,'',()=>task&&workDetail(task,'overview'),'work-observation-card');
+        card.dataset.boardKey=`suggestion-${suggestion.id}`;
+        element(card,'span',suggestion.label||'工作建议','work-observation-label');
+        const copy=element(card,'span','','work-observation-copy');
+        element(copy,'strong',suggestion.titles?.[0]||'查看相关任务');
+        element(copy,'small',suggestion.reason||'有一项工作状态需要核对。');
+        element(card,'span','查看任务 ›','work-observation-link');
+      }
+    }
     if(live.length) {
       const section=boardSection(list,'正在处理',live.length,'active');
       for(const row of live)boardTask(section,row,tuck);

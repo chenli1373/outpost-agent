@@ -448,3 +448,13 @@ body[data-reduce-motion] *,body[data-reduce-motion] *::before,body[data-reduce-m
 .memory-access-card,.memory-explanation,.memory-conflict{display:grid;gap:6px;margin:16px 0;padding:14px 16px;border:1px solid var(--line);border-radius:16px;background:var(--surface-soft)}
 .memory-access-card>small,.memory-explanation>small,.memory-conflict>small{color:var(--muted);line-height:1.5}.memory-access-grid{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:8px;margin-top:8px}.memory-access-item{display:grid;gap:4px;padding:10px;border-radius:12px;background:var(--surface)}.memory-access-item span{color:var(--muted);font-size:var(--caption)}.memory-access-item strong{font-size:var(--label);font-weight:600}.memory-access-item small{color:var(--muted);line-height:1.4}@media(max-width:560px){.memory-access-grid{grid-template-columns:1fr}}
 .memory-conflict{border-color:color-mix(in srgb,var(--warning,#c88700) 45%,var(--line))}.memory-conflict strong{color:var(--warning,#9a6500)}
+.work-observation-list{margin:0 2px 6px;padding:0 8px 8px;border:1px solid var(--line);border-radius:16px;background:var(--surface-soft)}
+.work-observation-list h3{margin:12px 0 7px!important;color:var(--text)}
+.work-observation-card{display:grid;grid-template-columns:auto minmax(0,1fr) auto;align-items:center;gap:10px;width:100%;padding:10px 8px;border:0;border-top:1px solid var(--line);background:transparent;color:var(--text);text-align:left;border-radius:10px}
+.work-observation-card:first-of-type{border-top:0}
+.work-observation-card:hover,.work-observation-card:focus{background:var(--surface);outline:none}
+.work-observation-label{color:var(--orange,#b06a00);font-size:var(--caption);font-weight:600;white-space:nowrap}
+.work-observation-copy{display:grid;gap:2px;min-width:0}
+.work-observation-copy strong{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:var(--label);font-weight:600}
+.work-observation-copy small{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:var(--muted);font-size:var(--caption)}
+.work-observation-link{color:var(--blue);font-size:var(--caption);white-space:nowrap}
