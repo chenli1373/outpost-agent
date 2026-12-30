@@ -5489,6 +5489,24 @@ function consoleSettings(parent) {
     section.ontoggle=()=>{ if (section.open) consoleSection(host,key); };
   }
 }
+function companionReminderState(state) {
+  if(!state.enabled)return {title:'主动聊天已关闭'};
+  if(state.paused){
+    const count=state.unanswered_count;
+    const detail=state.pause_reason==='unanswered'
+      ? `${count>1?`连续 ${count} 条主动消息未回复`:'上一条主动消息未回复'}。在主动聊天里回复一句，或手动恢复即可。`
+      : '你已手动暂停，正常聊天不会自动恢复提醒。';
+    return {title:'主动聊天已暂停',detail,resume:true};
+  }
+  if(state.quiet_until)return {title:'临时免打扰',detail:`${shortTime(state.quiet_until)} 后恢复检查。这段时间你仍可以主动聊天。`,resume:true};
+  if(state.max_unanswered===0||state.daily_limit===0)return {title:'主动消息受限',
+    detail:state.daily_limit===0?'每日主动检查上限为 0。':'连续未回复上限为 0，暂不发送主动消息。'};
+  const budget=state.shared_budget;
+  if(budget&&(budget.limit==null||budget.used>=budget.limit))return {title:'主动聊天等待额度',waiting:true,
+    detail:budget.limit==null?'尚未设置每日自动调用额度，暂时不会主动发消息。':'今日自动调用额度已用完，调整额度后可继续检查。'};
+  if(state.daily_limit>0&&state.generated_count>=state.daily_limit)return {title:'今天的主动检查已结束',detail:'明天再检查是否适合聊天。'};
+  return {title:'主动聊天已开启',scheduled:true};
+}
 async function settingsPage(host) {
   const layout=desktop?element(host,'div','','settings-columns'):host;
   const general=desktop?element(layout,'section'):host;
@@ -5505,19 +5523,18 @@ async function settingsPage(host) {
   try { const r=await fetch('/settings',{headers:{'X-Preview':key}}); if(!r.ok) throw Error(); const state=await r.json(); if(!box.isConnected)return; proactiveUnread=Boolean(state.unread); navigate(); box.replaceChildren();
     element(box,'p','主动聊天会在合适的时候发来轻松的话题，不必先发消息。工作通知不受这个开关影响。');
     const budget=state.shared_budget;
-    const waiting=state.enabled&&!state.paused&&budget&&(budget.limit==null||budget.used>=budget.limit);
+    const reminder=companionReminderState(state);
     const status=element(box,'section','','detail-card');
-    element(status,'strong',state.paused?'主动聊天已暂停':!state.enabled?'主动聊天已关闭':waiting?'主动聊天等待额度':'主动聊天已开启');
-    if(waiting)element(status,'small',budget.limit==null?'尚未设置每日自动调用额度，暂时不会主动发消息。':'今日自动调用额度已用完，明天恢复。');
+    element(status,'strong',reminder.title);
+    if(reminder.detail)element(status,'small',reminder.detail);
     const actions=element(status,'div','','button-row');
-    if(waiting&&desktop)button(actions,budget.limit==null?'设置每日额度':'调整每日额度',()=>editAutomaticBudget(status,budget),'secondary');
+    if(reminder.waiting&&desktop)button(actions,budget.limit==null?'设置每日额度':'调整每日额度',()=>editAutomaticBudget(status,budget),'secondary');
     button(actions,state.enabled?'关闭主动消息':'开启主动消息',()=>settingsAction(box,state.enabled?'off':'on'),'secondary');
-    button(actions,state.paused?'恢复提醒':'暂时暂停',()=>settingsAction(box,state.paused?'resume':'pause'),'quiet-button');
+    if(state.enabled)button(actions,reminder.resume?'恢复提醒':'暂时暂停',()=>settingsAction(box,reminder.resume?'resume':'pause'),'quiet-button');
     const schedule=element(box,'section','','detail-card'); element(schedule,'strong','检查节奏');
-    element(schedule,'p',state.min_hours && state.max_hours ? `通常每 ${state.min_hours}～${state.max_hours} 小时检查一次` : '按当前配置检查');
-    if(state.enabled&&!state.paused&&!waiting)element(schedule,'small',state.next_due_at ? `下次检查：${shortTime(state.next_due_at)}` : '下次检查时间待核实');
-    element(schedule,'small',state.generation_status && state.generation_status !== 'idle' ? `当前状态：${state.generation_status}` : '当前没有正在生成的主动消息');
-    if (state.pause_reason && state.pause_reason !== 'none') element(status,'small',state.pause_reason==='unanswered'?'连续未读，系统暂时暂停提醒':'你已暂时暂停提醒');
+    if(state.min_idle_minutes>0)element(schedule,'p',`聊天后至少间隔 ${state.min_idle_minutes} 分钟再考虑主动开口。`);
+    if(state.generation_status==='generating')element(schedule,'small','正在判断是否适合聊天');
+    else if(reminder.scheduled)element(schedule,'small',state.next_due_at ? `下次检查：${shortTime(state.next_due_at)}` : '下次检查时间待核实');
     element(box,'p',state.unread?'有未读主动消息，请打开「主动聊天」查看。':'目前没有未读主动消息。');
     const links = element(box, 'div', '', 'button-row');
     button(links, '微信连接', () => show('微信连接'), 'secondary');
