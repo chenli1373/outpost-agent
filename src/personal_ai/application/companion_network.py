@@ -60,7 +60,10 @@ def public_question(text):
     question = match['query'].strip() if match else re.sub(
         r'^(?:请问|请)?(?:帮我看看|我想知道|你知道|帮我查一下|查一下|帮我推荐|推荐一下)',
         '', clause).rstrip('。！？?!')
-    if not request and not re.search(r'[?？]|什么|哪些|怎么|多少|何时|几点|吗|推荐|最近|最新|今天|明天|天气|查询|查一下|搜索', text):
+    # “最近想找……”通常是在表达兴趣或计划，不是在请求联网。
+    # 只有明确的问句、推荐/查询动作或实时性词语才进入公开搜索候选，
+    # 避免把普通陪伴聊天误路由成联网查询。
+    if not request and not re.search(r'[?？]|什么|哪些|怎么|多少|何时|几点|吗|推荐|最新|今天|明天|天气|查询|查一下|搜索', text):
         return None
     if len(question) > 96 or _PRIVATE.search(question) or candidate_query('搜索' + question) != question:
         return None
