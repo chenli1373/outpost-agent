@@ -870,11 +870,13 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
             if self.path == '/settings':
                 try:
                     result = call('/proactive-chat')
+                    budget = result.get('shared_budget') or {}
                     session = call('/proactive-chat/session')
                     result = {'enabled': bool(result.get('enabled')), 'paused': bool(result.get('paused')),
                               'pause_reason': result.get('pause_reason'), 'min_hours': result.get('min_hours'),
                               'max_hours': result.get('max_hours'), 'next_due_at': result.get('next_due_at'),
                               'generation_status': result.get('generation_status'),
+                              'shared_budget': {k: budget.get(k) for k in ('used', 'limit')},
                               'unread': bool(session.get('unread'))}
                 except (OSError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=502)

@@ -5390,6 +5390,16 @@ function consoleLine(host,label,value) {
   element(line,'small',value ?? '待核对');
   return line;
 }
+async function editAutomaticBudget(host,budget) {
+  const raw=prompt('每日自动调用上限（所有自动功能共享，不重置已使用次数）',budget.limit ?? '');
+  if(raw===null)return;
+  const value=Number(raw);
+  if(!Number.isSafeInteger(value)||value<=0)return alert('请输入正整数。');
+  try {
+    await desktopRequest('/console/budget',{daily_model_limit:value});
+    if(host.isConnected)show('设置');
+  } catch {element(host,'p','未能确认额度，请刷新核对。');}
+}
 async function consoleSection(host,section) {
   host.replaceChildren();
   const content=element(host,'div','读取中…','console-content');
@@ -5416,14 +5426,7 @@ async function consoleSection(host,section) {
       }
     } else if (section==='budget') {
       line('今日自动调用',`${data.used} 次 / ${data.limit==null?'未设置额度':data.limit+' 次'}`);
-      button(content,'调整每日上限',async()=>{
-        const raw=prompt('每日自动调用上限（正整数，不重置已使用次数）',data.limit ?? '');
-        if (raw===null) return;
-        const value=Number(raw);
-        if (!Number.isSafeInteger(value) || value<=0) return alert('请输入正整数。');
-        try { await desktopRequest('/console/budget',{daily_model_limit:value}); refresh(); }
-        catch { element(content,'p','未能确认额度，请刷新核对。'); }
-      });
+      button(content,'调整每日上限',()=>editAutomaticBudget(content,data));
       const catalog=await desktopRequest('/conversation-models');
       line('默认模型',catalog.default);
       for (const item of catalog.models) line(item.model,item.available?'已配置':item.reason);
@@ -5489,15 +5492,19 @@ async function settingsPage(host) {
   button(general,'已归档会话',()=>show('已归档'),'secondary');
   const box=element(reminders,'section');element(box,'p','正在读取设置…');
   try { const r=await fetch('/settings',{headers:{'X-Preview':key}}); if(!r.ok) throw Error(); const state=await r.json(); if(!box.isConnected)return; proactiveUnread=Boolean(state.unread); navigate(); box.replaceChildren();
-    element(box,'p','主动消息只在后台有重要变化或需要你决定时出现，不会因为每次检查都打扰你。');
-    const status=element(box,'section','','detail-card'); element(status,'strong',state.paused?'主动消息已暂停':state.enabled?'主动消息已开启':'主动消息已关闭');
-    element(status,'small',state.paused?'当前已暂停':'当前按后台状态运行');
+    element(box,'p','主动聊天会在合适的时候发来轻松的话题，不必先发消息。工作通知不受这个开关影响。');
+    const budget=state.shared_budget;
+    const waiting=state.enabled&&!state.paused&&budget&&(budget.limit==null||budget.used>=budget.limit);
+    const status=element(box,'section','','detail-card');
+    element(status,'strong',state.paused?'主动聊天已暂停':!state.enabled?'主动聊天已关闭':waiting?'主动聊天等待额度':'主动聊天已开启');
+    if(waiting)element(status,'small',budget.limit==null?'尚未设置每日自动调用额度，暂时不会主动发消息。':'今日自动调用额度已用完，明天恢复。');
     const actions=element(status,'div','','button-row');
+    if(waiting&&desktop)button(actions,budget.limit==null?'设置每日额度':'调整每日额度',()=>editAutomaticBudget(status,budget),'secondary');
     button(actions,state.enabled?'关闭主动消息':'开启主动消息',()=>settingsAction(box,state.enabled?'off':'on'),'secondary');
     button(actions,state.paused?'恢复提醒':'暂时暂停',()=>settingsAction(box,state.paused?'resume':'pause'),'quiet-button');
     const schedule=element(box,'section','','detail-card'); element(schedule,'strong','检查节奏');
     element(schedule,'p',state.min_hours && state.max_hours ? `通常每 ${state.min_hours}～${state.max_hours} 小时检查一次` : '按当前配置检查');
-    element(schedule,'small',state.paused ? '暂停期间不会自动检查或发送提醒' : state.next_due_at ? `下次检查：${shortTime(state.next_due_at)}` : '下次检查时间待核实');
+    if(state.enabled&&!state.paused&&!waiting)element(schedule,'small',state.next_due_at ? `下次检查：${shortTime(state.next_due_at)}` : '下次检查时间待核实');
     element(schedule,'small',state.generation_status && state.generation_status !== 'idle' ? `当前状态：${state.generation_status}` : '当前没有正在生成的主动消息');
     if (state.pause_reason && state.pause_reason !== 'none') element(status,'small',state.pause_reason==='unanswered'?'连续未读，系统暂时暂停提醒':'你已暂时暂停提醒');
     element(box,'p',state.unread?'有未读主动消息，请打开「主动聊天」查看。':'目前没有未读主动消息。');
