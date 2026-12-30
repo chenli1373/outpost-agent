@@ -26,7 +26,9 @@ def _key(value):
 
 
 def _title(row):
-    return _text(row['title'] or row['summary'] or f"任务 #{row['id']}")
+    value = _text(row['title'] or row['summary'] or f"任务 #{row['id']}")
+    # 工作建议进入 Main 上下文，只保留可定位的短标题，原始要求仍在任务详情中。
+    return value if len(value) <= 160 else value[:157] + '…'
 
 
 def _suggestion(kind, rows, *, reason, label, priority='normal', evidence=None):
