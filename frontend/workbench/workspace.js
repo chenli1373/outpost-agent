@@ -1564,9 +1564,10 @@ async function readPermissions(open=false) {
   }
 }
 function companionPermissionChoice(data) {
-  const mode=data.network_mode || 'autonomous';
+  const mode=data?.mode || data?.network_mode;
   const labels={autonomous:'自主陪伴',on_request:'仅提问时联网',offline:'离线陪伴'};
-  return {mode,label:labels[mode] || '自主陪伴'};
+  if (!Object.hasOwn(labels,mode)) throw Error('无法读取当前主动聊天权限');
+  return {mode,label:labels[mode]};
 }
 const companionPermissionModes={
   autonomous:['自主陪伴','聊天时可自主查询公开信息，也可在后台发现值得分享的内容。'],
