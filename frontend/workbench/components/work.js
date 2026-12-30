@@ -272,6 +272,11 @@ function paintLookup(group) {
     }
     const changed=item.revision!==task.result_revision;
     element(row,'strong',`${task.title} · ${states[item.status]||'状态待核对'}`);
+    // 查询展示当时的原因。同版重试也可能失败，不能借用当前任务的错误。
+    if(item.failure_reason_text) {
+      const label=['blocked','awaiting_user','paused'].includes(item.status)?'受阻原因':'失败原因';
+      element(row,'div',`${label}：${item.failure_reason_text}`);
+    }
     if(changed)button(row,'结果有更新，查看要求历史',()=>workDetail(task,'history'));
     else for(const asset of task.artifacts)button(row,`${asset.name||'查看回复'}　↗`,()=>workArtifact(task,asset),'work-output');
     button(row,'查看当前进度',()=>workDetail(task));
