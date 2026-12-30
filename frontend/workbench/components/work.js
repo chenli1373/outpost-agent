@@ -384,7 +384,7 @@ function paintTaskCard(card) {
   const steps=task.steps||[],done=steps.filter(s=>['completed','succeeded'].includes(s.status)).length;
   const active=steps.find(s=>s.status==='running');
   if(activity.reason)element(card,'p',activity.reason);
-  else if(needsInput&&task.pending_question)element(card,'p',task.pending_question,'work-question');
+  else if(needsInput&&task.pending_question)readReply(element(card,'div','','work-question message-text'),task.pending_question);
   else if(active && activity.group==='进行中')element(card,'p',active.title);
   if(task.depends_on?.length) {
     const sources=task.depends_on.map(id=>workStore.tasks.get(id)?.title).filter(Boolean);
