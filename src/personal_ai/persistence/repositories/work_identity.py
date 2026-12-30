@@ -3,6 +3,8 @@ import json
 import re
 
 from ...domain.work_dialogue import names_discussion, numbered_choice, repeated_declaration, selected_title, standing_statements, title_key
+from ...domain.work_events import review_observations
+from ...domain.preference import one_off_feedback
 from ...personalization.privacy import contains_credential
 from ...personalization.retirement import RestoreBoundary, SourceFilter
 from ..database import StateConflict
@@ -375,7 +377,7 @@ _LOCAL_TASKS = '''SELECT d.task,k.id AS work_id,k.origin,k.number,k.revision AS 
     JOIN main_work_tasks l ON l.receipt=d.first_receipt AND l.task=d.task
     JOIN main_work_members w ON w.message=l.receipt
     JOIN work_identities k ON k.origin=d.owner AND k.number=w.number AND k.automatic=1
-    JOIN main_work_items i ON i.owner=k.origin AND i.number=k.number AND i.state NOT IN ('已取消','已完成','搁置')
+    JOIN main_work_items i ON i.owner=k.origin AND i.number=k.number AND i.state NOT IN ('已取消','搁置')
     JOIN main_conversation_sessions s ON s.id=k.origin AND s.archived=0 AND s.work_thread=0
     JOIN runtime_tasks t ON t.id=d.task AND t.mode='interactive' AND t.session_deleted_at IS NULL AND NOT t.session_archived
     JOIN runtime_permissions g ON g.task_id=t.id AND (g.state='declared' OR
@@ -392,10 +394,48 @@ def local_tasks(db, owner, *, task=None):
         AND s.archived=0 AND NOT EXISTS (SELECT 1 FROM proactive_chat_sessions p WHERE p.session_id=s.id)
         AND NOT EXISTS (SELECT 1 FROM main_learning_exclusions e WHERE e.owner=s.id)''', (owner,)).fetchone():
         return {}
-    rows = db.execute(_LOCAL_TASKS + (' AND d.task=?' if task is not None else ''),
+    rows = db.execute(_LOCAL_TASKS + " AND i.state!='已完成'" + (' AND d.task=?' if task is not None else ''),
                       (task,) if task is not None else ())
     isolated = set(RestoreBoundary.load(db).works)
     return {row['task']: dict(row) for row in rows if row['number'] not in isolated}
+
+
+def bind_review(origin, db, owner, reply):
+    """只关联明确点名的原文评价；既不是验收，也不恢复或续办工作。"""
+    row = db.execute("""SELECT content FROM main_conversation_messages m
+        WHERE m.id=? AND m.session_id=? AND m.source='user' AND m.role='user' AND m.id<?
+        AND NOT EXISTS (SELECT 1 FROM main_work_changes WHERE owner=? AND message=m.id)
+        AND NOT EXISTS (SELECT 1 FROM main_work_members WHERE message=m.id)""",
+        (origin, owner, reply, owner)).fetchone()
+    if not row or len(row[0]) > 1000 or not any(review_observations(row[0])):
+        return
+    text = row[0]
+    if (work_items.focus(db, owner) or one_off_feedback(text) or contains_credential(text)
+            or re.search(r'不是|不要|无关|同名|比如|假设|[?？]', text)):
+        return
+    policy = SourceFilter.load(db)
+    if policy.project(origin, text) != text:
+        return
+    query = title_key(text)
+    matches = [item for item in db.execute('SELECT number,title FROM main_work_items WHERE owner=?', (owner,))
+               if len(topic := title_key(item['title'])) >= 4 and topic in query]
+    if len(matches) != 1:
+        return
+    number, title = matches[0]
+    if policy.work_text(db, number, title) != title:
+        return
+    # 只收独立评价，不把同一条消息中别的话题并入工作材料。
+    sentences = (part.strip() for part in re.split(r'[。；;！!\n]', text))
+    if any(part and title_key(title) not in title_key(part) and not any(review_observations(part))
+           for part in sentences):
+        return
+    tasks = db.execute(_LOCAL_TASKS + """ AND k.origin=? AND k.number=? AND t.status='completed'
+        AND EXISTS (SELECT 1 FROM work_notice_state n JOIN runtime_artifacts a ON a.id=n.artifact
+            WHERE n.task=t.id AND n.receipt=d.first_receipt AND n.message<? AND a.task_id=t.id
+            AND a.kind='runtime_response' AND a.status IN ('ready','accepted')) LIMIT 2""",
+        (owner, number, origin)).fetchall()
+    if len(tasks) == 1:
+        _attach(db, owner, number, [origin])
 
 
 def linked_receipts(db, owner, task):

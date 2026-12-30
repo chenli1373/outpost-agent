@@ -24,6 +24,7 @@ from ..domain.client_controls import CLIENT_CONTROLS, DESKTOP_CONTROLS, INBOX_CO
 from ..domain.proactivity import Decision, decision_instruction, mentions_blocked_topic, permitted_turns, proactive_pause_control, repeated_wording, slower_until
 from ..domain.questions import QUESTION_GUIDE
 from ..domain.session import ImageAttachment
+from ..domain.work_events import review_observations
 from ..domain.work_versions import DRAFT_GUIDE
 from ..persistence.database import DispatchBudgetReached, StateConflict
 from ..persistence.repositories import companion_dreams, work_identity
@@ -846,6 +847,11 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             # 无法追溯的旧回复不因再次转述变成已核实来源。
             if all(work_sources.get(mid, set()) is not None for mid in included_replies):
                 diagnostics['history_work_ids'] = sorted(work_ids)
+        if (local_discussion and hints['channel'] == 'desktop' and previous['id'] == hints['dispatch']['origin']
+                and not (route or discussion or work_request or new_draft or draft_base or on_reply)
+                and not (network and (network.proposal or network.receipt))
+                and any(review_observations(previous['content']))):
+            on_reply = partial(work_identity.bind_review, previous['id'])
         direct_work = bool(delegation_routes is not None and work_request)
         message_id = records.complete(generation, text, check_memory=check_memory,
             recall=recall, proactive_session=proactive_session, session_id=session_id, draft_base=draft_base,

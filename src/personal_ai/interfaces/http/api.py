@@ -2865,14 +2865,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                                   else None),
                              **runtime_service.runtime.work_display(row['work_display'], row['status'])) for row in rows]
 
-        def work_counts(tasks):
+        def work_counts(tasks, owner=None):
             visible = {item['id'] for item in tasks}
             pending = [item for item in TaskDecisions(runtime_service).pending() if item.get('task_id') in visible]
             approvals = {item['task_id'] for item in pending if item['type'] not in {'runtime_watch', 'runtime_recovery'}}
             attention = {item['id'] for item in tasks if item['status'] in ATTENTION}
             attention.update(item['task_id'] for item in pending)
             with store.session() as db:
-                suggestions = work_proactivity.evaluate(db, tasks, limit=6)
+                suggestions = work_proactivity.evaluate(db, tasks, limit=6, owner=owner)
             return {'total': len(tasks), 'running': sum(item['status'] in {'running', 'pending'} for item in tasks),
                     'pending_approval': len(approvals), 'needs_attention': len(attention - approvals),
                     'suggestions': suggestions}
@@ -3005,7 +3005,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 proactive.require_conversation('work', session_id)
             tasks = work_sessions()
             # 工作选择由同一轮的可见快照核对，不把全部历史标题放进模型输入。
-            hints = {'channel': 'desktop', 'work_status': work_counts(tasks)}
+            hints = {'channel': 'desktop', 'work_status': work_counts(tasks, session_id)}
             # The normal helper needs the user prompt as a stored turn. Keep the
             # actual request construction in the shared reply path so idempotency,
             # target resolution and error handling stay identical to CLI/WeChat.
@@ -7206,7 +7206,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if (not is_proactive and request.entry == 'desktop' and managed_runtime
                     and 'work_status' not in hints):
                 # Main 读取的是同一份全局工作投影；Companion 在更早的边界判断中不会进入这里。
-                hints['work_status'] = work_counts(work_sessions())
+                hints['work_status'] = work_counts(work_sessions(), bound_owner)
             hints['network_owner'] = f'wechat:{wechat_generation}' if wechat_generation is not None else hints['channel']
             if routing_enabled and managed_runtime:
                 hints['dispatch'] = dict(request_id=request_id, origin=origin, prompt=content)

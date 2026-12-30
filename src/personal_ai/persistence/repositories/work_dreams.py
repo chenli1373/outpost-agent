@@ -532,7 +532,8 @@ def check(db, job, *, dispatched=False):
     return appended
 
 
-def _candidates(db, owner, number):
+def practice_groups(db, owner, number):
+    """在当前会话重新核对来源，沿用交接前后稳定的证据标识。"""
     from .work_context import WorkContext
 
     report = WorkContext.patterns_for(db, owner, number)
@@ -541,9 +542,24 @@ def _candidates(db, owner, number):
     project = report['project']
     keys = [row[0] for row in db.execute("""SELECT key FROM memories
         WHERE key GLOB 'work_method_*' AND scope LIKE ?""", ('%:project:' + project,))]
-    return {WorkContext.method_revision(0, project, group): bool(group['exceptions'])
-            for group in report['items'] if not WorkContext.method_reviewed(keys, project, group)
+    # 验收是历史事实，不代表当前仍有权引用该材料；反例也不能静默漏掉。
+    tasks = {source['task'] for group in report['items'] for source in group['support'] + group['exceptions']}
+    available = {row[0] for row in db.execute("""SELECT t.id FROM runtime_tasks t
+        JOIN runtime_permissions g ON g.task_id=t.id
+        WHERE t.id IN (SELECT value FROM json_each(?)) AND t.status='completed'
+        AND t.session_deleted_at IS NULL AND NOT t.session_archived
+        AND (g.state='declared' OR (g.state='authorized' AND julianday(g.expires_at)>julianday('now')))
+        AND NOT EXISTS (SELECT 1 FROM runtime_events e WHERE e.task_id=t.id AND e.type='material_scope_reset')""",
+        (json.dumps(sorted(tasks)),))}
+    return {WorkContext.method_revision(0, project, group): group
+            for group in report['items']
+            if all(source['task'] in available for source in group['support'] + group['exceptions'])
+            and not WorkContext.method_reviewed(keys, project, group)
             and not WorkContext.suggested_skill(db, project, group)}
+
+
+def _candidates(db, owner, number):
+    return {key: bool(group['exceptions']) for key, group in practice_groups(db, owner, number).items()}
 
 
 def _unreviewed(db, owner, number):

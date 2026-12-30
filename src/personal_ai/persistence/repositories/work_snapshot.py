@@ -216,4 +216,4 @@ def snapshot(db, owner, known, runtime, *, statuses=(), query=None,
     return dict(version=1, session_id=owner, scope='global', as_of=datetime.now(timezone.utc).isoformat(),
                 order=[r['id'] for r in rows], changed=changed, has_more=has_more,
                 next_before=next_before, notices=work_notices.page(db),
-                suggestions=work_proactivity.evaluate(db, rows, limit=6))
+                suggestions=work_proactivity.evaluate(db, rows, limit=6, owner=owner))

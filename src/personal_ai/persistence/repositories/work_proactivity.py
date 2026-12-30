@@ -8,9 +8,7 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import re
-import sqlite3
 
-from ..database import StateConflict
 from .deliveries import archive_states
 
 
@@ -24,7 +22,7 @@ _ACTIVE = {'pending', 'running', 'paused', 'blocked', 'awaiting_user', 'failed',
 _TERMINAL = {'completed', 'succeeded', 'cancelled'}
 
 
-def _practice_suggestions(db, rows, handled):
+def _practice_suggestions(db, rows, handled, owner):
     """Return only already-evidenced, not-yet-reviewed reusable-process candidates.
 
     Dreaming owns the semantic extraction and stores only an evidence revision.
@@ -33,56 +31,51 @@ def _practice_suggestions(db, rows, handled):
     """
     if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='work_practice_candidates'").fetchone():
         return []
-    owner_row = db.execute("SELECT session_id FROM proactive_chat_state WHERE id=1").fetchone()
-    if not owner_row or not owner_row[0]:
+    from .work_dreams import practice_groups
+
+    if owner is None:
+        current = db.execute('SELECT session_id FROM proactive_chat_state WHERE id=1').fetchone()
+        owner = current[0] if current else None
+    if not owner:
         return []
-    try:
-        from .work_context import WorkContext
-        candidates = db.execute("""
-            SELECT c.number,c.version,c.evidence,q.status
-            FROM work_practice_candidates c
-            JOIN main_dream_queue q ON q.owner=c.owner AND q.number=c.number
-            WHERE c.owner=? AND q.status='suggestions'
-            ORDER BY c.version DESC,c.number DESC
-        """, (owner_row[0],)).fetchall()
-    except sqlite3.OperationalError:
-        return []
-    visible = {int(row['id']): row for row in rows
-               if row.get('id') is not None and row.get('permission_state') not in {'expired', 'revoked'}}
+    candidates = db.execute("""
+        SELECT c.number,c.evidence FROM work_practice_candidates c
+        JOIN main_dream_queue q USING(owner,number)
+        WHERE c.owner=? AND q.status='suggestions' AND c.version=(
+            SELECT max(v.version) FROM main_dream_versions v WHERE v.owner=c.owner AND v.number=c.number)
+        ORDER BY c.number DESC,c.evidence
+    """, (owner,))
+    visible = {row['id']: row for row in rows if row['status'] == 'completed'
+               and row.get('permission_state') in {'authorized', 'declared'}}
     result = []
     seen = set()
+    number = None
     for candidate in candidates:
-        try:
-            report = WorkContext.patterns_for(db, owner_row[0], int(candidate['number']))
-        except (StateConflict, KeyError, TypeError, ValueError):
+        key = candidate['evidence']
+        if key in seen:
             continue
-        for group in report.get('items', ()):
-            if group.get('revision') != candidate['evidence']:
-                continue
-            task_ids = sorted({int(item['task']) for item in group.get('support', ())
-                               if item.get('task') is not None and int(item['task']) in visible})
-            if len(task_ids) < 2:
-                continue
-            key = (candidate['number'], candidate['evidence'])
-            if key in seen:
-                continue
-            seen.add(key)
-            method = _text(group.get('method'))
-            if not method:
-                continue
-            item = _suggestion(
-                'reusable_process', [visible[task_id] for task_id in task_ids],
-                reason=(f'已在 {len(task_ids)} 项已验收工作中核实相同做法“{method}”，'
-                        '建议确认是否沉淀为可复用流程；不会自动安装或执行。'),
-                label='可复用做法', priority='low',
-                evidence={'evidence': candidate['evidence'],
-                          'support_count': len(group.get('support', ())),
-                          'exception_count': len(group.get('exceptions', ())),
-                          'method': method})
-            item['method'] = method
-            result.append(item)
-            handled.update(task_ids)
-            break
+        if number != candidate['number']:
+            number = candidate['number']
+            groups = practice_groups(db, owner, number)
+        group = groups.get(key)
+        if not group:
+            continue
+        tasks = {entry['task'] for entry in group['support']}
+        exceptions = group['exceptions']
+        sources = tasks | {entry['task'] for entry in exceptions}
+        if len(tasks) < 2 or not sources.issubset(visible) or tasks & handled:
+            continue
+        seen.add(key)
+        method = group['method']
+        advice = '另有不同反馈，请先核对适用范围' if exceptions else '建议确认是否沉淀为可复用流程'
+        item = _suggestion(
+            'reusable_process', [visible[task] for task in sorted(tasks)],
+            reason=f'你在 {len(tasks)} 项已验收工作中认可了“{method}”。{advice}；不会自动安装或执行。',
+            label='可复用做法', priority='low',
+            evidence=dict(evidence=key, support_count=len(tasks), exception_count=len(exceptions), method=method))
+        item['id'] = f'work:reusable_process:{key}'
+        item['method'] = method
+        result.append(item)
     return result
 
 
@@ -252,7 +245,7 @@ def _suggestion(kind, rows, *, reason, label, priority='normal', evidence=None):
     }
 
 
-def evaluate(db, rows, *, limit=24, now=None):
+def evaluate(db, rows, *, limit=24, now=None, owner=None):
     """只根据当前可见任务和 Runtime 证据生成建议。
 
     相同任务只产生一个主建议；解决、取消或权限失效的任务不会继续被催促。
@@ -315,7 +308,7 @@ def evaluate(db, rows, *, limit=24, now=None):
             handled.add(row['id'])
 
     # 6. 可复用做法的证据通常来自已完成任务；它与当前异常建议使用不同的可见性。
-    suggestions.extend(_practice_suggestions(db, rows, handled))
+    suggestions.extend(_practice_suggestions(db, rows, handled, owner))
 
     # 7. 未完成项目只在有多个未完任务时提示，避免把单个正常任务误报为项目风险。
     projects = defaultdict(list)
