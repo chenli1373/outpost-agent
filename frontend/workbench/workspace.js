@@ -4916,14 +4916,7 @@ async function detail(task) {
             element(location,'summary','保存位置'); element(location,'small',item.location);
           }
         }
-        if (!file.accepted) {
-          const acceptAction = button(card,'接受这份结果',async()=>{
-            acceptAction.disabled = true;
-            const response=await fetch('/artifact-action',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({task_id:task.id,artifact_id:file.id})});
-            if (response.ok) { accepted.textContent='已接受'; acceptAction.remove(); }
-            else { accepted.textContent='接受状态待核实，请刷新'; acceptAction.disabled=false; }
-          },'secondary');
-        }
+        if (!file.accepted) acceptResult(card,task,file,accepted);
 
         if (file.feedback?.length) {
           const notes=element(card,'details');
