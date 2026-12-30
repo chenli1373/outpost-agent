@@ -284,8 +284,8 @@ def evaluate(db, rows, *, limit=24, now=None):
                                            label='成果有变化', evidence={'result_revision': version}))
             handled.add(row['id'])
 
-    # 6. 只把 Dreaming 已提交且尚未复核的多任务证据投影为可复用做法建议。
-    suggestions.extend(_practice_suggestions(db, visible, handled))
+    # 6. 可复用做法的证据通常来自已完成任务；它与当前异常建议使用不同的可见性。
+    suggestions.extend(_practice_suggestions(db, rows, handled))
 
     # 7. 未完成项目只在有多个未完任务时提示，避免把单个正常任务误报为项目风险。
     projects = defaultdict(list)
