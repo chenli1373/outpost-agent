@@ -120,5 +120,11 @@ def evaluate(db, rows, *, limit=24):
                                            label='项目待收束', evidence={'directory': project, 'count': len(group)}))
 
     order = {'high': 0, 'normal': 1, 'low': 2}
-    suggestions.sort(key=lambda item: (order.get(item['priority'], 9), item['id']))
+    def freshness(item):
+        values = [str(row.get('updated_at') or '') for row in rows if int(row['id']) in item['task_ids']]
+        return max(values, default='')
+    # 同一优先级下优先展示最近变化的事项，避免旧验收任务长期占据建议位。
+    suggestions.sort(key=lambda item: item['id'])
+    suggestions.sort(key=freshness, reverse=True)
+    suggestions.sort(key=lambda item: order.get(item['priority'], 9))
     return suggestions[:max(1, int(limit))]
