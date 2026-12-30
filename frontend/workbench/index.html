@@ -1511,19 +1511,12 @@
 }
 
 @media (min-width: 1021px) and (max-width: 1399px) {
+  /* Keep the workbench in its grid track, including at the default Linux window size. */
   [data-desktop="true"] .workspace.expanded {
-    grid-template-columns: var(--sidebar-track) 6px minmax(0, 1fr) 0 0;
+    --main-min-track: 0px;
+    --reading-inset: clamp(16px, 2vw, 28px);
+    --workbench-content-width: calc(100% - 2 * var(--reading-inset));
   }
-  [data-desktop="true"] .workspace.expanded .inspector {
-    /* The docked fifth column is zero-width in overlay mode. */
-    grid-column: auto;
-    position: absolute;
-    inset: 0 0 0 auto;
-    width: min(max(360px, 30vw), calc(100% - var(--sidebar-track) - 24px));
-    z-index: 4;
-    box-shadow: -12px 0 32px color-mix(in srgb, #000 12%, transparent);
-  }
-  [data-desktop="true"] .workspace.expanded #inspectorResizer { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   [data-desktop="true"] .message-actions { opacity: 1; }
