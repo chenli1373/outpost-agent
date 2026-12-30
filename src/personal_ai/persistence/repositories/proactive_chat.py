@@ -10,7 +10,7 @@ from datetime import time as clock_time
 
 from ...config import settings
 from ...domain.public_lookup import access_command, lookup_turn
-from ...domain.proactivity import mentions_blocked_topic, quiet_until, slower_until, topic_key
+from ...domain.proactivity import mentions_blocked_topic, proactive_pause_control, quiet_until, slower_until, topic_key
 from ...personalization.retirement import SourceFilter
 
 from ..database import StateConflict
@@ -574,6 +574,25 @@ class ProactiveChatRecords(WorkContext):
                 now.isoformat(), now.isoformat()))
         return self.get()
 
+    def set_companion_pause(self, db, paused, now):
+        """在当前回复事务内应用会话级主动聊天控制。"""
+        if type(paused) is not bool:
+            raise StateConflict('主动聊天暂停状态无效')
+        row = db.execute('SELECT * FROM proactive_chat_state WHERE id=1').fetchone()
+        if not row or not row['proactive_session_id']:
+            raise StateConflict('主动聊天会话不存在')
+        consumed = row['sent_count'] if row['daily_date'] == now.date().isoformat() else 0
+        candidate = dict(row)
+        reason = 'manual' if paused else 'none'
+        db.execute("""UPDATE proactive_chat_state SET paused=?,pause_reason=?,unanswered_count=CASE WHEN ? THEN 0 ELSE unanswered_count END,
+            next_due_at=?,companion_revision=companion_revision+1,updated_at=? WHERE id=1""",
+                   (int(paused), reason, int(not paused),
+                    self._due(now, row=candidate, consumed=consumed,
+                              pace=opportunities.pace(db, row['proactive_session_id'], now)),
+                    now.isoformat()))
+        if not paused:
+            db.execute("DELETE FROM settings WHERE key IN ('companion_quiet_until','companion_slower_until')")
+
     def observe_tick(self, monotonic=None, *, boottime=None):
         read_system_clocks = monotonic is None
         before = time.monotonic() if read_system_clocks else monotonic
@@ -637,7 +656,7 @@ class ProactiveChatRecords(WorkContext):
 
     @classmethod
     def is_companion_control(cls, text, now):
-        return bool(access_command(text) or lookup_turn(text) or cls._topic_control(text)[0] or slower_until(text, now) or quiet_until(text, now))
+        return bool(access_command(text) or lookup_turn(text) or cls._topic_control(text)[0] or proactive_pause_control(text) or slower_until(text, now) or quiet_until(text, now))
 
     def user_activity(self, *, now=None, content=None, proactive_session=False, image_count=0,
                       create_proactive_session=False, session_id=None, answer_to=None, defer_dream=False):

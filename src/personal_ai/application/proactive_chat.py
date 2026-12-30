@@ -21,7 +21,7 @@ from sqlite3 import OperationalError
 
 from ..adapters.pi.runner import WorkerError, WorkRoute
 from ..domain.client_controls import CLIENT_CONTROLS, DESKTOP_CONTROLS, INBOX_CONTROLS, WECHAT_READ, SCHEDULE_ACTIONS
-from ..domain.proactivity import Decision, decision_instruction, mentions_blocked_topic, permitted_turns, repeated_wording, slower_until
+from ..domain.proactivity import Decision, decision_instruction, mentions_blocked_topic, permitted_turns, proactive_pause_control, repeated_wording, slower_until
 from ..domain.questions import QUESTION_GUIDE
 from ..domain.session import ImageAttachment
 from ..domain.work_versions import DRAFT_GUIDE
@@ -254,9 +254,21 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
             message_id = records.complete(generation, text, proactive_session=proactive_session,
                                           session_id=session_id)
             return message_id
-        if proactive_session and source == 'reply' and (until := slower_until(previous['content'], records.clock())):
-            return records.complete(generation, f'好，我会少些主动打扰，到 {until:%m 月 %d 日 %H:%M} 自动恢复原来的频率。',
-                                    proactive_session=True)
+        if proactive_session and source == 'reply':
+            pause_action = proactive_pause_control(previous['content'])
+            if pause_action == 'pause':
+                return records.complete(
+                    generation, '好，我先暂停主动聊天。你说“恢复主动聊天”后我再恢复。',
+                    proactive_session=True,
+                    companion_control=lambda db, owner, now: records.set_companion_pause(db, True, now))
+            if pause_action == 'resume':
+                return records.complete(
+                    generation, '已恢复主动聊天。',
+                    proactive_session=True,
+                    companion_control=lambda db, owner, now: records.set_companion_pause(db, False, now))
+            if until := slower_until(previous['content'], records.clock()):
+                return records.complete(generation, f'好，我会少些主动打扰，到 {until:%m 月 %d 日 %H:%M} 自动恢复原来的频率。',
+                                        proactive_session=True)
         model_budget = budget = await agent_budget(runner, budget)
         if budget is None:
             raise StateConflict('聊天需要已配置的上下文和输出额度')

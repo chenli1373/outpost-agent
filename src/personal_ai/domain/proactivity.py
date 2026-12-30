@@ -114,3 +114,18 @@ def slower_until(content, now):
             return (now + timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
         return now + timedelta(days=3)
     return None
+
+
+# 这些是会话级控制，不应交给模型“理解后口头确认”。只匹配明确的
+# 主动聊天控制表达，避免把“不要主动聊摄影”误判成整段陪伴暂停。
+_PAUSE = re.compile(r'^(?:先|暂时)?(?:别|不要|不必)(?:再)?主动(?:找我|联系我|给我发消息)(?:了|吧)?$')
+_RESUME = re.compile(r'^(?:恢复|重新开启|重新开始)(?:一下)?主动(?:聊天|找我|联系我)$')
+
+
+def proactive_pause_control(content):
+    text = unicodedata.normalize('NFKC', (content or '').strip()).rstrip('。！？!?')
+    if _PAUSE.fullmatch(text):
+        return 'pause'
+    if _RESUME.fullmatch(text):
+        return 'resume'
+    return None
