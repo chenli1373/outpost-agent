@@ -475,3 +475,7 @@ body[data-reduce-motion] *,body[data-reduce-motion] *::before,body[data-reduce-m
 .work-observation-actions{grid-area:1/2;display:flex;gap:4px;align-items:center}
 .work-observation-action{padding:4px 6px;border:1px solid var(--line);border-radius:7px;background:var(--surface);color:var(--muted);font:500 var(--caption)/1 var(--font);white-space:nowrap}
 .work-observation-action:hover,.work-observation-action:focus-visible{color:var(--text);border-color:var(--blue);outline:none}
+
+.work-confirmation{display:flex;align-items:center;flex-wrap:wrap;gap:10px;margin-top:12px}
+.work-confirmation small{color:var(--muted);font-size:var(--caption)}
+.work-confirmation button{max-width:100%;white-space:normal;overflow-wrap:anywhere;text-align:left;color:var(--blue);background:var(--blue-soft)}

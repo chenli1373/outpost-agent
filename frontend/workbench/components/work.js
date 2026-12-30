@@ -167,6 +167,9 @@ function initWorkUI() {
   setInterval(()=>{
     if(document.hidden)return;
     if(busy && box.hidden)sessionStatusBar();
+    for(const row of thread.querySelectorAll('.work-confirmation[data-expires]')) {
+      if(Date.now()>=Number(row.dataset.expires))row.expire();
+    }
     if(!workStore.error)thread.querySelectorAll('.group-stats').forEach(paintGroup);
     for(const node of document.querySelectorAll('[data-work-clock]')) {
       const task=workStore.tasks.get(Number(node.dataset.workClock));
@@ -176,9 +179,54 @@ function initWorkUI() {
   setInterval(()=>{if(!document.hidden)workStore.refresh();},2500);
   document.addEventListener('visibilitychange',()=>{if(!document.hidden){workStore.refresh();workStore.readUsage();}});
 }
+function workConfirmation(host,message,block) {
+  readReply(element(host,'div','','message-text'),block.preview);
+  const actions=element(host,'div','','work-confirmation');
+  const status=element(actions,'small');
+  status.setAttribute('role','status');
+  const expiry=Date.parse(block.expires_at.replace(' ','T')+'Z');
+  const expired=()=>!Number.isFinite(expiry)||Date.now()>=expiry;
+  const unavailable='预览已失效，请重新核对任务。';
+  if(block.state!=='active'||!block.items.length||expired()) {
+    status.textContent=block.state==='consumed'?'这次确认已处理。':unavailable;
+    return;
+  }
+  actions.dataset.expires=expiry;
+  actions.expire=()=>{delete actions.dataset.expires;actions.replaceChildren(status);status.textContent=unavailable;};
+  status.textContent=block.items.length>1?'尚未执行 · 请选择一项确认':'尚未执行';
+  for(const task of block.items) {
+    const pick=button(actions,'',async()=>{
+      if(!actions.isConnected||current?.id!==message.session_id||area!=='daily')return;
+      if(busy){status.textContent='请等当前回复结束后再确认。';return;}
+      const epoch=workStore.epoch;
+      actions.querySelectorAll('button').forEach(node=>node.disabled=true);
+      if(expired()){actions.expire();return;}
+      delete actions.dataset.expires;
+      status.textContent='正在核对任务…';
+      try {
+        await desktopRequest('/runtime/work-progress/confirm',{
+          session_id:message.session_id,message_id:message.id,action:block.action,task_id:task,confirmed:true
+        },AbortSignal.timeout(30000));
+        status.textContent='已处理，正在更新进度。';
+      } catch(error) {
+        status.textContent=error.name==='Error'&&error.message?error.message:'结果尚未核实，请查看最新进度，不要重复提交。';
+      } finally {
+        if(epoch===workStore.epoch){workStore.refresh();pollConversation();}
+      }
+    },'secondary');
+    pick.dataset.targetId=task;
+    pick.dataset.label=`确认${block.label}`;
+    if(block.items.length>1)pick.dataset.label+=` #${task}`;
+    pick.textContent=pick.dataset.label;
+  }
+}
 function workMessage(host,message) {
   if(!desktop || area!=='daily' || message.blocks_version!==1 || message.session_id!==current.id)return false;
   const block=message.blocks?.[0];
+  if(block?.type==='task_confirmation'&&block.receipt===message.id&&message.source==='reply'&&Array.isArray(block.items)) {
+    workConfirmation(host,message,block);
+    return true;
+  }
   if(block?.type==='task_lookup'&&Array.isArray(block.items)&&block.items.length) {
     const group=element(host,'section','','lookup-results');group.items=block.items;
     paintLookup(group);
@@ -276,6 +324,12 @@ function renderReceiptReplies(card,task) {
   }
 }
 function updateTaskCards() {
+  for(const pick of thread.querySelectorAll('.work-confirmation button[data-target-id]')) {
+    const task=workStore.tasks.get(Number(pick.dataset.targetId));
+    const title=task&&!task.restricted&&task.title;
+    const text=title?`${pick.dataset.label} · ${title}`:pick.dataset.label;
+    if(pick.textContent!==text)pick.textContent=text;
+  }
   for(const node of thread.querySelectorAll('.lookup-results'))paintLookup(node);
   for(const node of thread.querySelectorAll('.work-card[data-task]'))paintTaskCard(node);
   observeReplies();
