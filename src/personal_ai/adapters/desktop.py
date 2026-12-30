@@ -74,6 +74,12 @@ class DesktopNotifications:
         if self.available:
             self._queue(self._send(number, '发现一项待处理建议', 'discovery-show'))
 
+    def work_observation(self, suggestion):
+        if not self.available or not suggestion.get('task_ids'):
+            return
+        title = f"{suggestion.get('label', '工作观察')}：{suggestion.get('titles', [''])[0]}"[:120]
+        self._queue(self._send(suggestion['task_ids'][0], title, 'runtime-show'))
+
     def _queue(self, send):
         job = asyncio.create_task(send)
         self.jobs.add(job)

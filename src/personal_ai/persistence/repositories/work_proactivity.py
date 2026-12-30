@@ -33,6 +33,9 @@ def install(db):
         snoozed_until TEXT,
         updated_at TEXT NOT NULL
     )""")
+    columns = {row['name'] for row in db.execute('PRAGMA table_info(work_observation_controls)')}
+    if 'notified_revision' not in columns:
+        db.execute('ALTER TABLE work_observation_controls ADD COLUMN notified_revision TEXT')
     db.execute('CREATE INDEX IF NOT EXISTS work_observation_snooze ON work_observation_controls(snoozed_until)')
 
 
@@ -72,6 +75,26 @@ def set_control(db, suggestion_id, revision, action, *, snooze_minutes=None, now
         dismissed_revision=excluded.dismissed_revision,snoozed_until=excluded.snoozed_until,updated_at=excluded.updated_at""",
         (suggestion_id, revision if action == 'dismiss' else None, until, current.isoformat()))
     return control(db, suggestion_id)
+
+
+def claim_notification(db, item, *, now=None):
+    """Claim one evidence revision for an external reminder.
+
+    This is separate from dismiss/snooze: reading a desktop banner must not hide
+    the observation from the workbench, and dismissing it must not cancel a task.
+    """
+    current = _now(now).isoformat()
+    row = control(db, item['id'])
+    if row and row.get('notified_revision') == item['revision']:
+        return False
+    if row:
+        db.execute('UPDATE work_observation_controls SET notified_revision=?,updated_at=? WHERE suggestion_id=?',
+                   (item['revision'], current, item['id']))
+    else:
+        db.execute("""INSERT INTO work_observation_controls
+            (suggestion_id,dismissed_revision,snoozed_until,notified_revision,updated_at)
+            VALUES(?,?,?,?,?)""", (item['id'], None, None, item['revision'], current))
+    return True
 
 
 def _controlled(db, item, now):

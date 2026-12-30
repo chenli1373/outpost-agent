@@ -1836,6 +1836,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         loop = asyncio.get_running_loop()
         next_scan = 0
         next_rsi_summary = 0
+        next_work_observation = 0
         proactive_defer_pending = False
         while True:
             if background_supervisor is not None:
@@ -1988,6 +1989,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             next_rsi_summary = loop.time() + interval
                     except OperationalError:
                         logger.info('本周反馈暂未整理，空闲后再试')
+            if loop.time() >= next_work_observation:
+                notify_main_work_observation()
+                next_work_observation = loop.time() + 300
             if (proactive_clock_ready and runner is not None and chat_job is None
                     and (proactive_defer_pending or proactive.ready(check_budget=True))):
                 # Main/Companion use independent foreground lanes. Worker、工作流
@@ -2868,6 +2872,26 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return {'total': len(tasks), 'running': sum(item['status'] in {'running', 'pending'} for item in tasks),
                     'pending_approval': len(approvals), 'needs_attention': len(attention - approvals),
                     'suggestions': suggestions}
+
+        def notify_main_work_observation():
+            """Send at most one new evidence-backed work reminder per cycle.
+
+            This is a notification projection only. It never invokes a model,
+            changes a task, grants permission, or reads Companion messages.
+            The workbench remains the source of the full explanation.
+            """
+            if not desktop_notifications or not desktop_notifications.available or not isinstance(runtime_service, RuntimeService):
+                return
+            try:
+                with runtime_service.runtime.store.session() as db:
+                    tasks = work_sessions(db)
+                    suggestions = work_proactivity.evaluate(db, tasks, limit=6)
+                    for suggestion in suggestions:
+                        if work_proactivity.claim_notification(db, suggestion):
+                            desktop_notifications.work_observation(suggestion)
+                            break
+            except (OperationalError, KeyError, TypeError, ValueError):
+                logger.info('工作观察暂不能发送桌面提醒')
 
         @app.post('/main-conversation/{session_id}/work-snapshot')
         def main_work_snapshot(session_id: int, request: WorkSnapshotRequest):
