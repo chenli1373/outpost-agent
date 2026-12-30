@@ -8,6 +8,9 @@ from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
 import re
+import sqlite3
+
+from ..database import StateConflict
 
 
 _ATTENTION = {
@@ -18,6 +21,67 @@ _ATTENTION = {
 }
 _ACTIVE = {'pending', 'running', 'paused', 'blocked', 'awaiting_user', 'failed', 'interrupted'}
 _TERMINAL = {'completed', 'succeeded', 'cancelled'}
+
+
+def _practice_suggestions(db, rows, handled):
+    """Return only already-evidenced, not-yet-reviewed reusable-process candidates.
+
+    Dreaming owns the semantic extraction and stores only an evidence revision.
+    This projection re-verifies that revision against the current Main work scope
+    before exposing a suggestion; it never creates a Skill or changes a task.
+    """
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='work_practice_candidates'").fetchone():
+        return []
+    owner_row = db.execute("SELECT session_id FROM proactive_chat_state WHERE id=1").fetchone()
+    if not owner_row or not owner_row[0]:
+        return []
+    try:
+        from .work_context import WorkContext
+        candidates = db.execute("""
+            SELECT c.number,c.version,c.evidence,q.status
+            FROM work_practice_candidates c
+            JOIN main_dream_queue q ON q.owner=c.owner AND q.number=c.number
+            WHERE c.owner=? AND q.status='suggestions'
+            ORDER BY c.version DESC,c.number DESC
+        """, (owner_row[0],)).fetchall()
+    except sqlite3.OperationalError:
+        return []
+    visible = {int(row['id']): row for row in rows if row.get('id') is not None}
+    result = []
+    seen = set()
+    for candidate in candidates:
+        try:
+            report = WorkContext.patterns_for(db, owner_row[0], int(candidate['number']))
+        except (StateConflict, KeyError, TypeError, ValueError):
+            continue
+        for group in report.get('items', ()):
+            if group.get('revision') != candidate['evidence']:
+                continue
+            task_ids = sorted({int(item['task']) for item in group.get('support', ())
+                               if item.get('task') is not None and int(item['task']) in visible})
+            if len(task_ids) < 2:
+                continue
+            key = (candidate['number'], candidate['evidence'])
+            if key in seen:
+                continue
+            seen.add(key)
+            method = _text(group.get('method'))
+            if not method:
+                continue
+            item = _suggestion(
+                'reusable_process', [visible[task_id] for task_id in task_ids],
+                reason=(f'已在 {len(task_ids)} 项已验收工作中核实相同做法“{method}”，'
+                        '建议确认是否沉淀为可复用流程；不会自动安装或执行。'),
+                label='可复用做法', priority='low',
+                evidence={'evidence': candidate['evidence'],
+                          'support_count': len(group.get('support', ())),
+                          'exception_count': len(group.get('exceptions', ())),
+                          'method': method})
+            item['method'] = method
+            result.append(item)
+            handled.update(task_ids)
+            break
+    return result
 
 
 def install(db):
@@ -220,7 +284,10 @@ def evaluate(db, rows, *, limit=24, now=None):
                                            label='成果有变化', evidence={'result_revision': version}))
             handled.add(row['id'])
 
-    # 6. 未完成项目只在有多个未完任务时提示，避免把单个正常任务误报为项目风险。
+    # 6. 只把 Dreaming 已提交且尚未复核的多任务证据投影为可复用做法建议。
+    suggestions.extend(_practice_suggestions(db, visible, handled))
+
+    # 7. 未完成项目只在有多个未完任务时提示，避免把单个正常任务误报为项目风险。
     projects = defaultdict(list)
     for row in visible:
         if row['id'] not in handled and row.get('directory'):
