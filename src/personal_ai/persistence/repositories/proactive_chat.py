@@ -452,6 +452,7 @@ class ProactiveChatRecords(WorkContext):
                                          if owner is not None else 'autonomous')
                 state['discovery_rounds'] = len(companion_access.usage(db, now)['rounds'])
                 state['quiet_until'] = self._quiet_until(db, now)
+                state['earliest_check_at'] = self._earliest_check(state, now)
             state['cost'] = {'status': 'unknown', 'amount': None}
             owner = (session_id or state['session_id']) if main else state['proactive_session_id']
             state['usage'] = summarize(conversation_calls(db, owner, main=main))
@@ -1093,16 +1094,38 @@ class ProactiveChatRecords(WorkContext):
     def _quiet(cls, db, now):
         return cls._quiet_until(db, now) is not None
 
+    @staticmethod
+    def _check_after(row):
+        """时间槽和空闲门槛均须满足；冷启动没有用户活动时只看时间槽。"""
+        if not row['next_due_at']:
+            return None
+        slot = datetime.fromisoformat(row['next_due_at'])
+        if not row['last_user_at']:
+            return slot
+        idle = datetime.fromisoformat(row['last_user_at']) + timedelta(minutes=row['min_idle_minutes'])
+        return max(slot, idle)
+
+    def _earliest_check(self, state, now):
+        if (not state['enabled'] or state['paused'] or state['quiet_until']
+                or state['unanswered_count'] >= state['max_unanswered']
+                or state['generated_count'] >= state['daily_limit']):
+            return None
+        check = self._check_after(state)
+        if check is None:
+            return None
+        local = max(now, check.astimezone(now.tzinfo))
+        awake, _, _, begin = self._window(state, local)
+        if not awake and self._sleep_count(state, local) >= state['sleep_limit']:
+            return begin.isoformat()
+        return local.isoformat()
+
     def _ready(self, row, now, count):
         awake, _, _, _ = self._window(row, now)
         sleep_allowed = (not awake and self._sleep_count(row, now) < row['sleep_limit'])
-        # 冷启动没有用户发言时没有“等待用户空闲”的时间点；由 next_due_at、
-        # 时段、频率和预算共同决定最早开口时间。第一次用户发言后才启用常规空闲门槛。
-        idle = (not row['last_user_at'] or
-                datetime.fromisoformat(row['last_user_at']) <= now - timedelta(minutes=row['min_idle_minutes']))
+        check = self._check_after(row)
         return (row['enabled'] and not row['paused'] and row['unanswered_count'] < row['max_unanswered']
                 and count < row['daily_limit'] and row['generation_status'] != 'generating' and (awake or sleep_allowed)
-                and row['next_due_at'] and datetime.fromisoformat(row['next_due_at']) <= now and idle)
+                and check is not None and check <= now)
 
     def ready(self, *, check_budget=False):
         now = self.clock()
