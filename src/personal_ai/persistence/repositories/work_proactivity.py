@@ -4,6 +4,7 @@
 可解释、可去重的观察结果，供总会话和工作台展示。Companion 不会读取这份投影。
 """
 from collections import defaultdict
+from difflib import SequenceMatcher
 from datetime import datetime, timedelta, timezone
 from hashlib import sha256
 import json
@@ -216,9 +217,31 @@ def _text(value):
     return re.sub(r'\s+', ' ', str(value or '')).strip()
 
 
-def _key(value):
-    return re.sub(r'[^\w\u4e00-\u9fff]+', '', _text(value).casefold())
+def _goal_key(row):
+    # 目标摘要是派发时已经落库的语义投影，比展示标题更稳定。
+    return re.sub(r'[^\w\u4e00-\u9fff]+', '', _text(row.get('summary') or row.get('goal') or row.get('title')).casefold())
 
+
+def _same_work_goal(left, right):
+    if (left.get('project_id') or left.get('directory')) != (right.get('project_id') or right.get('directory')):
+        return False
+    a, b = _goal_key(left), _goal_key(right)
+    return bool(a and b) and (a == b or SequenceMatcher(None, a, b, autojunk=False).ratio() >= 0.82)
+
+
+def _duplicate_groups(candidates):
+    groups = []
+    for row in candidates:
+        matched = [group for group in groups if any(_same_work_goal(row, other) for other in group)]
+        if not matched:
+            groups.append([row])
+            continue
+        target = matched[0]
+        target.append(row)
+        for other in matched[1:]:
+            target.extend(other)
+            groups.remove(other)
+    return groups
 
 def _title(row):
     value = _text(row['title'] or row['summary'] or f"任务 #{row['id']}")
@@ -250,7 +273,7 @@ def evaluate(db, rows, *, limit=24, now=None):
     不调用模型，不读取 Companion 消息，不写入任何状态。
     """
     rows = [dict(row) if not isinstance(row, dict) else row for row in rows]
-    visible = [row for row in rows if row['status'] not in _TERMINAL and row.get('permission_state') not in {'expired'}]
+    visible = [row for row in rows if row['status'] not in _TERMINAL and row.get('permission_state') not in {'expired', 'revoked'}]
     suggestions = []
     handled = set()
 
@@ -290,17 +313,13 @@ def evaluate(db, rows, *, limit=24, now=None):
                                            evidence={'failed_attempts': failures}))
             handled.add(row['id'])
 
-    # 4. 只在标题/摘要完全归一化相同且仍未完成时提示重复任务，不用模糊相似度猜测。
-    grouped = defaultdict(list)
-    for row in visible:
-        if row['id'] not in handled:
-            key = _key(row['title'] or row['summary'])
-            if key:
-                grouped[key].append(row)
-    for group in grouped.values():
+    # 4. 同一工作目录内，目标投影高度相似且仍未完成时提示重复任务。
+    # 这是观察，不是去重器：不自动合并、取消、重试或改变授权。
+    candidates = [row for row in visible if row['id'] not in handled and _goal_key(row)]
+    for group in _duplicate_groups(candidates):
         if len(group) < 2:
             continue
-        suggestions.append(_suggestion('duplicate', group, reason='发现多个仍在处理且目标表述相同的任务，建议确认是否保留一个。',
+        suggestions.append(_suggestion('duplicate', group, reason='发现多个仍在处理且目标表述相近的任务，建议确认是否保留一个。',
                                        label='可能重复', evidence={'count': len(group)}))
         handled.update(row['id'] for row in group)
 
@@ -336,9 +355,7 @@ def evaluate(db, rows, *, limit=24, now=None):
     def freshness(item):
         values = [str(row.get('updated_at') or '') for row in rows if int(row['id']) in item['task_ids']]
         return max(values, default='')
-    # 同一优先级下优先展示最近变化的事项，避免旧验收任务长期占据建议位。
     suggestions.sort(key=lambda item: item['id'])
-    suggestions.sort(key=freshness, reverse=True)
     for item in suggestions:
         item['revision'] = _revision(item)
     current = _now(now)
