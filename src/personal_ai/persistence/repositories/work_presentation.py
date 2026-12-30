@@ -186,12 +186,19 @@ def attach_choices(db, messages):
             project=Path(row['directory']).name, status=row['status'], updated_at=row['updated_at']))
 
 
-def attach_lookups(db, messages):
+def attach_lookups(db, messages, notice_failure=None):
     """只为本地查询回执展示当时的结果。操作预览、旧文本与已变更材料不推测关联。"""
     pending = {m['id']: m for m in messages if m['source'] == 'reply' and 'blocks' not in m}
     if not pending or not db.execute("SELECT 1 FROM sqlite_schema WHERE name='runtime_tasks'").fetchone():
         return
-    rows = db.execute("""SELECT m.id,m.session_id,item.value
+    rows = db.execute("""SELECT m.id,m.session_id,item.value,
+            EXISTS (SELECT 1 FROM runtime_permissions p WHERE p.task_id=t.id AND (p.state='declared'
+                OR (p.state='authorized' AND julianday(p.expires_at)>julianday('now')))) AS accessible,
+            CASE WHEN json_extract(item.value,'$.failure_reason_text') IS NULL
+                 AND json_extract(item.value,'$.status')=t.status
+                 AND json_extract(c.candidates,'$.items.tasks.'||t.id)=t.updated_at
+                 THEN (SELECT reason FROM runtime_attempts WHERE task_id=t.id ORDER BY id DESC LIMIT 1)
+            END AS legacy_reason
         FROM json_each(?) page JOIN main_conversation_messages m ON m.id=page.value
         JOIN conversation_pending_context c ON c.context_id='work:local:'||m.session_id||':'||m.id
           AND c.owner='local' AND c.conversation_id=m.session_id AND c.expected_revision=cast(m.id AS TEXT)
@@ -210,7 +217,14 @@ def attach_lookups(db, messages):
         if 'blocks' not in message:
             message.update(blocks_version=1, space='main', session_id=row['session_id'],
                            blocks=[dict(type='task_lookup', items=[])])
-        message['blocks'][0]['items'].append(json.loads(row['value']))
+        item = json.loads(row['value'])
+        if not row['accessible']:
+            item.pop('failure_reason_text', None)
+        elif notice_failure and row['legacy_reason']:
+            # 旧查询仅在任务时间戳和状态均未变化时补充原因，绝不套用后续重试的错误。
+            if reason := notice_failure(item['status'], row['legacy_reason']):
+                item['failure_reason_text'] = reason
+        message['blocks'][0]['items'].append(item)
 
 
 def attach_confirmations(db, messages):

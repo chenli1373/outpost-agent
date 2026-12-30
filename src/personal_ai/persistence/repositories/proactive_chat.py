@@ -2263,7 +2263,7 @@ class ProactiveChatRecords(WorkContext):
             if structured and display and not proactive_session:
                 attach_receipts(db, rows)
                 attach_choices(db, rows)
-                attach_lookups(db, rows)
+                attach_lookups(db, rows, self.notice_failure)
                 attach_confirmations(db, rows)
                 if self.notice_failure:
                     work_notices.attach_failures(db, rows, self.notice_failure)

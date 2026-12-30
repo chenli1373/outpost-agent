@@ -459,9 +459,14 @@ class WorkConfirmation:
                 digest=sha256(preview.encode()).hexdigest(),
                 footer_length=len(confirmation_instruction(plan, message_id)) + 1)
         if self.owner == 'local' and plan['intent'] in {'inspect', 'summarize'}:
-            # 查询只固定原始顺序和结果版本，不保存正文，也不作为任何操作凭据。
-            candidates['views'] = [dict(task_id=r['id'], revision=r.get('result_revision'), status=r['status'])
-                                   for r in plan['candidates']]
+            # 同版要求可以多次失败。只固定查询时的可读原因，不保存工具原文或原始异常。
+            views = []
+            for row in plan['candidates']:
+                view = dict(task_id=row['id'], revision=row.get('result_revision'), status=row['status'])
+                if row['status'] in ATTENTION and (reason := work_failure_message(row.get('blocker'))):
+                    view['failure_reason_text'] = reason
+                views.append(view)
+            candidates['views'] = views
         self.ledger.record_pending(context_id=f'{self.key}:{message_id}', owner=self.owner, conversation_id=self.session_id,
             kind='approval', candidates=candidates,
             prompt_digest=sha256(plan['prompt'].encode()).hexdigest(), expected_revision=str(message_id), db=db)
