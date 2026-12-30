@@ -661,9 +661,11 @@ function createWorkBoard(host,tab) {
       element(count,'strong',String(live.length));
       element(count,'small','进行中');
     }
-    if(overview && workStore.suggestions?.length) {
-      const section=boardSection(list,'工作观察',workStore.suggestions.length,'attention');
-      for(const suggestion of workStore.suggestions) {
+    const visibleSuggestions=overview?(workStore.suggestions||[]).filter(suggestion=>
+      !(suggestion.task_ids||[]).some(id=>tuckedTasks.has(`${current.id}:${id}`))):[];
+    if(visibleSuggestions.length) {
+      const section=boardSection(list,'工作观察',visibleSuggestions.length,'attention');
+      for(const suggestion of visibleSuggestions) {
         const task=workStore.tasks.get(Number(suggestion.task_ids?.[0]));
         const card=button(section,'',()=>task&&workDetail(task,'overview'),'work-observation-card');
         card.dataset.boardKey=`suggestion-${suggestion.id}`;
