@@ -746,6 +746,7 @@ function boardTask(host,row,tuck,time) {
   const done=task.status==='completed'&&!canTuck;
   const reply=done&&artifacts.length===1&&artifacts[0].kind==='runtime_response'&&artifacts[0].revision===task.desired_revision?artifacts[0]:null;
   const hasInitialAuthorization=task.initial_authorization&&task.status==='blocked';
+  const needsInput=task.status==='blocked'&&(task.block_reason||task.attempts?.at(-1)?.reason)==='user_input_required';
   const details=()=>workDetail(task,hasInitialAuthorization?'approval':'overview');
   const open=button(entry,'',details,'work-option board-row');
   const tone={'等你处理':'warn','异常':'error','进行中':'active','排队中':'queued'}[group];
@@ -983,6 +984,7 @@ function workDetail(task,tab='overview',previous=null,saved=null,back=null) {
   if(previous){host.replaceChildren();host.previousElementSibling.textContent=task.title;}
   Object.assign(host.dataset,{detail:task.id,revision:task.revision});
   const hasInitialAuthorization=task.initial_authorization&&task.status==='blocked';
+  const needsInput=task.status==='blocked'&&(task.block_reason||task.attempts?.at(-1)?.reason)==='user_input_required';
   const activity=workActivity(task),live=['进行中','排队中'].includes(activity.group);
   const completed=task.status==='completed'&&!hasInitialAuthorization;
   const meta=element(host,'div','','work-meta task-summary');
@@ -998,6 +1000,7 @@ function workDetail(task,tab='overview',previous=null,saved=null,back=null) {
   else if(task.timing)element(meta,'span',workClock(task)).dataset.workClock=task.id;
   if(task.desired_revision>1||waiting)element(host,'small',`要求第 ${task.desired_revision} 版 · ${task.applied_revision===task.desired_revision?'已采用':'尚未采用'}`);
   if(activity.reason)element(host,'p',activity.reason);
+  if(needsInput&&task.pending_question)element(host,'p',task.pending_question,'work-question');
   initialDecision(host,task);
   if(!hasInitialAuthorization){
     if(activity.group==='异常'||task.status==='paused')button(host,'查看执行记录与可用操作',()=>detail(task),'result-link');

@@ -357,6 +357,7 @@ function paintTaskCard(card) {
     return;
   }
   const activity=workActivity(task);
+  const needsInput=task.status==='blocked'&&(task.block_reason||task.attempts?.at(-1)?.reason)==='user_input_required';
   const pending=task.desired_revision>1 && task.desired_revision>task.applied_revision && ['running','completed'].includes(task.status);
   const hasInitialAuthorization=task.initial_authorization&&task.status==='blocked';
   const settled=task.status==='completed'&&!pending&&!hasInitialAuthorization;
@@ -377,6 +378,7 @@ function paintTaskCard(card) {
   const steps=task.steps||[],done=steps.filter(s=>['completed','succeeded'].includes(s.status)).length;
   const active=steps.find(s=>s.status==='running');
   if(activity.reason)element(card,'p',activity.reason);
+  else if(needsInput&&task.pending_question)element(card,'p',task.pending_question,'work-question');
   else if(active && activity.group==='进行中')element(card,'p',active.title);
   if(task.depends_on?.length) {
     const sources=task.depends_on.map(id=>workStore.tasks.get(id)?.title).filter(Boolean);
@@ -400,7 +402,7 @@ function paintTaskCard(card) {
   metrics.title='查看耗时与用量明细';
   const actions=element(footer,'div','','button-row');
   if(!settled||task.desired_revision>1)button(actions,'要求历史',()=>workDetail(task,'history'),'receipt-details');
-  if(!hasInitialAuthorization&&['completed','running'].includes(task.status))button(actions,'补充要求',()=>requirementEditor(card,task),'receipt-link receipt-update');
+  if(!hasInitialAuthorization&&(['completed','running'].includes(task.status)||needsInput))button(actions,needsInput?'补充信息':'补充要求',()=>requirementEditor(card,task),'receipt-link receipt-update');
   const draft=editDrafts.get(`${current.id}:${task.id}`);
   if(draft?.open && !draft.node.isConnected)card.append(draft.node);
 }
