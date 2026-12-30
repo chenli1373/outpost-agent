@@ -4687,6 +4687,26 @@ class RuntimeStore:
         with self.store.session() as db:
             return self._append_message(db, session_id, message, _now())
 
+    def append_failure_notice(self, task_id, session_id, text, *, reason):
+        """将一次已落库的失败原因写入任务会话，避免失败只剩状态码。
+
+        这是诊断性助手消息，不改变任务状态、不创建成功产物，也不触发新的模型调用。
+        同一执行会话只写一条，重启或重复收口时保持幂等。
+        """
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            existing = db.execute("""SELECT id FROM runtime_messages
+                WHERE session_id=? AND role='assistant' AND name='failure_notice'
+                ORDER BY id DESC LIMIT 1""", (session_id,)).fetchone()
+            if existing is not None:
+                return existing['id']
+            message_id = self._append_message(
+                db, session_id, Message('assistant', text, 'failure_notice'), _now())
+            self._event(db, task_id, session_id, 'failure_notice', {
+                'message_id': message_id, 'reason': str(reason)[:200],
+            })
+            return message_id
+
     def record_steering(self, task_id, session_id, steer_id, text):
         with self.store.session() as db:
             message_id = self._append_message(db, session_id, Message('user', text), _now())

@@ -53,6 +53,7 @@ from ..policy.permissions import WEB_FETCH_ONCE, WEB_SEARCH_ONCE, PermissionBrok
 from .project_git import project_git_evidence
 from .project_followup import ProjectFollowup
 from .work_rules import global_work_prompt, project_directory, project_work_prompt, read_work_rules, revision
+from .work_progress import work_failure_message
 
 
 def normalize_session_name(value: str) -> str:
@@ -1697,6 +1698,7 @@ class RuntimeService:
             else:
                 reason = getattr(error, 'reason', type(error).__name__)
             self._update_execution_step(task_id, session_id, 'failed', failure=reason)
+            self._record_failure_message(task_id, session_id, reason)
             self._record_failure_observation(task_id, session_id, reason)
             await emit_observation(self.hooks, self.runtime, task_id, session_id, 'task_finished', input_id=input_detail.get('input_id'),
                                   status='failed', reason=reason)
@@ -1710,6 +1712,7 @@ class RuntimeService:
             else:
                 failure_reason = result.reason or result.status
                 self._update_execution_step(task_id, session_id, 'failed', failure=failure_reason)
+                self._record_failure_message(task_id, session_id, failure_reason)
                 self._record_failure_observation(task_id, session_id, failure_reason)
             if result.status == 'completed' or result.reason == 'unattended_permission_blocked':
                 bound = self.runtime.project_directory(task_id)
@@ -2432,6 +2435,21 @@ class RuntimeService:
 
     def call_trace(self, task_id, *, attempt_id=None):
         return self.runtime.call_trace(task_id, attempt_id=attempt_id)
+
+    def _failure_notice_text(self, reason):
+        detail = work_failure_message(reason) or f'执行失败（{reason}）。'
+        return (f'任务未完成。\n\n失败原因：{detail}\n\n'
+                '本轮执行记录和已有产物已保留；如需继续，请先核对失败原因后再决定是否重试。')
+
+    def _record_failure_message(self, task_id, session_id, reason):
+        if not reason:
+            return
+        try:
+            self.runtime.append_failure_notice(
+                task_id, session_id, self._failure_notice_text(reason), reason=reason)
+        except Exception:
+            # 诊断消息不能替换原始任务失败；事件和状态仍由主收口流程保存。
+            return
 
     def _record_failure_observation(self, task_id, session_id, reason):
         """Persist a failure fact without classifying it or starting RSI."""
