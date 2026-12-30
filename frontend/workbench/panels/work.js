@@ -719,7 +719,8 @@ function boardTask(host,row,tuck,time) {
   const entry=element(host,'div','','task-entry');
   const done=task.status==='completed'&&!canTuck;
   const reply=done&&artifacts.length===1&&artifacts[0].kind==='runtime_response'&&artifacts[0].revision===task.desired_revision?artifacts[0]:null;
-  const details=()=>workDetail(task,task.initial_authorization?'approval':'overview');
+  const hasInitialAuthorization=task.initial_authorization&&task.status==='blocked';
+  const details=()=>workDetail(task,hasInitialAuthorization?'approval':'overview');
   const open=button(entry,'',details,'work-option board-row');
   const tone={'等你处理':'warn','异常':'error','进行中':'active','排队中':'queued'}[group];
   const label=tucked?'已收起':activity.label||states[task.status]||'待核对';
@@ -743,7 +744,7 @@ function boardTask(host,row,tuck,time) {
   const line=element(entry,'div','','task-links');
   for(const asset of artifacts)boardAsset(line,task,asset);
   if(canTuck) {
-    button(line,task.initial_authorization?'核对授权':group==='异常'?'查看原因':'查看详情',open.onclick,'result-link');
+    button(line,hasInitialAuthorization?'核对授权':group==='异常'?'查看原因':'查看详情',open.onclick,'result-link');
     const action=button(line,tucked?'恢复显示':'收起',()=>tuck([row],!tucked),'result-link task-tuck');
     action.title=tucked?'在最近任务中显示':'从最近任务中收起，不取消工作。有新进展时重新显示。';
     action.setAttribute('aria-label',`${action.textContent}：${task.title}`);
@@ -786,7 +787,7 @@ function workPage(title,back=null) {
   return element(panel,'section','','work-view');
 }
 function initialDecision(host,task) {
-  const binding=task.initial_authorization;
+  const binding=task.initial_authorization&&task.status==='blocked'?task.initial_authorization:null;
   if(!binding)return;
   const box=element(host,'section','','work-decision');
   const reading=binding.tool==='read';
@@ -955,8 +956,9 @@ function workDetail(task,tab='overview',previous=null,saved=null,back=null) {
   host.returnTo=back||saved?.back;
   if(previous){host.replaceChildren();host.previousElementSibling.textContent=task.title;}
   Object.assign(host.dataset,{detail:task.id,revision:task.revision});
+  const hasInitialAuthorization=task.initial_authorization&&task.status==='blocked';
   const activity=workActivity(task),live=['进行中','排队中'].includes(activity.group);
-  const completed=task.status==='completed'&&!task.initial_authorization;
+  const completed=task.status==='completed'&&!hasInitialAuthorization;
   const meta=element(host,'div','','work-meta task-summary');
   const waiting=completed&&task.desired_revision>1&&task.desired_revision>task.applied_revision;
   host.classList.toggle('delivery',completed);
@@ -971,7 +973,7 @@ function workDetail(task,tab='overview',previous=null,saved=null,back=null) {
   if(task.desired_revision>1||waiting)element(host,'small',`要求第 ${task.desired_revision} 版 · ${task.applied_revision===task.desired_revision?'已采用':'尚未采用'}`);
   if(activity.reason)element(host,'p',activity.reason);
   initialDecision(host,task);
-  if(!task.initial_authorization){
+  if(!hasInitialAuthorization){
     if(activity.group==='异常'||task.status==='paused')button(host,'查看执行记录与可用操作',()=>detail(task),'result-link');
     else if(activity.group==='等你处理')button(host,'查看待办',()=>show('待我处理'),'result-link');
   }
