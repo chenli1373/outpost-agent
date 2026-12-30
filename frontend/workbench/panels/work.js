@@ -686,7 +686,10 @@ function createWorkBoard(host,tab) {
         element(card,'span',suggestion.label||'工作建议','work-observation-label');
         const copy=element(card,'span','','work-observation-copy');
         element(copy,'strong',suggestion.titles?.[0]||'查看相关任务');
-        element(copy,'small',suggestion.reason||'有一项工作状态需要核对。');
+        // 工作观察是任务失败的另一条可见入口。优先使用任务本身的
+        // 可读失败原因，不能让观察摘要把它降级成笼统的“需要核对”。
+        const observation=task ? workActivity(task) : null;
+        element(copy,'small',observation?.reason||suggestion.reason||'有一项工作状态需要核对。');
         const actions=element(card,'span','','work-observation-actions');
         button(actions,'稍后',event=>{event.stopPropagation();control(suggestion,'snooze');},'work-observation-action');
         button(actions,'忽略',event=>{event.stopPropagation();control(suggestion,'dismiss');},'work-observation-action');
