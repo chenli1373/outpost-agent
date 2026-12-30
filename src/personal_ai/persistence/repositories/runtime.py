@@ -3237,6 +3237,19 @@ class RuntimeStore:
             'files': list(deliveries.values()),
         }
 
+    def pending_work_question(self, task_id):
+        """Return the clarification asked for by the current blocked attempt, if any."""
+        with self.store.session() as db:
+            row = db.execute("""SELECT m.content
+                FROM runtime_sessions s
+                JOIN runtime_messages m ON m.session_id=s.id
+                WHERE s.task_id=? AND s.role='executor'
+                  AND m.role='assistant' AND m.name='work_question'
+                  AND m.id > coalesce((SELECT max(u.id) FROM runtime_messages u
+                      WHERE u.session_id=s.id AND u.role='user'), 0)
+                ORDER BY s.attempt DESC, m.id DESC LIMIT 1""", (task_id,)).fetchone()
+            return row['content'] if row else None
+
     def task_steps(self, task_id, attempt_id=None):
         with self.store.session() as db:
             rows = db.execute("""SELECT * FROM runtime_task_steps

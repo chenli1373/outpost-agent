@@ -3298,6 +3298,11 @@ class RuntimeService:
         if (pending := self._local_approvals.get(task_id)) and not pending[1].done() and task['status'] == 'running':
             task['pending_local_approval'] = pending[0]
         task['attempts'] = self.runtime.attempts(task_id)
+        if task['status'] in {'blocked', 'failed'} and task['attempts']:
+            task['block_reason'] = task['attempts'][-1]['reason']
+            if task['status'] == 'blocked' and task['block_reason'] == 'user_input_required':
+                if question := self.runtime.pending_work_question(task_id):
+                    task['pending_question'] = question
         task['usage'] = runtime_usage(self.runtime, task_id, default_model_limit=self.max_turns)
         task['context_chars_limit'] = task['usage']['context_chars_limit']
         task['artifacts'] = self.runtime.artifacts(task_id)
