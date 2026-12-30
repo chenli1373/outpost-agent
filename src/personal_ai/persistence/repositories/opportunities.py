@@ -3,7 +3,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 
 from ...domain.public_lookup import lookup_turn
-from ...domain.proactivity import mentions_blocked_topic, topic_key
+from ...domain.proactivity import asks_proactive_reason, mentions_blocked_topic, topic_key
 from ...personalization.retirement import SourceFilter
 from ..database import StateConflict
 
@@ -93,7 +93,34 @@ def _permitted(db, item, topics, visibility):
         """, (item['source_message'], item['binding'])).fetchone()
     return (row is not None and signature(row['content']) == item['revision']
             and visibility.project(row['id'], row['content']) == row['content']
-            and not lookup_turn(row['content']) and not mentions_blocked_topic(row['content'], topics))
+            and not lookup_turn(row['content']) and not asks_proactive_reason(row['content'])
+            and not mentions_blocked_topic(row['content'], topics))
+
+
+def explain_last_send(db, owner, before, topics):
+    """先锁定最近一条主动消息；证据不完整时不能退到更早一次发送。"""
+    unknown = '没有足够的记录核实这次主动聊天的原因。'
+    message = db.execute("""SELECT id,content,created_at FROM main_conversation_messages
+        WHERE session_id=? AND id<? AND role='assistant' AND source='proactive'
+        ORDER BY id DESC LIMIT 1""", (owner, before)).fetchone()
+    if not message:
+        return '这段聊天里没有更早的主动消息可供核对。'
+    item = db.execute("""SELECT o.* FROM proactive_opportunities o
+        JOIN main_conversation_generations g ON g.id=o.generation AND g.opportunity_id=o.id
+        AND g.proactive_session_id=o.binding AND g.message_id=o.message AND g.decision_reason=o.reason
+        WHERE o.scope='companion' AND o.binding=? AND o.message=? AND o.status='sent'
+        AND g.source='proactive' AND g.status='completed'""", (owner, message['id'])).fetchone()
+    policy = SourceFilter.load(db)
+    if (not item or policy.project(message['id'], message['content']) != message['content']
+            or mentions_blocked_topic(message['content'], topics) or not _permitted(db, item, topics, policy)):
+        return unknown
+    sent = datetime.fromisoformat(message['created_at'])
+    timing = {'casual': '到了预定的主动聊天时段', 'conversation': '有之前的聊天可以接着聊',
+              'experience': '到了适合回访之前那件事的时间', 'interest': '有之前聊过的兴趣话题可以接续'}.get(item['kind'])
+    purpose = {'casual': '我想找个轻松的话题，和你随便聊两句。',
+               'interest': '我想聊点你可能感兴趣的事。',
+               'follow_up': '我想问问之前聊的事有没有新进展。'}.get(item['reason'])
+    return f'上次是 {sent:%m 月 %d 日 %H:%M}。当时{timing}，{purpose}' if timing and purpose else unknown
 
 
 def select(db, owner, now, topics, slot):

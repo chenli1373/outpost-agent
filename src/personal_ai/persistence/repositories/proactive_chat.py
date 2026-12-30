@@ -10,7 +10,7 @@ from datetime import time as clock_time
 
 from ...config import settings
 from ...domain.public_lookup import access_command, lookup_turn
-from ...domain.proactivity import mentions_blocked_topic, permitted_turns, proactive_pause_control, quiet_until, slower_until, topic_key
+from ...domain.proactivity import asks_proactive_reason, mentions_blocked_topic, permitted_turns, proactive_pause_control, quiet_until, slower_until, topic_key
 from ...personalization.retirement import SourceFilter
 
 from ..database import StateConflict
@@ -681,7 +681,9 @@ class ProactiveChatRecords(WorkContext):
 
     @classmethod
     def is_companion_control(cls, text, now):
-        return bool(access_command(text) or lookup_turn(text) or cls._topic_control(text)[0] or proactive_pause_control(text) or slower_until(text, now) or quiet_until(text, now))
+        return bool(access_command(text) or lookup_turn(text) or asks_proactive_reason(text)
+                    or cls._topic_control(text)[0] or proactive_pause_control(text)
+                    or slower_until(text, now) or quiet_until(text, now))
 
     def user_activity(self, *, now=None, content=None, proactive_session=False, image_count=0,
                       create_proactive_session=False, session_id=None, answer_to=None, defer_dream=False):
@@ -1539,7 +1541,7 @@ class ProactiveChatRecords(WorkContext):
                 'not_used_reason': (omissions[0]['reason'] if omissions else
                                     '没有在最近的相关候选中命中' if not uses else None)}
 
-    def complete(self, generation, text, *, check_memory=None, recall=None, proactive_session=False, session_id=None, draft_base=None, work_request=None, new_draft=False, direct_work=False, discussion=None, on_reply=None, companion_control=None, lookup=None):
+    def complete(self, generation, text, *, check_memory=None, recall=None, proactive_session=False, session_id=None, draft_base=None, work_request=None, new_draft=False, direct_work=False, discussion=None, on_reply=None, companion_control=None, lookup=None, explain_before=None):
         completed_at = self.clock()
         now = completed_at.isoformat()
         with self.store.session() as db:
@@ -1574,6 +1576,13 @@ class ProactiveChatRecords(WorkContext):
                 # 工作请求已由入口层直接提交 Runtime，不生成用户交接草稿。
                 text = '正在创建工作任务…'
             source = row['source']
+            if explain_before is not None:
+                owner = row['proactive_session_id']
+                if not companion or source != 'reply' or not db.execute("""SELECT 1 FROM main_conversation_messages
+                        WHERE id=? AND session_id=? AND role='user'""", (explain_before, owner)).fetchone():
+                    raise StateConflict('无法核对当前主动聊天记录')
+                text = opportunities.explain_last_send(db, owner, explain_before,
+                                                      self.active_proactive_topic_blocks(db)['topics'])
             message_id = self._append_message(db, 'assistant', source, text, now,
                                               proactive_session=proactive_session or source == 'proactive',
                                               session_id=row['main_session_id'] if on_reply else session_id)

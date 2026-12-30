@@ -31,6 +31,7 @@ def permitted_turns(history, topics, *, lookups=()):
             turns[-1].append(item)
     return [item for turn in turns
             if turn[0].get('id') not in lookups and not lookup_turn(turn[0]['content'])
+            and not asks_proactive_reason(turn[0]['content'])
             and not any(mentions_blocked_topic(row['content'], topics) for row in turn)
             for item in turn]
 
@@ -132,3 +133,18 @@ def proactive_pause_control(content):
     if _RESUME.fullmatch(text):
         return 'resume'
     return None
+
+
+_WHY = r'(?:为什么|怎么|为啥)'
+_WHEN = r'(?:上次|刚才|刚刚|现在|这次|那次|这时候|这个时候|突然)'
+_WHY_CONTACT = re.compile(
+    rf'(?:你)?{_WHEN}?{_WHY}(?:会|要|选择)?{_WHEN}?(?:突然)?主动'
+    r'(?:找我(?:聊天|说话)?|联系我|给我发消息|开口|聊天|发消息|提起这个话题)(?:呢|呀|啊|了)?')
+_WHY_TOPIC = re.compile(
+    rf'(?:你)?{_WHEN}?{_WHY}(?:会|要)?{_WHEN}?(?:主动)?(?:提起?|聊|说)(?:这个|这件事|这些)(?:话题)?(?:呢|呀|啊)?')
+
+
+def asks_proactive_reason(content, *, adjacent=True):
+    """省略主动对象的问句仅在紧邻主动消息时可作解释请求。"""
+    text = unicodedata.normalize('NFKC', content.strip()).rstrip('。!?')
+    return bool(_WHY_CONTACT.fullmatch(text) or adjacent and _WHY_TOPIC.fullmatch(text))

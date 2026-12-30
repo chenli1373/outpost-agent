@@ -21,7 +21,7 @@ from sqlite3 import OperationalError
 
 from ..adapters.pi.runner import WorkerError, WorkRoute
 from ..domain.client_controls import CLIENT_CONTROLS, DESKTOP_CONTROLS, INBOX_CONTROLS, WECHAT_READ, SCHEDULE_ACTIONS
-from ..domain.proactivity import Decision, decision_instruction, mentions_blocked_topic, permitted_turns, proactive_pause_control, repeated_wording, slower_until
+from ..domain.proactivity import Decision, asks_proactive_reason, decision_instruction, mentions_blocked_topic, permitted_turns, proactive_pause_control, repeated_wording, slower_until
 from ..domain.questions import QUESTION_GUIDE
 from ..domain.session import ImageAttachment
 from ..domain.work_events import review_observations
@@ -205,6 +205,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 history = permitted_turns(history, blocked['topics'], lookups=lookups)
         opportunity = records.claimed_opportunity(generation) if source == 'proactive' else None
         instruction = decision_instruction(opportunity) if opportunity else '请自然地回复用户最后一条消息。'
+        preceding = history[-2] if len(history) > 1 else None
         visible_history = visibility.history(history)
         if source == 'reply' and history and (not visible_history or visible_history[-1] != history[-1]):
             raise StateConflict('这条消息的记忆来源已失效，请重新提出要求。')
@@ -256,6 +257,9 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                                           session_id=session_id)
             return message_id
         if proactive_session and source == 'reply':
+            adjacent = len(history) > 1 and history[-2] == preceding and preceding['source'] == 'proactive'
+            if asks_proactive_reason(previous['content'], adjacent=adjacent):
+                return records.complete(generation, '', proactive_session=True, explain_before=previous['id'])
             pause_action = proactive_pause_control(previous['content'])
             if pause_action == 'pause':
                 return records.complete(
