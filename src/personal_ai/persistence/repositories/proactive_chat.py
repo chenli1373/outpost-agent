@@ -1130,10 +1130,11 @@ class ProactiveChatRecords(WorkContext):
                     return None
                 if self._quiet(db, now) or not self._ready(row, now, count):
                     return None
-                if has_runnable_work:
-                    db.execute('UPDATE proactive_chat_state SET next_due_at=?,updated_at=? WHERE id=1',
-                               (self._due(now, row=row, consumed=sent + int(source == 'proactive')), now.isoformat()))
             if has_runnable_work:
+                # Worker/工作流忙时只拒绝本轮占用，不把未发送的主动额度当作
+                # 已消费，也不把 next_due_at 推到下一个发送槽。Worker 结束后
+                # scheduler 的 wake 会重新评估当前机会，避免后台工作把 Companion
+                # 静默推迟数小时或在长任务期间无限重排。
                 return None
             companion = proactive_session or source == 'proactive'
             target_session = main_session = None
