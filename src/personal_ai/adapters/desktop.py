@@ -64,6 +64,7 @@ class DesktopNotifications:
         if self.available:
             job = self._queue(self._send(task_id, '主动聊天有一条未读消息', 'proactive-chat-open'))
             self.proactive_jobs.add(job)
+            return job
 
     def withdraw_proactive(self):
         for job in tuple(self.proactive_jobs):

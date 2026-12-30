@@ -873,9 +873,34 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         records.fail(generation, reason, release_unstarted=True)
         raise
     # 保存完成才投递；失败不重新生成，完整正文仍可从固定会话查询。
-    if notify is not None:
-        try:
-            notify(message_id)
-        except Exception as error:
-            logger.warning('主动消息已保存，通知未送达：%s', type(error).__name__)
+    if source == 'proactive':
+        _deliver_notice(records, generation, message_id, notify)
     return message_id
+
+
+def _deliver_notice(records, generation, message_id, notify):
+    """通知独立收口，不等待用户关闭横幅，也不根据系统接收结果推断已读。"""
+    def record(outcome):
+        try:
+            records.record_desktop_notice(generation, message_id, outcome)
+        except Exception as error:
+            logger.warning('主动消息已保存，通知状态未核实：%s', type(error).__name__)
+
+    def completed(job):
+        if job.cancelled():
+            record('withdrawn')
+        elif job.exception() is not None:
+            record('failed')
+        else:
+            result = job.result()
+            record('suppressed' if result is None else 'submitted' if result else 'failed')
+
+    try:
+        delivery = notify(message_id) if notify else 'unavailable'
+        if isinstance(delivery, asyncio.Future):
+            delivery.add_done_callback(completed)
+        elif delivery in ('suppressed', 'unavailable'):
+            record(delivery)
+    except Exception as error:
+        logger.warning('主动消息已保存，通知未送达：%s', type(error).__name__)
+        record('failed')

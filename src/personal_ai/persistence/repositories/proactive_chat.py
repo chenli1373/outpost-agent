@@ -214,6 +214,9 @@ class ProactiveChatRecords(WorkContext):
             opportunities.install(db)
             if upgrade:
                 opportunities.upgrade_decisions(db)
+                if 'desktop_notice' not in {r[1] for r in db.execute('PRAGMA table_info(main_conversation_generations)')}:
+                    db.execute("""ALTER TABLE main_conversation_generations ADD COLUMN desktop_notice TEXT
+                        CHECK(desktop_notice IN ('unknown','unavailable','suppressed','submitted','failed','withdrawn'))""")
             companion_dreams.install(db)
             chat_schema.finish_upgrade(db, upgrade)
             # 该表是独立的幂等业务迁移；不能只依赖旧 schema 指纹，
@@ -1619,7 +1622,9 @@ class ProactiveChatRecords(WorkContext):
                     db.execute('INSERT INTO main_work_drafts VALUES (?,?,?,?)', (message_id, base['root'], draft_base, latest + 1))
                 elif new_draft:
                     db.execute('INSERT INTO main_work_drafts VALUES (?,?,NULL,1)', (message_id, message_id))
-            db.execute("UPDATE main_conversation_generations SET status='completed',message_id=? WHERE id=?", (message_id, generation))
+            # 提交正文时还不知道系统通知结果。中途退出保留未知，不重播；旧记录和前台对话留空。
+            db.execute("""UPDATE main_conversation_generations SET status='completed',message_id=?,
+                desktop_notice=CASE WHEN source='proactive' THEN 'unknown' END WHERE id=?""", (message_id, generation))
             proactive = row['source'] == 'proactive'
             same_day = state['daily_date'] == completed_at.date().isoformat()
             generated = state['generated_count'] if same_day else 0
@@ -1638,6 +1643,12 @@ class ProactiveChatRecords(WorkContext):
                     updated_at=? WHERE id=1''', (completed_at.date().isoformat(), generated, sent + 1,
                                                sleep_sent, next_due, 1, 1, 1, now))
             return message_id
+
+    def record_desktop_notice(self, generation, message, outcome):
+        with self.store.session() as db:
+            db.execute("""UPDATE main_conversation_generations SET desktop_notice=?
+                WHERE id=? AND message_id=? AND source='proactive' AND status='completed' AND desktop_notice='unknown'""",
+                       (outcome, generation, message))
 
     def fail(self, generation, reason, *, release_unstarted=False, db=None):
         status = 'interrupted' if reason == 'interrupted' else 'failed'

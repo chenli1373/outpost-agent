@@ -186,7 +186,7 @@ def backup_dispatch_upgrade(path, *, upgrade_runtime=True):
             table in tables and not columns.issubset(row[1] for row in original.execute(f'PRAGMA table_info({table})'))
             for table, columns in required_columns.items())
         chat_upgrade = 'main_conversation_generations' in tables and not {
-            'main_session_id', 'opportunity_id', 'decision_reason', 'review_at',
+            'main_session_id', 'opportunity_id', 'decision_reason', 'review_at', 'desktop_notice',
         }.issubset(row[1] for row in original.execute('PRAGMA table_info(main_conversation_generations)'))
         if 'proactive_chat_state' in tables:
             chat_upgrade |= not any(row[1] == 'companion_revision' for row in original.execute('PRAGMA table_info(proactive_chat_state)'))

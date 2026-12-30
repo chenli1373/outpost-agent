@@ -6323,12 +6323,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise StateConflict('主会话模型配置已变化，请重新发送')
         def notify_proactive(message_id):
             if main_reply_lock.locked():
-                return  # 仅在陪伴会话保留未读，不打断前台工作。
+                return 'suppressed'  # 仅在陪伴会话保留未读，不打断前台工作。
             if clawbot is not None and clawbot.status == 'connected':
                 clawbot.connector.enqueue_proactive_reminder(message_id)
-            if desktop_notifications is not None and not any(
-                    expires > monotonic() for expires in foreground_chat_clients.values()):
-                desktop_notifications.proactive(proactive.proactive_session()['id'])
+            if desktop_notifications is None or not desktop_notifications.available:
+                return 'unavailable'
+            if any(expires > monotonic() for expires in foreground_chat_clients.values()):
+                return 'suppressed'
+            return desktop_notifications.proactive(proactive.proactive_session()['id'])
 
         # 用户回复和自动 Companion 都是独立的聊天 lane，不与 Worker
         # 争抢执行槽；只有有副作用的工作流沿用 auxiliary。
