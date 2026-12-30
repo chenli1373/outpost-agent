@@ -362,6 +362,10 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
                     reason = _current_blocker(db, row['id'])
                     if not row['blocker'] or reason == 'permission_revoked':
                         row['blocker'] = reason
+                # 任务卡片需要直接给出可读的失败摘要；内部 failure_category 只用于
+                # 控制和诊断，不能要求普通用户打开详情或认识内部错误码。
+                if row.get('blocker'):
+                    row['blocker_text'] = work_failure_message(row['blocker']) or '本轮执行未正常完成，请打开任务详情核对。'
     if rows and intent in {'inspect', 'summarize'}:
         with runtime.store.session() as db:
             for row in rows:
