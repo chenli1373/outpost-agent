@@ -931,6 +931,20 @@ class RuntimeStore:
                     raise StateConflict('工作已变化或有已发出的操作，请核对后继续。')
                 permission = initial_grant
                 self.set_permission(task_id, permission, session_id=previous['id'], event_type='permission_authorized', db=db)
+                # 关闭原始授权请求后再创建新的执行轮次。否则旧的 denied 记录可能在
+                # 前端轮询或恢复过程中继续被解释为“等待首次授权”，而新的执行已经
+                # 在使用已授予的权限。授权决定只作用于这一次重试，不改变其他工具调用。
+                authorized = db.execute("""UPDATE runtime_tool_calls
+                    SET resolution='approved'
+                    WHERE id=(SELECT c.id FROM runtime_tool_calls c
+                        WHERE c.task_id=? AND c.session_id=? AND c.status='denied'
+                          AND c.reason='permission_not_authorized' AND c.resolution IS NULL
+                        ORDER BY c.id DESC LIMIT 1)
+                    RETURNING id,tool""", (task_id, previous['id'])).fetchone()
+                if authorized is not None:
+                    self._event(db, task_id, previous['id'], 'initial_authorization_approved', {
+                        'tool_record_id': authorized['id'], 'tool': authorized['tool'],
+                    })
             if preserve_initial_pause:
                 first_user = next(i for i, row in enumerate(source) if row['role'] == 'user')
                 source = source[:first_user + 1]
