@@ -1548,10 +1548,13 @@ function displayPermission(mode,label) {
 async function readPermissions(open=false) {
   const read=++permissionRead;
   const companion=area==='proactive';
+  const session=current;
+  const sessionId=session?.id ? Number(session.id) : null;
   try {
-    const sessionId = current?.id ? `?session_id=${encodeURIComponent(current.id)}` : '';
-    const data=await desktopRequest(companion?`/proactive-access?session_id=${encodeURIComponent(current.id)}`:permissionPath+sessionId,undefined,AbortSignal.timeout(10000));
-    if (read!==permissionRead) return;
+    if (!sessionId) throw Error('当前会话尚未准备好');
+    const query=`?session_id=${encodeURIComponent(sessionId)}`;
+    const data=await desktopRequest(companion?`/proactive-access${query}`:permissionPath+query,undefined,AbortSignal.timeout(10000));
+    if (read!==permissionRead || current!==session || (area==='proactive')!==companion) return;
     const {mode,label}=companion ? companionPermissionChoice(data) : permissionChoice(data);
     displayPermission(mode,label);
     if (open && !permissionMenu.hidden) showPermissionModes(mode,data);
@@ -1625,19 +1628,23 @@ function showPermissionModes(selected,data) {
 }
 async function savePermission(payload) {
   if (permissionSaving || permissionPicker.hidden || (permissionMenu.hidden && payload.mode!=='ask')) return;
+  const session=current;
+  const sessionId=session?.id ? Number(session.id) : null;
+  const companion=area==='proactive';
+  if (!sessionId) return;
   hidePermissionFeedback();
   permissionSaving=true;permissionPicker.disabled=true;closePermissions();
   ++permissionRead;
   permissionPicker.textContent='核对权限…';
   try {
-    const sessionId = current?.id ? {session_id:Number(current.id)} : {};
-    const companion=area==='proactive';
-    const data=await desktopRequest(companion?'/proactive-access':permissionPath, companion?{session_id:Number(current.id),mode:payload.mode}:{...payload,...sessionId},AbortSignal.timeout(15000));
+    const data=await desktopRequest(companion?'/proactive-access':permissionPath, companion?{session_id:sessionId,mode:payload.mode}:{...payload,session_id:sessionId},AbortSignal.timeout(15000));
+    if (current!==session || (area==='proactive')!==companion) return;
     const {mode,label}=companion ? companionPermissionChoice(data) : permissionChoice(data);
     if (mode!==payload.mode) throw Error('权限设置已变化，请重新核对。');
     displayPermission(mode,label);
     if (!permissionPicker.hidden) showPermissionFeedback(label,!companion && mode!=='ask');
   } catch (error) {
+    if (current!==session || (area==='proactive')!==companion) return;
     if (!permissionPicker.hidden) $('#notice').textContent=error.message || '切换未确认，请核对权限。';
     if (!permissionPicker.hidden) readPermissions();
   } finally {
