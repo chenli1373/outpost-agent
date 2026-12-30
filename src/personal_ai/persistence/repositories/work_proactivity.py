@@ -105,6 +105,20 @@ def _failure_streak(db, task_id):
                  if row['status'] not in failure_statuses), len(rows))
 
 
+def _current_delivery_conflict(db, task_id):
+    """Return whether the latest delivery attempt is still a conflict.
+
+    An old conflict is historical evidence only. A later successful or
+    superseding delivery closes the observation and must stop reminders.
+    """
+    row = db.execute("""
+        SELECT status FROM runtime_delivery_attempts
+        WHERE task_id=?
+        ORDER BY id DESC LIMIT 1
+    """, (task_id,)).fetchone()
+    return bool(row and row['status'] == 'conflict')
+
+
 def install(db):
     """Install durable user controls for evidence-backed observations.
 
@@ -259,9 +273,7 @@ def evaluate(db, rows, *, limit=24, now=None):
     for row in visible:
         if row['id'] in handled:
             continue
-        conflict = db.execute("""SELECT 1 FROM runtime_delivery_attempts
-            WHERE task_id=? AND status='conflict' LIMIT 1""", (row['id'],)).fetchone()
-        if conflict:
+        if _current_delivery_conflict(db, row['id']):
             suggestions.append(_suggestion('conflict', [row], reason='已记录文件或成果交付冲突，继续执行前应先核对保留版本。',
                                            label='成果冲突', priority='high', evidence={'task_id': row['id']}))
             handled.add(row['id'])
