@@ -567,7 +567,7 @@ function createWorkBoard(host,tab) {
     if(focus)(open?options.get(state.filter):trigger).focus({preventScroll:true});
     if(open)options.get(state.filter).scrollIntoView({block:'nearest'});
   }
-  for(const keys of [['概览','全部'],['进行中','排队中','等你处理','异常','已结束','已收起'],['有文件','有回复']]) {
+  for(const keys of [['概览'],['进行中','排队中','等你处理','已完成','异常','已暂停','已取消'],['有文件','有回复','已收起']]) {
     const group=element(scope,'div','','scope-group');group.setAttribute('role','group');
     for(const key of keys){
       const option=button(group,key,()=>{select(key);toggleScope(false);},'scope-item');
@@ -588,8 +588,7 @@ function createWorkBoard(host,tab) {
     const next={Home:0,End:last,ArrowDown:(i+1)%items.length,ArrowUp:(i+last)%items.length};
     items[next[e.key]].focus();
   };
-  const attention=button(caption,'',()=>select('等你处理'),'result-link');
-  const back=button(caption,'返回概览',()=>select('概览'),'result-link');
+  const back=button(caption,'返回',()=>select('概览'),'result-link');
   const notices=button(caption,'',()=>openWorkTab('通知'),'quiet-button task-notices');
   navIcon(notices,'M5 10a7 7 0 0 1 14 0v5l2 3H3l2-3zM10 21h4');
   const noticeLabel=element(notices,'strong');
@@ -606,7 +605,7 @@ function createWorkBoard(host,tab) {
     (open?filter:search).focus();
   }
   const bulk=element(host,'button','','result-link');
-  const list=element(host,'div','','board-content');
+  const list=element(host,'div','','board-content task-timeline');
   list.tabIndex=0;list.setAttribute('role','region');list.setAttribute('aria-label','任务列表');
   const footer=element(host,'footer','','board-footer');
   boardUtilities(footer);
@@ -617,18 +616,21 @@ function createWorkBoard(host,tab) {
     noticeLabel.textContent=unread?`通知 ${unread}`:'通知';
     notices.classList.toggle('has-unread',unread>0);
     const selected=list.querySelector(':focus')?.dataset.boardKey;
+    const expanded=list.querySelector('.task-more[open] summary')?.dataset.boardKey;
     list.replaceChildren();
     const inbox=inboxGroups.includes(state.filter);
-    for(const [key,option] of options)option.setAttribute('aria-checked',String(state.filter===key));
+    const choices=state.query?[]:current.messages.filter(taskChoice);
+    list.choiceIds=choices.map(m=>m.id).join(',');
+    const waiting=visibleBoardRows(records,'等你处理',state.query).length+choices.length;
+    for(const [key,option] of options){
+      option.setAttribute('aria-checked',String(state.filter===key));
+      const title=key==='概览'?'全部任务':key;
+      if(state.filter===key)selectedScope.textContent=title;
+      option.textContent=title;
+      if(key!=='概览')element(option,'span',String(key==='等你处理'?waiting:visibleBoardRows(records,key,state.query).length));
+    }
     back.hidden=state.filter==='概览';
-    const counts=new Map(inboxGroups.map(key=>[key,visibleBoardRows(records,key,state.query).length]));
-    for(const [key,n] of counts)options.get(key).textContent=`${key} (${n})`;
-    selectedScope.textContent=options.get(state.filter).textContent;
     trigger.setAttribute('aria-label',`任务与成果筛选：${selectedScope.textContent}`);
-    const waiting=counts.get('等你处理'),errors=counts.get('异常');
-    attention.hidden=!back.hidden||!(waiting||errors);
-    attention.textContent=waiting?`${waiting} 件等你处理`:`${errors} 件异常`;
-    attention.onclick=()=>select(waiting?'等你处理':'异常');
     const rows=visibleBoardRows(records,state.filter,state.query);
     const restore=state.filter==='已收起';
     bulk.hidden=!inbox||!rows.length;
@@ -636,70 +638,44 @@ function createWorkBoard(host,tab) {
     bulk.onclick=()=>tuck(rows,!restore);
     if(inbox&&rows.length)element(list,'p',restore?'恢复后会回到待处理或异常。':'收起仅隐藏提醒，不会批准或取消任务。','task-hint');
     const overview=state.filter==='概览'&&!state.query;
-    const live=overview?rows.filter(row=>row.group!=='已结束'):[];
-    const showSummary=overview&&Boolean(rows.length||waiting||errors);
-    if(showSummary) {
-      const hero=element(list,'section','','work-overview-card');
-      const copy=element(hero,'div','','work-overview-copy');
-      element(copy,'span','工作总览','memory-kicker');
-      element(copy,'strong',live.length?'工作正在推进':'当前没有运行中的任务');
-      for(const line of boardSummary(records,waiting,errors))element(copy,'small',line);
-      const count=element(hero,'div','','work-overview-count');
-      element(count,'strong',String(live.length));
-      element(count,'small','进行中');
+    const live=[],history=[];
+    for(const row of rows){
+      const running=overview&&['进行中','排队中'].includes(row.group);
+      (running?live:history).push(row);
     }
-    const visibleSuggestions=overview?boardSuggestions(records,workStore.suggestions||[]):[];
-    if(visibleSuggestions.length) {
-      const section=boardSection(list,'工作观察',visibleSuggestions.length,'attention');
-      const control=async(suggestion,action)=>{
-        try {
-          await workStore.request('/runtime/work-observations/control',{
-            suggestion_id:suggestion.id,revision:suggestion.revision,action,
-            ...(action==='snooze'?{snooze_minutes:60}:{}),
-          },workStore.controller.signal);
-          $('#notice').textContent=action==='snooze'?'已稍后提醒这项工作观察。':'已暂时忽略这项工作观察；任务本身未被取消。';
-          await workStore.refresh();
-        } catch { $('#notice').textContent='工作观察暂时无法更新，请稍后重试。'; }
-      };
-      for(const suggestion of visibleSuggestions) {
-        const task=workStore.tasks.get(Number(suggestion.task_ids?.[0]));
-        const card=element(section,'article','','work-observation-card');
-        card.dataset.boardKey=`suggestion-${suggestion.id}`;
-        card.tabIndex=0;card.setAttribute('role','button');
-        const open=()=>task&&workDetail(task,'overview');
-        card.onclick=event=>{if(!event.target.closest('button'))open();};
-        card.onkeydown=event=>{if((event.key==='Enter'||event.key===' ')&&!event.target.closest('button')){event.preventDefault();open();}};
-        element(card,'span',suggestion.label||'工作建议','work-observation-label');
-        const copy=element(card,'span','','work-observation-copy');
-        const related=(suggestion.task_ids||[]).map(id=>workStore.tasks.get(Number(id))).filter(row=>row&&!row.restricted);
-        if(related.length<2)element(copy,'strong',suggestion.titles?.[0]||'查看相关任务');
-        // 工作观察是任务失败的另一条可见入口。优先使用任务本身的
-        // 可读失败原因，不能让观察摘要把它降级成笼统的“需要核对”。
-        const observation=task ? workActivity(task) : null;
-        element(copy,'small',task?.question_title||observation?.reason||suggestion.reason||'有一项工作状态需要核对。');
-        if(related.length>1){
-          const sources=element(copy,'span','','observation-sources');
-          for(const row of related)button(sources,row.title||'查看相关任务',()=>workDetail(row,'overview'),'work-observation-link');
-        }
-        const actions=element(card,'span','','work-observation-actions');
-        button(actions,'稍后',event=>{event.stopPropagation();control(suggestion,'snooze');},'work-observation-action');
-        button(actions,'忽略',event=>{event.stopPropagation();control(suggestion,'dismiss');},'work-observation-action');
+    const observations=boardSuggestions(records,workStore.suggestions||[]);
+    const render=(section,row,time)=>boardTask(section,row,tuck,time,
+      observations.filter(item=>item.task_ids?.some(id=>Number(id)===row.task.id)));
+    if(live.length){
+      const section=boardSection(list,'正在进行',live.length,'active');
+      for(const row of live)render(section,row);
+    }
+    if(overview&&waiting){
+      const pending=button(list,'',()=>select('等你处理'),'board-pending');
+      navIcon(pending,boardIcons['排队中']);
+      element(pending,'strong','等你处理');element(pending,'span',String(waiting));
+    }
+    const choosing=state.filter==='等你处理'&&choices.length;
+    if(choosing){
+      const section=boardSection(list,'待选择任务',null,'attention');
+      for(const message of choices){
+        const names=message.blocks[0].items.map(item=>item.title).join(' / ');
+        button(section,names,()=>openTaskChoice(message),'work-option pending-choice');
       }
     }
-    if(live.length) {
-      const section=boardSection(list,'正在处理',live.length,'active');
-      for(const row of live)boardTask(section,row,tuck);
-    }
-    const history=live.length?rows.filter(row=>row.group==='已结束'):rows;
     for(const [day,items] of datedGroups(history.slice(0,state.limit),row=>row.task.updated_at)) {
       const section=boardSection(list,day,null,'queued');
-      for(const {item,time} of items)boardTask(section,item,tuck,time);
+      for(const {item,time} of items)render(section,item,time);
     }
-    if(!rows.length&&!showSummary&&!visibleSuggestions.length) {
-      const empty=counts.get('已收起')?'可在「已收起」查看之前的提醒。':'暂无任务。';
+    if(!rows.length&&!choosing&&!(overview&&waiting)) {
+      const empty=records.some(row=>row.tucked)?'可在「已收起」查看之前的提醒。':'暂无任务。';
       element(list,'p',overview?empty:inbox&&!state.query?'这里暂时没有任务。':'没有匹配的任务。');
     }
     boardMore(list,state,history.length,draw);
+    if(expanded){
+      const toggle=list.querySelector(`[data-board-key="${expanded}"]`);
+      if(toggle)toggle.parentElement.open=true;
+    }
     if(state.selected)list.querySelector(`[data-board-key="${state.selected}"]`)?.setAttribute('aria-current','true');
     if(selected)list.querySelector(`[data-board-key="${selected}"]`)?.focus({preventScroll:true});
     list.scrollTop=state.scroll;
@@ -718,6 +694,9 @@ function createWorkBoard(host,tab) {
     if(item){state.selected=item.dataset.boardKey;state.scroll=list.scrollTop;}
   },true);
   list.onscroll=()=>{if(list.isConnected&&host.board)state.scroll=list.scrollTop;};
+  list.syncChoices=()=>{
+    if(!state.query&&list.choiceIds!==current.messages.filter(taskChoice).map(m=>m.id).join(','))draw();
+  };
   return rows=>{records=boardRows(rows,current.id);draw();};
 }
 function boardMore(host,state,total,draw) {
@@ -737,43 +716,97 @@ const boardIcons={
   '异常':'M22 12a10 10 0 1 1-20 0 10 10 0 1 1 20 0M12 7v6m0 3v.2',
   other:'M4 5h16v14H4zM8 10h8m-8 4h5'
 };
-function boardTask(host,row,tuck,time) {
-  const {task,activity,group,artifacts,canTuck,tucked}=row;
-  const entry=element(host,'div','','task-entry');
-  const done=task.status==='completed'&&!canTuck;
-  const reply=done&&artifacts.length===1&&artifacts[0].kind==='runtime_response'&&artifacts[0].revision===task.desired_revision?artifacts[0]:null;
-  const hasInitialAuthorization=task.initial_authorization&&task.status==='blocked';
-  const needsInput=task.status==='blocked'&&(task.block_reason||task.attempts?.at(-1)?.reason)==='user_input_required';
-  const details=()=>workDetail(task,hasInitialAuthorization?'approval':'overview');
-  const open=button(entry,'',details,'work-option board-row');
-  const tone={'等你处理':'warn','异常':'error','进行中':'active','排队中':'queued'}[group];
-  const label=tucked?'已收起':activity.label||states[task.status]||'待核对';
-  const icon=navIcon(open,done?boardIcons.completed:boardIcons[group]||boardIcons.other);
-  icon.dataset.tone=done?'ok':tone||'quiet';
-  open.dataset.boardKey=`task-${task.id}`;open.title=task.title;
-  if(done)open.setAttribute('aria-label',`${task.title}，已完成，查看详情`);
-  const body=element(open,'span','','task-copy');
-  element(body,'strong',task.title);
-  const step=group==='进行中'&&task.steps?.find(s=>s.status==='running');
-  const detail=task.question_title||activity.reason||step?.title;
-  if(!done)element(body,'span',[label,detail].filter(Boolean).join(' · '),'task-status').dataset.tone=tone||'queued';
-  const meta=element(body,'span','','task-info');
-  if(task.source_session_id&&task.source_session_id!==current.id)
-    element(meta,'span','来自其他会话','task-origin');
-  const stamp=element(meta,'time',time??workClock(task));stamp.title=shortTime(task.updated_at);
-  if(time==null&&task.timing)stamp.dataset.workClock=task.id;
-  if(done&&time&&Number.isFinite(task.timing?.elapsed_seconds))element(meta,'span',`用时 ${workDuration(task.timing.elapsed_seconds)}`);
-  if(done&&task.result_revision>1)element(meta,'span',`第 ${task.result_revision} 版`);
-  if(task.partial_files?.length)element(meta,'span',`已保留 ${task.partial_files.length} 份文件`);
-  if(reply)return;
-  const line=element(entry,'div','','task-links');
-  for(const asset of artifacts)boardAsset(line,task,asset);
-  if(canTuck) {
-    button(line,hasInitialAuthorization?'核对授权':group==='异常'?'查看原因':'查看详情',open.onclick,'result-link');
-    const action=button(line,tucked?'恢复显示':'收起',()=>tuck([row],!tucked),'result-link task-tuck');
-    action.title=tucked?'在最近任务中显示':'从最近任务中收起，不取消工作。有新进展时重新显示。';
-    action.setAttribute('aria-label',`${action.textContent}：${task.title}`);
+async function controlObservation(item,action){
+  const epoch=workStore.epoch;
+  try {
+    await workStore.request('/runtime/work-observations/control',{
+      suggestion_id:item.id,revision:item.revision,action,
+      ...(action==='snooze'?{snooze_minutes:60}:{}),
+    },workStore.controller.signal);
+    if(epoch!==workStore.epoch)return;
+    $('#notice').textContent=action==='snooze'?'将在一小时后提醒。':'已忽略提醒，未取消任务。';
+    await workStore.refresh();
+  } catch {if(epoch===workStore.epoch)$('#notice').textContent='提醒暂时无法更新，请稍后重试。';}
+}
+function boardActions(entry,row,tuck,observations,details){
+  const {task,canTuck,tucked}=row;
+  const more=element(entry,'details','','task-more');
+  const toggle=element(more,'summary','…');
+  toggle.setAttribute('aria-label',`${task.title}，更多操作`);
+  toggle.dataset.boardKey=`more-${task.id}`;
+  const actions=element(more,'div','','task-actions');
+  const add=(name,action)=>button(actions,name,()=>{more.open=false;action();},'quiet-button');
+  add('查看详情',details);
+  if(task.can_edit_requirements)add(task.block_reason==='user_input_required'?'回答问题':'补充要求',()=>requirementEditor(task));
+  if(['failed','interrupted'].includes(task.status)&&task.source_session_id===current.id){
+    add('重新执行',async()=>{
+      const epoch=workStore.epoch;
+      try{
+        const data=await readActivity('/'+task.id);
+        if(epoch!==workStore.epoch||!entry.isConnected)return;
+        if(data.status===task.status&&data.actions?.includes('retry'))await lifecycle(task,'retry');
+        else details();
+      }catch{if(epoch===workStore.epoch)$('#notice').textContent='无法核对任务状态，请稍后再试。';}
+      finally{if(epoch===workStore.epoch)workStore.refresh();}
+    });
   }
+  if(canTuck)add(tucked?'恢复显示':'收起任务',()=>tuck([row],!tucked));
+  for(const item of observations){
+    const related=item.task_ids.map(id=>workStore.tasks.get(Number(id))).filter(t=>t&&!t.restricted&&t.id!==task.id);
+    if(related.length||observations.length>1||!row.activity.reason)element(actions,'small',[item.label,item.reason].filter(Boolean).join(' · '));
+    for(const other of related)add(`关联任务：${other.title}`,()=>workDetail(other));
+    add('一小时后提醒',()=>controlObservation(item,'snooze'));
+    add('忽略提醒',()=>controlObservation(item,'dismiss'));
+  }
+  more.onkeydown=e=>{if(e.key==='Escape'&&more.open){e.stopPropagation();more.open=false;toggle.focus();}};
+  more.onfocusout=e=>{if(e.relatedTarget&&!more.contains(e.relatedTarget))more.open=false;};
+  more.ontoggle=()=>{
+    if(!more.open||!more.isConnected)return;
+    const list=entry.closest('.board-content');
+    for(const other of list.querySelectorAll('.task-more[open]'))if(other!==more)other.open=false;
+    if(more.contains(document.activeElement))more.scrollIntoView({block:'nearest'});
+  };
+}
+function boardTask(host,row,tuck,time,observations){
+  const {task,activity,group,artifacts,tucked}=row;
+  const done=task.status==='completed',live=['进行中','排队中'].includes(group);
+  const label=activity.label||states[task.status]||'待核对';
+  const details=()=>workDetail(task,task.initial_authorization?'approval':'overview');
+  const entry=element(host,'div','','task-entry');
+  const open=button(entry,'',details,'board-row');
+  open.dataset.boardKey=`task-${task.id}`;
+  open.title=[task.title,task.source_session_id&&task.source_session_id!==current.id?'来自其他会话':''].filter(Boolean).join(' · ');
+  open.setAttribute('aria-label',`${open.title}，${label}，查看详情`);
+  const icon=navIcon(open,done?boardIcons.completed:boardIcons[group]||boardIcons.other);
+  icon.dataset.tone=done?'ok':({'等你处理':'warn','异常':'error','进行中':'active'})[group]||'quiet';
+  element(open,'strong',task.title);
+  const stamp=element(open,'time',live?workClock(task,true)||label:time);stamp.title=shortTime(task.updated_at);
+  if(live&&task.timing)stamp.dataset.workClock=task.id;
+  const line=element(entry,'div','','task-result');
+  const {files,replies}=splitDeliveries({...task,artifacts});
+  if(done&&files.length){
+    const first=files[0];
+    const file=button(line,'',()=>workArtifact(task,first),'task-file');
+    navIcon(file,'M6 2h8l5 5v15H6zM14 2v6h5M9 12h7M9 16h5');
+    element(file,'span',first.name||'查看文件');file.title=first.name||'查看文件';
+    file.dataset.boardKey=`asset-${first.id}`;
+    if(files.length>1)button(line,`另有 ${files.length-1} 份`,details,'result-link');
+  }else if(done){
+    const reply=replies[0];
+    button(line,reply?'查看回复':'查看交付记录',reply?()=>workArtifact(task,reply):details,'result-link');
+  }else{
+    const active=live&&task.recent_tools?.findLast(t=>t.status==='dispatched');
+    const step=live&&task.steps?.find(s=>s.status==='running');
+    const reason=task.question_title||activity.reason||step?.title||task.failure_reason_text||observations[0]?.reason;
+    const text=active?`正在${toolLabel(active.tool)}`:[tucked?'已收起':label,reason?.split(/[。\n]/)[0]].filter(Boolean).join(' · ');
+    const info=button(line,text,details,'task-note');info.title=reason||text;
+    if(group==='等你处理'&&task.source_session_id&&task.source_session_id!==current.id)
+      button(line,'回来源会话',()=>{if(!busyFor('daily'))switchMainSession(task.source_session_id);},'result-link');
+    else if(task.initial_authorization)button(line,'核对授权',details,'result-link');
+    else if(group==='等你处理'&&task.status==='running')button(line,'查看待办',()=>show('待我处理'),'result-link');
+    else if(task.block_reason==='user_input_required'&&task.can_edit_requirements)button(line,'回答',()=>requirementEditor(task),'result-link');
+  }
+  boardActions(entry,row,tuck,observations,details);
 }
 function boardAsset(entry,task,asset) {
   const labels={runtime_response:'查看回复',runtime_script_bundle:'脚本压缩包',runtime_edit_snapshot:'修改快照'};
@@ -786,9 +819,6 @@ function boardAsset(entry,task,asset) {
   element(open,'small',`${version} ↗`);
 }
 function boardUtilities(host) {
-  const actions=element(host,'div','','button-row');
-  const summary=element(host,'div','','board-footer-summary');
-  element(summary,'span','任务详情、执行过程和产物会在对应任务卡片中展开。');
   const sandbox=element(host,'details');const heading=element(sandbox,'summary','运行环境');
   const badge=element(heading,'span','','environment-header-status');
   element(badge,'span','核对中');
@@ -814,6 +844,10 @@ function workPage(title,back=null) {
 function initialDecision(host,task) {
   const binding=task.initial_authorization&&task.status==='blocked'?task.initial_authorization:null;
   if(!binding)return;
+  if(task.source_session_id&&current.id!==task.source_session_id){
+    button(host,'回来源会话核对授权',()=>{if(!busyFor('daily'))switchMainSession(task.source_session_id);},'result-link');
+    return;
+  }
   const box=element(host,'section','','work-decision');
   const reading=binding.tool==='read';
   const writing=['write','edit'].includes(binding.tool);
