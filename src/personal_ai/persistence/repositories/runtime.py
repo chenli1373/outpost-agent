@@ -16,6 +16,7 @@ from ...artifacts.delivery_validation import content_issue
 from ...domain.delivery import DeliveryCheck, output_slots
 from ...domain.session import ImageAttachment, Message
 from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS, is_completed_read_error
+from .work_outcome import target_reference
 from . import edit_checkpoint, work_handoff, work_plan
 from .deliveries import archive_states
 from .project_watch import current_plan, finish_watch, settings as watch_settings, update_block
@@ -2328,6 +2329,7 @@ class RuntimeStore:
             self._event(db, task_id, session_id, 'tool_proposed', {
                 'record': record_id, 'call_id': call.id, 'tool': call.name,
                 'model_call_id': model_call_id, 'argument_keys': sorted(arguments),
+                **target_reference(db, task_id, session_id, model_call_id, call.name, arguments.get('path')),
             }, created_at=now)
             if status in ('dispatched', 'denied'):
                 self._approval_event(db, task_id, session_id, record_id, call.name, status, reason, now)

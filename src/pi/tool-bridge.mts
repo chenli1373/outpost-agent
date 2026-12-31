@@ -386,7 +386,7 @@ export default function (pi: ExtensionAPI) {
           directory_not_requested: '本项未指明该目录，不可浏览。新建文件直接使用 write；若缺必要材料请询问用户。',
           outside_project_view_scope: '此位置不支持目录浏览或检索。不要切换目录探测，新建文件无需先读目录。',
           read_requires_absolute_path: '读取需要绝对路径。请根据获准材料的根目录补全路径后再尝试。',
-          read_path_not_found: '指定位置没有这个文件。仅在用户允许查找时，依据已授权项目目录条目核对，不能猜测路径。使用替代材料时注明实际来源；未找到原件不能证明改名、移动、删除或两份材料等同。',
+          read_path_not_found: '指定位置没有这个文件。只在用户允许查找且尚未核对目录时核对一次。若目录已查过且没有新的确切位置，不换目录、不重复搜索。缺少必需原件时，按提问协议只问文件位置或请用户提供原件，不列内部路径。使用替代材料时注明实际来源；未找到原件不能证明改名、移动、删除或两份材料等同。',
           read_target_is_directory: '目标是目录，read 只能读取文件。请使用目录条目里的文件名，没有合适的文件名就直接问用户。',
           read_target_not_regular_file: '目标不是普通文件，read 不支持读取此类对象。',
           read_path_unresolvable: '无法解析或检查读取路径。请核对路径及文件系统状态，不要重复提交相同路径。',

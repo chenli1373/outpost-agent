@@ -17,6 +17,8 @@ from ..domain.work_versions import DRAFT_GUIDE
 from .execution_slots import ExecutionSlots, requires_exclusive_turn
 from .desktop_documents import DesktopDocuments
 from .project_work import ProjectWork
+from .response_policy import WORK_REPLY
+from ..persistence.repositories.work_outcome import failure_detail
 from .conversation_hardening import ConversationLedger, ExecutionAdmission
 from .calendar_tasks import ScheduledNetworkGateway
 from ..adapters.pi.model import PiModelAdapter
@@ -323,7 +325,7 @@ class RuntimeService:
                                  '收到中途补充时，以最新要求为准，先核对已经写入的内容。局部变更用 edit 精确替换，保留其余内容。'
                                  'write 用于新建文件，覆盖已有文件须确认。用户明确要求另写或另存时才创建另一份。工作目录之外的写入仍须按现有范围审批。'
                                  + DRAFT_GUIDE + '写入前核对文件数量、命名、格式、关键数字与原材料是否一致。'
-                                 '只报告真正写入成功的文件名，保存位置由系统展示，不列内部工作路径。未完成项明确说明。'
+                                 '需要提及文件时只报告真正写入成功的文件名，保存位置由系统展示，不列内部工作路径。未完成项明确说明。'
                                  '若限定回复内容则不附带其他信息。')
                 dispatch = (f'你正在执行 Outpost 已受理的任务 #{task_id}。用户原文中的派发、新建或后台运行要求已由总会话落实，'
                             '不是需要你再次执行的步骤。直接完成其中的业务要求；工具权限仅约束具体业务操作，'
@@ -340,7 +342,7 @@ class RuntimeService:
                 if delegated and batch_item:
                     dispatch += ('本任务是批量委托中已拆分的一项。原文中的总数量和分工描述针对整批，'
                                  '只执行分给你的这一项，遵守共同要求。其余项已单独分派，不要追问或代做。')
-                contents = tuple(content for content in (persona_prompt, instructions, preference_prompt, location, dispatch) if content)
+                contents = tuple(content for content in (persona_prompt, instructions, preference_prompt, location, dispatch, WORK_REPLY if delegated else '') if content)
                 return contents, user
 
             def fits(contents, user):
@@ -2451,17 +2453,12 @@ class RuntimeService:
     def call_trace(self, task_id, *, attempt_id=None):
         return self.runtime.call_trace(task_id, attempt_id=attempt_id)
 
-    def _failure_notice_text(self, reason):
-        detail = work_failure_message(reason) or f'执行失败（{reason}）。'
-        return (f'任务未完成。\n\n失败原因：{detail}\n\n'
-                '本轮执行记录和已有产物已保留；如需继续，请先核对失败原因后再决定是否重试。')
-
     def _record_failure_message(self, task_id, session_id, reason):
         if not reason:
             return
         try:
             self.runtime.append_failure_notice(
-                task_id, session_id, self._failure_notice_text(reason), reason=reason)
+                task_id, session_id, work_failure_message(reason) or '这次没能完成，暂时无法确定原因。', reason=reason)
         except Exception:
             # 诊断消息不能替换原始任务失败；事件和状态仍由主收口流程保存。
             return
@@ -3335,8 +3332,13 @@ class RuntimeService:
             task['block_reason'] = task['attempts'][-1]['reason']
             task['failure_reason_text'] = (
                 work_failure_message(task['block_reason'])
-                or '本轮执行未正常完成，请核对执行记录后再决定是否重试。'
+                or '这次没能完成，暂时无法确定原因。'
             )
+            if permission['state'] in {'declared', 'authorized'}:
+                with self.runtime.store.session() as db:
+                    fallback = task['failure_reason_text']
+                    task['failure_reason_text'] = failure_detail(
+                        db, task_id, task['status'], task['block_reason'], fallback=fallback) or fallback
             if task['status'] == 'blocked' and task['block_reason'] == 'user_input_required':
                 if question := self.runtime.pending_work_question(task_id):
                     task['pending_question'] = question

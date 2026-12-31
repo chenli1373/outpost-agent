@@ -2,6 +2,7 @@
 import json
 
 from ..database import StateConflict
+from .work_outcome import failure_detail
 from .work_presentation import WORK_TITLE_SQL
 
 
@@ -62,10 +63,11 @@ def attach_failures(db, rows, describe):
     notices = {row['id']: row for row in rows if row['source'] == 'work_notice'}
     if not notices:
         return
-    query = """SELECT n.message, n.task, json_extract(e.detail,'$.status'), json_extract(e.detail,'$.reason')
+    query = """SELECT n.message, n.task, n.outcome, json_extract(e.detail,'$.status'), json_extract(e.detail,'$.reason')
         """ + _VISIBLE + _DETAILS + _FILTER + ' AND ' + _ACCESS + ' AND n.message IN (SELECT value FROM json_each(?))'
-    for message, task, status, reason in db.execute(query, (json.dumps(list(notices)),)):
+    for message, task, outcome, status, reason in db.execute(query, (json.dumps(list(notices)),)):
         if text := describe(status, reason):
+            text = failure_detail(db, task, status, reason, outcome=outcome, fallback=text) or text
             notices[message]['content'] = f'任务 #{task} 未完成。失败原因：{text}'
 
 

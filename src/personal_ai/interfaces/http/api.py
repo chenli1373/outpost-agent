@@ -56,7 +56,7 @@ from ...application.task_learning import TaskLearning
 from ...application.project_work import ProjectWork
 from ...application.work_rules import project_work_prompt, revision
 from ...application.project_followup import ProjectFollowup
-from ...persistence.repositories import project_watch, work_notices, work_snapshot, work_proactivity
+from ...persistence.repositories import project_watch, work_notices, work_snapshot, work_proactivity, work_outcome
 from ...persistence.repositories.project_watch import claim_notices
 from ...skills.management import SkillManagement
 from ...runtime.contracts import Message
@@ -1117,7 +1117,7 @@ def _notice_failure(status, reason):
         return None
     code = reason if isinstance(reason, str) else status
     return (work_failure_message(code) or work_failure_message(status)
-            or '本次执行未记录具体原因，请查看任务详情中的执行过程。')
+            or '这次没能完成，暂时无法确定原因。')
 
 
 def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *, model_id='test', weekly_inbox=None,
@@ -2188,8 +2188,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         # response, so do not dump a long model answer into the main conversation.
                         clipped = len(raw) > 900
                         summary = raw[:897].rstrip() + '…' if clipped else raw
-                        heading = '完成内容：' if status in {'completed', 'succeeded'} else '部分内容：'
-                        lines += ['', '任务回复（文件交付未核实）：' if unpublished else heading, summary]
+                        lines.append('')
+                        if unpublished:
+                            lines.append('文件交付尚未核实：')
+                        elif status not in {'completed', 'succeeded'}:
+                            lines.append('部分内容：')
+                        lines.append(summary)
                         if clipped:
                             lines.append('完整结果：请打开对应的任务会话查看')
 
@@ -2210,20 +2214,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         lines += ['', '结果：任务已完成，但没有单独的文字或文件产物。']
 
                     if snapshot['question']:
-                        lines += ['', f"回复时请带上任务编号 #{snapshot['task_id']}。", snapshot['question']]
+                        lines += ['', snapshot['question']]
                     elif status not in {'completed', 'succeeded'}:
                         reason = ' '.join(str(event.get('reason') or '执行未正常完成').split())
                         pending = (runtime_store.pending_initial_authorizations(task_id=snapshot['task_id'], db=db)
                                    if reason == 'permission_not_authorized' else [])
-                        delivery = None
-                        if reason == 'file_delivery_missing':
-                            revision = db.execute('SELECT applied_revision FROM runtime_tasks WHERE id=?', (snapshot['task_id'],)).fetchone()[0]
-                            delivery = work_snapshot.delivery_failure(db, snapshot['task_id'], revision)
+                        detail = work_outcome.failure_detail(db, snapshot['task_id'], status, reason,
+                                                              outcome=snapshot['outcome'], fallback=work_failure_message(reason))
                         reason = (initial_authorization_hint(pending[0]['tool']) + '。' if pending else
-                                  delivery or work_failure_message(reason) or '本轮未正常完成，请打开任务核对执行记录。')
-                        lines += ['', '需要注意：', f'- {reason}']
-                        if status in {'failed', 'interrupted', 'context_limit'}:
-                            lines.append('- 原任务和已有产物已保留，可在任务会话中继续处理')
+                                  detail or work_failure_message(reason) or '这次没能完成，暂时无法确定原因。')
+                        lines += ['', reason]
                     return '\n'.join(lines), f'任务 #{snapshot["task_id"]} {label}，原回执已更新。'
 
                 def deliver_work_receipt(event):
@@ -2917,12 +2917,13 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             except (OperationalError, KeyError, TypeError, ValueError):
                 logger.info('工作观察暂不能发送桌面提醒')
 
-        def present_notices(page):
+        def present_notices(db, page):
             # 重试会改变任务当前状态，历史通知只能引用自身的终态事件。
             for item in page['items']:
                 reason = item.pop('outcome_reason', None)
                 if item['accessible'] and (text := _notice_failure(item['status'], reason)):
-                    item['failure_reason_text'] = text
+                    item['failure_reason_text'] = work_outcome.failure_detail(
+                        db, item['task_id'], item['status'], reason, outcome=item['outcome'], fallback=text) or text
             return page
 
         @app.post('/main-conversation/{session_id}/work-snapshot')
@@ -2936,15 +2937,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                                 statuses=request.statuses, query=request.query,
                                                 before_updated_at=request.before_updated_at,
                                                 before_task_id=request.before_task_id, limit=request.limit)
-                present_notices(result['notices'])
+                present_notices(db, result['notices'])
                 # 快照供任务卡片直接展示。保留内部 block_reason 供状态判断，
                 # 同时提供统一的人类可读摘要，避免前端各自维护错误码映射。
                 for item in result['changed']:
                     if item.get('block_reason') and not item.get('failure_reason_text'):
-                        item['failure_reason_text'] = (
-                            work_failure_message(item['block_reason'])
-                            or '本轮执行未正常完成，请打开任务详情核对。'
-                        )
+                        code = item['block_reason']
+                        text = work_failure_message(code) or '这次没能完成，暂时无法确定原因。'
+                        if not item.get('restricted'):
+                            text = work_outcome.failure_detail(db, item['id'], item['status'], code, fallback=text) or text
+                        item['failure_reason_text'] = text
                 return result
 
         @app.get('/runtime/work-notices/preferences')
@@ -2976,7 +2978,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         def work_notice_page(before: int | None = Query(None, gt=0, lt=2**63), limit: int = Query(40, ge=1, le=100)):
             with store.session() as db:
                 db.execute('BEGIN')
-                return present_notices(work_notices.page(db, before=before, limit=limit))
+                return present_notices(db, work_notices.page(db, before=before, limit=limit))
 
         @app.post('/runtime/work-notices/read')
         def mark_work_notices(request: NoticeRead):
@@ -2989,7 +2991,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 else:
                     work_notices.mark(db, request.session_id, request.through,
                                       single=request.action != 'read_through', artifact=request.artifact_id)
-                return present_notices(work_notices.page(db))
+                return present_notices(db, work_notices.page(db))
 
         @app.get('/runtime/work-progress')
         def work_progress(collapsed: bool | None = None):

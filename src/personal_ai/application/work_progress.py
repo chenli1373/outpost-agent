@@ -11,6 +11,7 @@ from .conversation_hardening import ConversationLedger
 from .work_rules import project_directory
 from ..adapters.pi.runner import provider_failure_message
 from ..persistence.database import StateConflict
+from ..persistence.repositories.work_outcome import failure_detail
 from ..persistence.repositories.work_identity import linked_receipts
 from ..persistence.repositories.work_snapshot import revision_artifacts, result_evidence
 
@@ -23,17 +24,17 @@ def work_failure_message(reason):
         'permission_expired': '任务授权已过期，已停止后续请求。',
         'project_trust_revoked': '原目录授权已失效，请重新核对目录。',
         'command_not_authorized': '命令不在当前任务允许的执行范围内，未运行。请核对工作目录和命令范围。',
-        'tool_requests_denied': '本轮工具请求全部被拒绝，未执行。请核对工具记录和授权范围。',
+        'tool_requests_denied': '这次请求的操作都没获准执行。',
         'permission_not_authorized': '操作未获授权，请打开任务核对权限和操作范围。',
         'unattended_permission_blocked': '后台操作未获授权，请打开任务核对被拦截的操作。',
         'dependency_output_conflict': '前置任务对同一文件交付了不同版本，未自动合并。请指定要采用的版本后重新交代汇总任务。',
         'dependency_unavailable': '前置任务未完成、已变化或结果不可用，未执行本项。请核对后重新指定来源。',
-        'user_input_required': '等待补充信息，请查看原回执并带任务编号回复。',
-        'file_delivery_missing': '本轮没有生成可交付的全部文件，请核对缺项后继续。',
+        'user_input_required': '还缺一点信息，补充后才能继续。',
+        'file_delivery_missing': '还没有生成可交付的全部文件。',
         'user_confirmed_failed': '已核实有操作失败，未自动重试。',
-        'tool_result_missing': '工具执行结果尚未确认，请在任务中核实后再继续。',
+        'tool_result_missing': '没有收到操作结果，暂时无法判断是否已经生效。为避免重复操作，先别再次提交。',
         'read_requires_absolute_path': '读取路径不是绝对路径，未能读取目标文件。',
-        'read_path_not_found': '指定文件不存在，未能继续读取。',
+        'read_path_not_found': '指定文件不存在，没能读取内容。可以直接把文件拖进对话，或告诉我新的位置。',
         'read_target_is_directory': '读取目标是目录而不是文件，未能继续读取。',
         'read_target_not_regular_file': '读取目标不是普通文件，未能继续读取。',
         'read_path_unresolvable': '读取路径无法解析或检查，未能继续读取。',
@@ -45,20 +46,20 @@ def work_failure_message(reason):
         'tool_hook_failed': '工具检查失败，未执行该操作。',
         'tool_policy_timeout': '工具权限核对超时。',
         'tool_policy_unavailable': '暂时无法核对工具权限。',
-        'tool_execution_failed': '本轮没有成功的工具回执，无法确认任务完成。请查看工具记录及失败原因。',
+        'tool_execution_failed': '这次操作没有成功，暂时无法确定具体原因。',
         'edit_checkpoint_unavailable': '当前任务没有可核验的目标版本或连续编辑记录，或有操作尚未核实。未撤销文件。',
         'edit_checkpoint_changed': '文件已变化或无法逐字恢复。已保留当前文件，未执行撤销。',
-        'tool_recovery_exhausted': '工具多次尝试仍未成功，已停止重复操作。请核对工具记录和已生成的部分成果。',
+        'tool_recovery_exhausted': '已经尝试了几次，但这一步仍然没成功。我停了下来，避免重复操作。',
         'tool_budget_exhausted': '工具调用额度已用完。',
         'tool_proposal_limit': '工具请求次数已达上限。',
         'web_approval_not_granted': '联网请求未获授权。',
         'overwrite_requires_explicit_authorization': '覆盖文件需要单独确认。',
         'context_limit': '已达到上下文上限，请缩小材料范围。',
-        'context_compaction_blocked': '上下文压缩受阻，请核对任务记录。',
-        'model_budget': '模型请求额度已用完。恢复额度后，请先核对已有产物和工具记录，再决定是否重试。',
-        'model_timeout': '模型请求超时，未能确认最终结果。请先核对已有产物和工具记录，再决定是否重试。',
+        'context_compaction_blocked': '对话太长，暂时没能压缩到模型可以处理的长度。',
+        'model_budget': '模型请求额度已用完，剩下的工作要等额度恢复后才能继续。',
+        'model_timeout': '模型请求超时，没能拿到最终答复。之前的操作可能已经生效。',
         'output_limit': '已达到模型输出上限，未生成完整结果。',
-        'max_turns': '已达到任务轮次上限，请核对已有结果和剩余额度。',
+        'max_turns': '已达到任务轮次上限，剩下的步骤没能继续。',
     }
     return messages.get(reason) or provider_failure_message(reason)
 
@@ -377,11 +378,17 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
                 # 任务卡片需要直接给出可读的失败摘要；内部 failure_category 只用于
                 # 控制和诊断，不能要求普通用户打开详情或认识内部错误码。
                 if row.get('blocker'):
-                    row['blocker_text'] = work_failure_message(row['blocker']) or '本轮执行未正常完成，请打开任务详情核对。'
+                    row['blocker_text'] = work_failure_message(row['blocker']) or '这次没能完成，暂时无法确定原因。'
     if rows and intent in {'inspect', 'summarize'}:
         with runtime.store.session() as db:
             for row in rows:
                 if local_owner is not None:
+                    if (row.get('blocker') and row['status'] in ATTENTION
+                            and linked_receipts(db, local_owner, row['id'])
+                            and runtime.permission_broker(row['id'], db=db).effective_state in {'declared', 'authorized'}):
+                        row['blocker_text'] = (failure_detail(db, row['id'], row['status'], row['blocker'],
+                                                              fallback=row['blocker_text'])
+                                               or row['blocker_text'])
                     drafts = runtime.inputs.draft_summary(db, row['id'], local_owner)
                     if drafts:
                         row['draft_summary'] = drafts
@@ -468,7 +475,7 @@ class WorkConfirmation:
             views = []
             for row in plan['candidates']:
                 view = dict(task_id=row['id'], revision=row.get('result_revision'), status=row['status'])
-                if row['status'] in ATTENTION and (reason := work_failure_message(row.get('blocker'))):
+                if row['status'] in ATTENTION and (reason := row.get('blocker_text') or work_failure_message(row.get('blocker'))):
                     view['failure_reason_text'] = reason
                 views.append(view)
             candidates['views'] = views
