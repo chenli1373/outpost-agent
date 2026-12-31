@@ -30,6 +30,7 @@ class WorkerState:
     consecutive_failures: int = 0
     restart_count: int = 0
     last_error: str | None = None
+    business_failed: bool = False
     stable_since: float | None = None
     next_restart_at: float | None = None
     next_check_at: float | None = None
@@ -205,6 +206,13 @@ class BackgroundSupervisor:
             self._persist()
         self._status(state, 'running')
 
+    def next_tick(self, name, delay):
+        # 高频通道只更新内存中的下次检查，不为每一轮轮询重写监督器状态文件。
+        self.heartbeat(name)
+        state = self._states.get(name)
+        if state and state.status in self.ACTIVE:
+            state.next_check_at = state.heartbeat_at + max(0, delay)
+
     def set_next_check(self, name, delay):
         state = self._states.get(name)
         if state and state.status in self.ACTIVE:
@@ -212,9 +220,15 @@ class BackgroundSupervisor:
             state.next_check_at = state.heartbeat_at + max(0, float(delay))
             self._status(state, 'waiting')
 
+    def business_failure(self, name, failed=True):
+        state = self._states.get(name)
+        if state and state.status in self.ACTIVE:
+            state.business_failed = failed
+
     def succeeded(self, name):
         state = self._states.get(name)
         if state and state.status in self.ACTIVE:
+            state.business_failed = False
             state.last_success_at = time()
             self._persist()
 
@@ -248,7 +262,7 @@ class BackgroundSupervisor:
             'last_success_age': round(max(0, wall - state.last_success_at), 3) if state.last_success_at else None,
             **{k: getattr(state, k) for k in self.HISTORY},
             'consecutive_failures': state.consecutive_failures, 'restart_count': state.restart_count,
-            'last_error': state.last_error,
+            'last_error': state.last_error, 'business_failed': state.business_failed,
             'retry_in': round(max(0, state.next_restart_at - now), 3) if state.next_restart_at else None,
             'next_check_in': round(max(0, state.next_check_at - now), 3) if state.next_check_at else None,
             'previously_interrupted': state.previous_status == 'previously_interrupted',
@@ -283,7 +297,7 @@ class ChannelClock:
                 pulse = self._pulse
                 supervisor.heartbeat(name)
                 await tick()
-                supervisor.heartbeat(name)
+                supervisor.next_tick(name, interval)
                 if not on_wake:
                     await asyncio.sleep(interval)
                 elif pulse.is_set():

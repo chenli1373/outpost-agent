@@ -220,6 +220,7 @@ class RuntimeStore:
                     detail TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS runtime_finished_receipts ON runtime_events(id) WHERE type='session_finished';
                 CREATE INDEX IF NOT EXISTS runtime_worker_restores ON runtime_events(session_id,id) WHERE type='worker_state_restored';
                 CREATE INDEX IF NOT EXISTS runtime_material_scope ON runtime_events(task_id,id) WHERE type='material_scope_reset';
                 CREATE INDEX IF NOT EXISTS runtime_progress_focus ON runtime_events(task_id,id) WHERE type='work_progress_focus';

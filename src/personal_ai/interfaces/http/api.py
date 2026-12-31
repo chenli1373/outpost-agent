@@ -131,7 +131,7 @@ from ...policy.tool_review import PolicyReview, RUNTIME_SHELL_COMMANDS
 from ...capabilities import ToolRegistry
 from ...capabilities.network import NetworkGateway
 from ...policy.approvals import ConfirmationResolution
-from ...observability import automatic_backup
+from ...observability import automatic_backup, background_health
 from ...personalization import maintenance as memory_maintenance
 from ...observability.diagnostics import doctor
 from ...observability.storage import StorageMonitor
@@ -1899,7 +1899,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if isinstance(runtime_service, RuntimeService):
             try:
                 await runtime_service.dispatch_inputs(require_task_model)
+                background_supervisor.business_failure('scheduler', False)
             except OperationalError:
+                background_supervisor.business_failure('scheduler')
                 logger.warning('消息队列暂时不可用，下次轮询重试')
         if failed_scans is None or not dispatch_free() or (calendar_tasks is not None and runtime_runnable()):
             return
@@ -2066,6 +2068,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             except (OSError, ValueError, OperationalError) as error:
                 logger.warning('Inbox 暂时无法归档（%s）', type(error).__name__)
         failed_scans = await supervised_thread(scan_workflows)
+        background_supervisor.business_failure('system-maintenance', bool(failed_scans))
         scanned_evaluation = pending['id'] if pending else None
         next_scan = loop.time() + interval
         wake.set()
@@ -2546,10 +2549,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             background_supervisor.register('backup', lambda: automatic_backup.monitor(
                 state, lambda: storage_monitor.restricted or dream_job is not None or maintenance_busy(), backup_wake, backup_stop,
                 heartbeat=lambda delay: background_supervisor.set_next_check('backup', delay),
+                failure=partial(background_supervisor.business_failure, 'backup'),
                 succeeded=lambda: background_supervisor.succeeded('backup')), heartbeat_timeout=3700)
             background_supervisor.register('memory-maintenance', lambda: memory_maintenance.monitor(
                 memory, lambda: dream_job is not None or dream_busy(), backup_stop,
                 heartbeat=lambda delay: background_supervisor.set_next_check('memory-maintenance', delay),
+                failure=partial(background_supervisor.business_failure, 'memory-maintenance'),
                 succeeded=lambda: background_supervisor.succeeded('memory-maintenance')), heartbeat_timeout=1000)
             # 保留 scheduler 的控制标识和历史；它只负责 Runtime，不再串行执行其他通道。
             cadence = min(interval, 1) if calendar_tasks is not None else interval
@@ -2643,12 +2648,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.get('/runtime/background')
     async def background_status():
-        return {'workers': background_supervisor.snapshot() if background_supervisor is not None else [],
-                'summary': ('正常' if background_supervisor is not None and all(
-                    row['status'] not in BackgroundSupervisor.ATTENTION for row in background_supervisor.snapshot())
-                    else '部分后台能力需要核对') if background_supervisor is not None else '服务尚未启动',
-                'attention': [row for row in (background_supervisor.snapshot() if background_supervisor is not None else [])
-                              if row['status'] in BackgroundSupervisor.ATTENTION]}
+        if background_supervisor is None:
+            return dict(alive=True, workers=[], summary='服务尚未启动', attention=[], issues=[])
+        business = await asyncio.to_thread(background_health.read_business, store)
+        return background_health.report(background_supervisor.snapshot(), business, storage_monitor.level)
 
     @app.get('/runtime/background/recovery')
     async def background_recovery():
@@ -2662,7 +2665,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if runtime_service is not None:
                 for task in runtime_service.background_tasks():
                     action = task.get('pending_action')
-                    if action or task.get('recovered') or task.get('recovery_block_message'):
+                    if action or task.get('recovery_block_message'):
                         title = task.get('title') or f"后台任务 #{task.get('id')}"
                         hint = task.get('recovery_block_message') or {
                             'recover': '上次运行中断，请先核对后继续',
@@ -2677,7 +2680,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             progress = f"已完成 {plan.get('completed_count', 0)}/{plan.get('total_count')} 步"
                         step_hint = next_step.get('title') if next_step else ''
                         detail = ' · '.join(item for item in (progress, f"下一步：{step_hint}" if step_hint else '') if item)
-                        items.append({'kind': '后台任务', 'id': task.get('id'), 'status': action or 'recovered',
+                        items.append({'kind': '后台任务', 'id': task.get('id'), 'status': action or 'recover',
                                       'title': title, 'message': '；'.join(filter(None, (hint, detail))),
                                       'suggestion': f"打开任务 #{task.get('id')} 查看详情"})
         except Exception:
@@ -2687,9 +2690,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if calendar_tasks is not None:
                 for plan in calendar_tasks.list():
                     latest = plan.get('latest') or {}
+                    if plan.get('state') == 'cancelled':
+                        continue
                     status = latest.get('status')
                     delivery = latest.get('delivery')
-                    if status in {'failed', 'missed', 'unknown', 'cancelled'} or delivery in {'failed', 'unknown'}:
+                    if status in {'failed', 'missed', 'unknown'} or delivery in {'failed', 'unknown'}:
                         reason = latest.get('reason') or ('结果暂时无法确认' if status == 'unknown' else '本轮未完成')
                         items.append({'kind': '定时任务', 'id': plan.get('id'), 'status': status or delivery or 'unknown',
                                       'title': plan.get('spec', {}).get('title') or '定时任务', 'message': reason,
@@ -2707,17 +2712,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         except Exception:
             items.append({'kind': '微信投递', 'status': 'unknown', 'title': '微信投递',
                           'message': '微信投递状态暂时无法核对', 'suggestion': '稍后再查'})
-        attention = [row for row in (background_supervisor.snapshot() if background_supervisor is not None else [])
-                     if row.get('status') in BackgroundSupervisor.ATTENTION]
-        for worker in attention:
-            items.append({'kind': '后台服务', 'status': worker.get('status', 'unknown'),
-                          'title': {'scheduler': '任务派发', 'calendar': '定时任务服务', 'companion': '主动聊天',
-                                    'memory': '记忆整理', 'work-observer': '工作观察',
-                                    'system-maintenance': '系统维护', 'wechat-poll': '微信接收',
-                                    'wechat-dispatch': '微信发送', 'wechat-documents': '微信文件处理'}.get(
-                                        worker.get('name'), '后台服务'),
-                          'message': worker.get('last_error') or '后台服务需要核对',
-                          'suggestion': '可输入“恢复后台服务”尝试恢复'})
+        health = await background_status()
+        for issue in health['issues']:
+            items.append({'kind': '后台服务', **issue})
         return {'items': items, 'count': len(items),
                 'summary': '有事项需要核对' if items else '目前没有发现需要核对的事项'}
 
@@ -2956,9 +2953,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     if reminder is not None:
                         DesktopOutbox.enqueue(db, 'work-observer',
                             dict(id=reminder['id'], revision=reminder['revision']), datetime.now().timestamp() + 300)
+                background_supervisor.business_failure('work-observer', False)
                 if reminder is not None:
+                    background_supervisor.succeeded('work-observer')
                     dispatch_desktop(observation_notices, desktop_notifications, send_observation_notice)
             except (OperationalError, KeyError, TypeError, ValueError):
+                background_supervisor.business_failure('work-observer')
                 logger.info('工作观察暂不能发送桌面提醒')
 
         def present_notices(db, page):

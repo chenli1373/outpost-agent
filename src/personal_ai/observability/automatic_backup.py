@@ -138,7 +138,7 @@ def run_due(state, today=None):
             return 'failed'
 
 
-async def monitor(state, busy, wake, stop, heartbeat=None, succeeded=None):
+async def monitor(state, busy, wake, stop, heartbeat=None, succeeded=None, failure=None):
     from ..application.background_tasks import supervised_thread
 
     delay = 60
@@ -156,9 +156,13 @@ async def monitor(state, busy, wake, stop, heartbeat=None, succeeded=None):
         try:
             if not busy():
                 outcome = await supervised_thread(run_due, state)
+                if failure is not None:
+                    failure(outcome == 'failed')
                 if outcome == 'saved' and succeeded is not None:
                     succeeded()
                 delay = {'off': 3600, 'current': 900, 'saved': 900, 'failed': 900}.get(outcome, 60)
         except Exception:
+            if failure is not None:
+                failure(True)
             logging.getLogger(__name__).warning('本次自动备份未完成，稍后重试。')
             delay = 900
