@@ -28,7 +28,7 @@ def work_failure_message(reason):
         'unattended_permission_blocked': '后台操作未获授权，请打开任务核对被拦截的操作。',
         'dependency_unavailable': '前置任务未完成、已变化或结果不可用，未执行本项。请核对后重新指定来源。',
         'user_input_required': '等待补充信息，请查看原回执并带任务编号回复。',
-        'file_delivery_missing': '本轮没有生成可交付的文件，请核对任务回复后补充要求。',
+        'file_delivery_missing': '本轮没有生成可交付的全部文件，请核对缺项后继续。',
         'user_confirmed_failed': '已核实有操作失败，未自动重试。',
         'tool_result_missing': '工具执行结果尚未确认，请在任务中核实后再继续。',
         'read_requires_absolute_path': '读取路径不是绝对路径，未能读取目标文件。',

@@ -110,8 +110,10 @@ class ModelTurnRunner:
                 if (model_question(turn.text, marked_only=True)
                         and self.runtime.inputs.has_work_receipt(task_id, session_id)):
                     turn = replace(turn, stop_reason='user_input_required')
-                elif self.runtime.missing_file_delivery(task_id, session_id):
-                    turn = replace(turn, stop_reason='file_delivery_missing')
+                elif (delivery := self.runtime.delivery_check(task_id, session_id)).missing:
+                    missing = '、'.join('未命名文件' if slot == '*' else slot for slot in delivery.missing)
+                    turn = replace(turn, stop_reason='file_delivery_missing',
+                                   text=f'已核对 {len(delivery.matched)} 份文件，尚缺有效交付：{missing}。')
                 elif denial := self.runtime.rejected_work_reason(task_id, session_id, model_call_id):
                     turn = replace(turn, stop_reason=denial)
                 else:

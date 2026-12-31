@@ -545,6 +545,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                            if not proactive_session and (hints or {}).get('related_work') and not draft_base else '')
                 current = ('\n以上仅为历史资料。以下是本轮唯一的用户输入。若用户明确交办后台工作，'
                            '本轮必须调用 delegate_work，即使只需文字也一样。定时执行和提醒除外，使用定时计划操作。提案必须单独调用，不能与即时工具并发。只有系统能生成受理回执；'
+                           '同一目标的多份文件、前后步骤是一项任务，逐份填写 outputs，不按文件拆任务。目标明确但缺执行参数时由执行者追问。只有独立工作或用户明确要求分开时才用 batch。'
                            '拆分多项工作时，每个新任务只能看到本项原文和共同前后缀。逐项检查：若本项目标或必要材料仅在另一项中出现，'
                            '且不是依赖前项文字成果，缺信息的项必须标为 ambiguous，按协议填写必填字段，等待澄清。'
                            '不要把另一项的内容放入 context_quotes 或发送不完整的委托。'
@@ -707,7 +708,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 raise
             # 仅拒绝尚未提交的提案；保留模型调用失败记录，不重试或重放本轮工具。
             delegation_routes.clear()
-            text = '本次任务提案未通过核对，没有提交任务操作。请补充任务编号和具体要求后再试。'
+            text = '我没能把这条要求整理成有效的任务，没有提交任务操作。可以重新发送原要求，或将独立事项分开发送。'
         authorize()
         if not text.strip():
             raise StateConflict('模型未返回聊天正文')

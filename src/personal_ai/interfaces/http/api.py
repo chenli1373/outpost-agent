@@ -4470,7 +4470,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     desktop_review=None if text_only else desktop_review,
                     directory_trust=None if text_only else trust, project_rules_choice=None if text_only else 'keep',
                     smart_project=managed_runtime and trust == 'saved' and not text_only and wechat_generation is None,
-                    requires_file=route.get('requires_file'),
+                    requires_file=route.get('requires_file'), outputs=route.get('outputs'),
                     fresh_context=bool(route.get('fresh_context')), context_quotes=route.get('context_quotes'),
                     record_input=bind_input,
                     validate_target=validate_target,
@@ -4504,7 +4504,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 directory_trust=trust, notify_completion=True)
             result = await submit_runtime_task(request, select_inbox(), bind_input=bind_input, work_source=source,
                                                batch_item=batch_item, pinned=pinned, entry=entry, desktop_review=desktop_review,
-                                               context_quotes=route.get('context_quotes'), requires_file=bool(route.get('requires_file')))
+                                               context_quotes=route.get('context_quotes'), requires_file=bool(route.get('requires_file')),
+                                               outputs=route.get('outputs'))
             return {'task_id': result['task_id'], 'session_id': result['session_id'],
                     'status': result['status'], 'reused': False, 'queued': False, **input_ref,
                     'source': {k: source[k] for k in ('policy', 'task_id', 'artifact_id', 'version')} if source else None}
@@ -4545,7 +4546,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             ledger.finish(envelope.request_id, status=status, decision=decision, response=result if status == 'completed' else None)
 
         async def submit_runtime_task(request, inbox, *, record_trial=None, bind_input=None, work_source=None, batch_item=None,
-                                      pinned=False, entry='desktop', context_quotes=None, requires_file=False, desktop_review=None):
+                                      pinned=False, entry='desktop', context_quotes=None, requires_file=False, outputs=None, desktop_review=None):
             if request.project_path is not None:
                 bound = project_work().binding(request.project_path, mode=request.mode, project_key=request.project_key)
                 request = request.model_copy(update={'project_path': bound, 'project_key': bound})
@@ -4718,7 +4719,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 submit_kwargs['record_input'] = proactive.handoff_input(request.handoff_link, request.prompt)
             if bind_input is not None:
                 submit_kwargs.update(record_input=bind_input, delegated=True, work_source=work_source, desktop_review=desktop_review,
-                                     batch_item=batch_item, pinned=pinned, context_quotes=context_quotes, requires_file=requires_file)
+                                     batch_item=batch_item, pinned=pinned, context_quotes=context_quotes, requires_file=requires_file, outputs=outputs)
                 if work_source and require_task_model(work_source['task_id']) != selection:
                     raise StateConflict('来源任务和当前模型配置不同，请先核对资料共享范围。')
             if record_trial is not None:

@@ -265,6 +265,13 @@ class AgentLoop:
                 if self.runtime.reconcile_interrupted_tools(task_id, session_id):
                     return RunResult('awaiting_user', None, turn_number, 'tool_result_missing')
                 detail = self.runtime.turn_detail(execution.model_call_id, turn_number, turn.stop_reason, turn.tokens)
+                if (turn.stop_reason == 'file_delivery_missing'
+                        and (limit is None or self.runtime.model_call_progress(session_id)[0] < limit)
+                        and self.runtime.can_repair_delivery(task_id, session_id, execution.model_call_id)):
+                    self.runtime.event(task_id, session_id, 'model_turn', detail)
+                    self.runtime.event(task_id, session_id, 'delivery_repair_requested',
+                                       {'model_call_id': execution.model_call_id})
+                    continue
                 if turn.text and turn.stop_reason != 'length':
                     self.runtime.append_message(session_id, Message('assistant', turn.text))
                 self.runtime.event(task_id, session_id, 'model_turn', detail)

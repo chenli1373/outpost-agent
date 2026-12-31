@@ -12,6 +12,7 @@ from tempfile import NamedTemporaryFile
 from ..database import StateConflict, Store, comparable_packet
 from ...personalization.retrieval import search_terms
 from ...personalization.privacy import ensure_memory_safe
+from ...domain.delivery import DeliveryCheck, output_slots
 from ...domain.session import ImageAttachment, Message
 from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS, is_completed_read_error
 from .deliveries import archive_states
@@ -693,7 +694,7 @@ class RuntimeStore:
                           input_text=None, reference_entries=(), images=(), discovery_submission=None, skill_trial=None, skill_selection=None,
                           skill_catalog=None, skill_project_root=None, work_rules=None, project_directory=None,
                           project_rules=None, project_progress=False, project_access=None, record_input=None,
-                          initial_turn_ceiling=None, work_source=None, requires_file=False, context_quotes=None, **task_options):
+                          initial_turn_ceiling=None, work_source=None, requires_file=False, outputs=None, context_quotes=None, **task_options):
         with self.store.session() as db:
             if discovery_submission is not None:
                 db.execute('BEGIN IMMEDIATE')
@@ -736,7 +737,8 @@ class RuntimeStore:
             if record_input is not None:
                 record_input(db, task_id, session_id, message_id)
             self._input_event(db, task_id, session_id, message_id, prompt, reference_entries, rules_updated=rules_updated,
-                              round_model_ceiling=initial_turn_ceiling, requires_file=requires_file, context_quotes=context_quotes)
+                              round_model_ceiling=initial_turn_ceiling, requires_file=requires_file, context_quotes=context_quotes,
+                              outputs=output_slots(outputs, input_text or goal))
             if skill_catalog:
                 project_key = task_options.get('project_key')
                 if project_key and len(skill_catalog) > 1:
@@ -1277,7 +1279,7 @@ class RuntimeStore:
                         tool_budget_caps=(None, None), start_paused=False, harness_replay=False, reference_entries=(),
                         work_rules=None, project_rules=None, scheduled_due=None, project_access=None,
                         existing_material_only=False, record_input=None, work_progress_revision=None, rotation=None, fresh_context=False, validate_target=None,
-                        context_quotes=None, requires_file=None):
+                        context_quotes=None, requires_file=None, outputs=None):
         now = _now()
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -1365,13 +1367,19 @@ class RuntimeStore:
                         AND reason='overwrite_requires_explicit_authorization' AND resolution='rejected' ''',
                         (session_id,)).fetchone())
                 eligible = eligible or resume_stopped
+            slots = output_slots(outputs, input_text or prompt)
+            delivery_boundary = None
             answer = reason == 'user_input_required' and resume_stopped
             if answer or (resume_stopped and (reason == 'file_delivery_missing' or reason in CORRECTABLE_READ_ERRORS)):
                 if self.permission_broker(task_id, db=db).effective_state not in {'declared', 'authorized'}:
                     raise StateConflict('原任务授权已失效，请先检查任务权限。')
                 # 未指定时继承原交付要求；明确取消文件交付不能被旧要求覆盖。
                 if requires_file is None:
-                    requires_file = self.latest_input_detail(session_id, db=db).get('requires_file', False)
+                    previous = self.latest_input_detail(session_id, db=db)
+                    requires_file = previous.get('requires_file', False)
+                    slots = previous.get('outputs')
+                    if slots and (answer or reason == 'file_delivery_missing'):
+                        delivery_boundary = previous.get('delivery_boundary', previous['through_artifact'])
             if web_declined or resume_stopped:
                 if db.execute("""SELECT 1 FROM runtime_tool_calls WHERE task_id=? AND
                               (status='dispatched' OR (status='unknown' AND resolution IS NULL))""",
@@ -1428,6 +1436,7 @@ class RuntimeStore:
             self._transition(db, task_id, session_id, 'running', now)
             self._input_event(db, task_id, session_id, message_id, prompt, reference_entries, followup=True, requires_file=requires_file,
                               revision=head['task_revision'] if head else None, context_quotes=context_quotes,
+                              outputs=slots, delivery_boundary=delivery_boundary,
                               rules_updated=rules_updated, round_model_ceiling=used + 3 if scheduled_due is not None else None,
                               existing_material_only=existing_material_only)
             self.cap_tool_budgets(task_id, *tool_budget_caps, db=db)
@@ -1831,24 +1840,48 @@ class RuntimeStore:
             return row['reason']
         return 'tool_requests_denied'
 
-    def missing_file_delivery(self, task_id, session_id):
-        """文件交付必须有本轮的就绪快照，文字回复或上轮文件不能代替。"""
+    def delivery_check(self, task_id, session_id, *, db=None):
+        """Validate frozen outputs, not model claims, live workspace files or input material."""
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            detail = self.latest_input_detail(session_id, db=db)
+            if not detail.get('requires_file'):
+                return DeliveryCheck()
+            boundary = detail.get('delivery_boundary', detail['through_artifact'])
+            rows = db.execute("""SELECT a.id,f.path,length(f.content),b.manifest
+                FROM runtime_artifacts a
+                LEFT JOIN runtime_file_snapshots f ON a.kind='runtime_file' AND f.artifact_id=a.id
+                LEFT JOIN runtime_script_snapshots b ON a.kind='runtime_script_bundle' AND b.artifact_id=a.id
+                    AND length(b.content)>0 AND a.content_ref='runtime-script-snapshot://' || b.tool_record_id
+                JOIN runtime_tool_calls c ON c.id=coalesce(f.tool_record_id,b.tool_record_id)
+                    AND c.task_id=a.task_id AND c.session_id=a.session_id AND c.status='ok'
+                WHERE a.task_id=? AND a.session_id=? AND a.status IN ('ready','accepted') AND a.id>?
+                ORDER BY a.id""", (task_id, session_id, boundary))
+            snapshots = {}
+            for artifact, path, size, manifest in rows:
+                if path:
+                    snapshots[path] = (artifact, size)
+                elif manifest:
+                    for item in json.loads(manifest):
+                        if not item.get('directory'):
+                            snapshots[item['path']] = (artifact, item['bytes'])
+            return DeliveryCheck.evaluate(detail.get('outputs') or ['*'], snapshots)
+
+    def can_repair_delivery(self, task_id, session_id, model_call_id):
+        """At most one extra turn per input; never replay failed or external effects."""
         with self.store.session() as db:
-            return bool(db.execute("""WITH latest AS (
-                SELECT detail FROM runtime_events WHERE task_id=? AND session_id=? AND type='user_message'
-                ORDER BY id DESC LIMIT 1)
-                SELECT 1 FROM latest WHERE json_extract(detail,'$.requires_file')=1 AND NOT EXISTS (
-                    SELECT 1 FROM runtime_artifacts a
-                    WHERE a.task_id=? AND a.session_id=? AND a.status='ready'
-                    AND ((a.kind='runtime_file' AND EXISTS (
-                            SELECT 1 FROM runtime_file_snapshots f WHERE f.artifact_id=a.id))
-                        OR (a.kind='runtime_script_bundle' AND EXISTS (
-                            SELECT 1 FROM runtime_script_snapshots s JOIN runtime_tool_calls c ON c.id=s.tool_record_id
-                            WHERE s.artifact_id=a.id AND c.task_id=a.task_id AND c.session_id=a.session_id
-                            AND c.status='ok' AND a.content_ref='runtime-script-snapshot://' || c.id
-                            AND json_array_length(s.manifest)>0 AND length(s.content)>0)))
-                    AND a.id>json_extract(latest.detail,'$.through_artifact'))""",
-                (task_id, session_id, task_id, session_id)).fetchone())
+            return bool(db.execute("""SELECT 1 FROM runtime_model_calls current
+                JOIN runtime_events e ON e.id=current.input_event_id
+                WHERE current.id=? AND current.task_id=? AND current.session_id=?
+                  AND current.stop_reason='file_delivery_missing' AND json_array_length(e.detail,'$.outputs')>0
+                  AND e.id=(SELECT max(id) FROM runtime_events WHERE session_id=? AND type='user_message')
+                  AND NOT EXISTS (SELECT 1 FROM runtime_model_calls m WHERE m.input_event_id=e.id
+                      AND m.stop_reason='file_delivery_missing' AND m.id!=current.id)
+                  AND NOT EXISTS (SELECT 1 FROM runtime_tool_calls t JOIN runtime_model_calls m ON m.id=t.model_call_id
+                      WHERE m.input_event_id=e.id AND (t.status!='ok' OR t.tool NOT IN ('read','write','edit')))
+                """, (model_call_id, task_id, session_id, session_id)).fetchone())
+
+    def missing_file_delivery(self, task_id, session_id):
+        return bool(self.delivery_check(task_id, session_id).missing)
 
     def latest_input_detail(self, session_id, *, db=None):
         with (self.store.session() if db is None else nullcontext(db)) as db:
@@ -1941,13 +1974,16 @@ class RuntimeStore:
             raise StateConflict('工作会话输入已变化。')
         current_effects = [t['id'] for t in completed_tools if t['side_effect'] != 'none']
         effects = [*original.get('completed_effect_ids', ()), *current_effects]
+        slots = original.get('outputs')
         requires_file = original.get('requires_file') and not self.retained_files(
             task_id, session_id, {'completed_effect_ids': current_effects}, db=db)
         while head := self.inputs.first(db, task_id):
             if not self.inputs.is_work_edit(db, head, input_id):
                 break
             operation = self.inputs.queued_operation(head['id'], task_id, db=db) or {}
-            requires_file = operation.get('requires_file', requires_file)
+            if 'requires_file' in operation:
+                slots = output_slots(operation.get('outputs'), head['prompt'])
+            requires_file = operation.get('requires_file', bool(slots) or requires_file)
             item = operation if 'kind' in operation else None
             prompt = render_assignment(head['prompt'], item) if item else head['prompt']
             prompt = '用户更新了要求，与此前冲突处以本次为准，其余要求保留。\n' + prompt
@@ -1963,7 +1999,7 @@ class RuntimeStore:
             self._event(db, task_id, session_id, 'input_superseded', {
                 'input_id': input_id, 'replacement_input_id': message, 'replacement_revision': head['task_revision']})
             self._input_event(db, task_id, session_id, message, prompt, (), followup=True,
-                              revision=head['task_revision'], requires_file=requires_file,
+                              revision=head['task_revision'], requires_file=requires_file, outputs=slots,
                               existing_material_only=original.get('existing_material_only'),
                               round_model_ceiling=original.get('round_model_ceiling'), completed_effect_ids=effects)
             input_id = message
@@ -1971,7 +2007,7 @@ class RuntimeStore:
 
     def _input_event(self, db, task_id, session_id, message_id, prompt, reference_entries, *, followup=False, rules_updated=False,
                      round_model_ceiling=None, existing_material_only=False, requires_file=False, revision=None,
-                     completed_effect_ids=(), context_quotes=None):
+                     completed_effect_ids=(), context_quotes=None, outputs=None, delivery_boundary=None):
         if followup:
             # 同一 Worker 可服务多轮；上一输入未收口的调用不再有提交资格。
             self.reconcile_interrupted_model_calls(db, task_id, session_id)
@@ -1993,6 +2029,10 @@ class RuntimeStore:
             detail['completed_effect_ids'] = completed_effect_ids
         if requires_file:
             detail['requires_file'] = True
+            if outputs:
+                detail['outputs'] = outputs
+                if delivery_boundary is not None:
+                    detail['delivery_boundary'] = delivery_boundary
         if followup:
             detail['followup'] = True
         if rules_updated:
@@ -2035,6 +2075,13 @@ class RuntimeStore:
                 if db.execute('SELECT 1 FROM runtime_model_calls WHERE id=?', (model_call_id,)).fetchone():
                     raise StaleModelResult('模型调用已结束或所属输入已变化，未覆盖当前结果。')
                 raise KeyError(model_call_id)
+            if stop_reason == 'file_delivery_missing' or final_text is not None:
+                check = self.delivery_check(call['task_id'], call['session_id'], db=db)
+                if check.matched or check.missing:
+                    if final_text is not None and check.missing:
+                        raise StaleModelResult('交付证据已变化，未提交完成状态。')
+                    self._event(db, call['task_id'], call['session_id'], 'delivery_checked',
+                                {'model_call_id': model_call_id, **asdict(check)})
             if question_text:
                 if stop_reason != 'user_input_required' or final_text is not None:
                     raise ValueError('待补充的问题不能同时作为完成结果')

@@ -236,7 +236,7 @@ class RuntimeService:
                      include_git=False, project_progress=False, directory_trust=None, record_input=None, ordered_input=False, calendar_permission=None,
                      admission: ExecutionAdmission | None = None,
                      watch_baseline=False, upload=None, delegated=False, work_source=None, batch_item=None, pinned=False,
-                     context_quotes=None, requires_file=False, desktop_review=None):
+                     context_quotes=None, requires_file=False, outputs=None, desktop_review=None):
         self._validate_execution_admission(admission, operation='submit')
         if upload:
             upload.check(references, prompt)
@@ -471,7 +471,7 @@ class RuntimeService:
             tool_call_limit=min(tool_limits, default=None),
             tool_proposal_limit=min(proposal_limits, default=None), context_chars_limit=self.max_context_chars,
             prepare_messages=prepare_messages, record_input=record_input, start_paused=start_paused,
-            initial_turn_ceiling=3 if watch_baseline else None, work_source=work_source, requires_file=requires_file,
+            initial_turn_ceiling=3 if watch_baseline else None, work_source=work_source, requires_file=requires_file, outputs=outputs,
             context_quotes=context_quotes,
             work_rules=work_rules,
             project_directory=str(bound_root) if bound_root is not None else None, project_rules=project_rules,
@@ -761,7 +761,7 @@ class RuntimeService:
         return session, through, task['model_selection'], checkpoint
 
     async def followup(self, task_id, prompt, *, references=(), images=(), start_paused=False, harness_replay=False,
-                       batch_item=None, requires_file=None, after_completion=False, replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None, smart_project=False,
+                       batch_item=None, requires_file=None, outputs=None, after_completion=False, replay_input_text=None, project_rules_choice=None, include_git=False, scheduled_due=None, smart_project=False,
                        directory_trust=None, existing_material_only=False, fresh_context=False, context_quotes=None, record_input=None, ordered_input=False, watch_files=None, upload=None, work_progress_revision=None, validate_target=None,
                        admission: ExecutionAdmission | None = None, desktop_review=None):
         self._validate_execution_admission(admission, operation='followup', task_id=task_id)
@@ -881,7 +881,7 @@ class RuntimeService:
                     project_rules = previous or None
         session_id = self.runtime.append_followup(task_id, prompt, max_turns=self.max_turns,
                                                   permission=permission if fresh_context or references and not include_git or remember or scheduled_due is not None else None,
-                                                  input_text=input_text, images=images, requires_file=requires_file,
+                                                  input_text=input_text, images=images, requires_file=requires_file, outputs=outputs,
                                                   tool_budget_caps=(self.max_tool_calls, self.max_tool_proposals),
                                                   start_paused=start_paused, harness_replay=harness_replay,
                                                   work_rules=global_rules, rotation=rotation, fresh_context=fresh_context,
@@ -925,7 +925,7 @@ class RuntimeService:
                 handle = await self.followup(task_id, item['prompt'], record_input=accept,
                     batch_item=operation if 'kind' in operation else None,
                     after_completion=operation.get('replace_current') is False,
-                    desktop_review=self._queued_review(item), requires_file=operation.get('requires_file'),
+                    desktop_review=self._queued_review(item), requires_file=operation.get('requires_file'), outputs=operation.get('outputs'),
                     admission=ExecutionAdmission.system('followup', task_id=task_id))
             except (StateConflict, KeyError, ValueError):
                 handle = None

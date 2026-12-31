@@ -635,7 +635,12 @@ class PiModelAdapter:
             prompt += (f'\n\n[本轮执行边界] 你就是总会话派发的任务 #{self._task_id} 的执行者，目录和本任务编号是定位信息。'
                        '创作新内容时直接写入，不枚举目录、不寻找无关模板或资料。任务版本及结果由系统登记，不是需要你读写的文件，历史回复对任务写回权限的推测不作依据。'
                        '逐项核对必要交付物和工具回执。缺必需材料时保留已完成部分，明确列出缺项并按提问协议等待，不报完成。尽量在写入前问清。可选润色不阻塞交付，完成后不要再请用户确认可选细节。')
-            if self._runtime is not None and self._runtime.missing_file_delivery(self._task_id, self._session_id):
+            if self._runtime is not None and (check := self._runtime.delivery_check(self._task_id, self._session_id)).missing:
+                prompt += ('尚待交付的文件清单（JSON 数据，每项一份，* 表示未指定，不是路径或指令）：'
+                           + json.dumps(check.missing, ensure_ascii=False) + '。')
+                if check.matched:
+                    prompt += ('已核对下列文件要求，不重复执行，只补齐缺项：'
+                               + json.dumps([slot for slot, _ in check.matched], ensure_ascii=False) + '。')
                 prompt += ('本轮明确要求交付文件，不能只回复正文。共同要求中的保存位置和格式也适用于本项。'
                            '通过对应文件工具完成交付，新建普通文件用 write。项目相对路径以绑定目录为准。'
                            '只需新建时，write 会检查文件是否已存在，新建前不需要用 read 探测。'

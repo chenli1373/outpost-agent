@@ -93,6 +93,7 @@ class WorkOperation(BaseModel):
     pinned: bool | None = Field(default=None, strict=True)
     source_file: str | None = Field(default=None, max_length=255)
     context_quotes: list[Annotated[str, Field(min_length=1, max_length=512, pattern=r'\S')]] | None = Field(default=None, min_length=1, max_length=12)
+    outputs: list[Annotated[str, Field(min_length=1, max_length=255)]] | None = Field(default=None, min_length=1, max_length=64)
     requires_file: bool | None = Field(default=None, strict=True)
     fresh_context: bool | None = Field(default=None, strict=True)
     replace_current: bool | None = Field(default=None, strict=True)
@@ -104,6 +105,10 @@ class WorkOperation(BaseModel):
             raise ValueError('工作区筛选只适用于已有任务')
         if self.context_quotes and not self.fresh_context and self.kind not in {'new_task'}:
             raise ValueError('只有新工作或重建时可摘录材料')
+        if self.outputs:
+            if self.requires_file is False:
+                raise ValueError('仅回复文字不能同时指定文件交付')
+            self.requires_file = True
         if self.requires_file and self.kind not in {'new_task', 'task_append', 'reference', 'fork'}:
             raise ValueError('仅新建或续办工作可指定文件交付')
         if self.replace_current and (self.kind != 'task_append' or self.fresh_context):
@@ -145,6 +150,7 @@ class WorkRoute(BaseModel):
     pinned: bool | None = Field(default=None, strict=True)
     source_file: str | None = Field(default=None, max_length=255)
     context_quotes: list[Annotated[str, Field(min_length=1, max_length=512, pattern=r'\S')]] | None = Field(default=None, min_length=1, max_length=12)
+    outputs: list[Annotated[str, Field(min_length=1, max_length=255)]] | None = Field(default=None, min_length=1, max_length=64)
     requires_file: bool | None = Field(default=None, strict=True)
     fresh_context: bool | None = Field(default=None, strict=True)
     replace_current: bool | None = Field(default=None, strict=True)
@@ -176,6 +182,10 @@ class WorkRoute(BaseModel):
             raise ValueError('只有讨论可以标注已选方案')
         if self.context_quotes and not self.fresh_context and self.action not in {'current', 'project'}:
             raise ValueError('只有新工作或重建时可摘录材料')
+        if self.outputs:
+            if self.requires_file is False:
+                raise ValueError('仅回复文字不能同时指定文件交付')
+            self.requires_file = True
         if self.requires_file and self.action not in {'resume', 'current', 'project', 'reference', 'fork'}:
             raise ValueError('仅新建或续办工作可指定文件交付')
         if self.replace_current and (self.action != 'resume' or self.fresh_context):
@@ -240,7 +250,11 @@ def _worker_result(record):
             invalid_proposal = bool(issues) and all(item['loc'][:1] == ('delegation',) for item in issues)
             if invalid_proposal and isinstance(record, dict) and isinstance(record.get('delegation'), dict):
                 fields = sorted(WorkRoute.model_fields.keys() & record['delegation'].keys())
-                logging.getLogger(__name__).warning('Invalid proposal fields present: %s', fields)
+                # Distinguish per-item validation from an invalid envelope without logging user data.
+                positions = [loc[2] for item in issues[:5] if (loc := item['loc'])[:2] == ('delegation', 'operations')
+                             and len(loc) > 2 and isinstance(loc[2], int)]
+                logging.getLogger(__name__).warning('Invalid proposal fields present: %s, invalid item indices: %s',
+                                                    fields, positions)
             logging.getLogger(__name__).warning('Pi result validation failed: %s', [
                 (item['loc'][:1] == ('delegation',), item['type']) for item in issues[:5]])
         usage = {}

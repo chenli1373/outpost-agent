@@ -21,6 +21,8 @@ const workFields = {
   source_file: { type: 'string', maxLength: 255, description: '仅 reference 或 fork 引用已交付的文件时填写。逐字摘录原文中的来源文件名（含扩展名，不含目录）；明确要引用文件但未给文件名时填空字符串。引用文字回复时省略。' },
   fresh_context: { type: 'boolean', description: '仅 resume 或 task_append。排除旧材料或收紧来源时必须为 true；普通追加、调整参数或格式时省略，不填 context_quotes。' },
   context_quotes: { type: 'array', minItems: 1, maxItems: 12, items: {type: 'string', minLength: 1, maxLength: 512}, description: '普通续办 resume、task_append 直接使用原任务上下文，禁止填写此字段。只有新建或 fresh_context=true 的干净重建可用。本轮输入由系统直接传递，不摘录本轮内容。重建时只逐字摘录用户历史输入中仍允许使用的材料与要求，不带排除部分或旧结论。新建时：本项明确引用总会话刚讨论的内容时，必须逐字摘录所需的最少事实，每条是原文连续片段，不含排版标记。用户按序号选择过方案时需同时摘录选择原话和所选方案名称，不带未确认建议。独立任务省略。任务成果改用 reference。' },
+  outputs: {type: 'array', minItems: 1, maxItems: 64, items: {type: 'string', minLength: 1, maxLength: 255},
+    description: '要求交付文件时逐份列出本项必须交付的文件，每份占一个位置。指定文件名时逐字摘录文件名（不含目录）；只指定格式时用 *.扩展名；不限名称格式用 *。同格式多份重复列出。不要包含输入文件、临时文件或自行拟名。仅回答追问不填。'},
   requires_file: {type: 'boolean', description: '新建、引用、派生或续办中仅当用户明确要求生成、保存或修改文件时设为 true。内容更新、排版格式、输入材料、临时副本或仅要求汇报运行结果不是文件交付要求；修改聊天回复默认仍以回复交付，省略此字段。只修改文字且明确不再需要文件时设为 false。source_file 只描述输入，若只需文字回复则省略 requires_file。'},
   title: { type: 'string', maxLength: 200, description: '仅新建任务且用户明确命名时提供，逐字引用指定名称，不自行概括。' },
   pinned: { type: 'boolean', description: '仅用户明确要把新任务常驻或固定展示时设为 true。不表示定时或重复执行。' },
@@ -127,7 +129,7 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
   pi.registerTool({
     name: 'delegate_work',
     label: '委托持久工作',
-    description: '用户本轮明确说下达任务、发布任务、开始执行、直接执行、交给后台，或要求创建、落实、持续完成一项工作时调用；即使工作只有一步，也必须先调用本工具，不要改成即时 read。同一消息有多项工作（含明确前后依赖）或混合补充、控制、查询时，只调用一次，action=batch、target 为空并填写 operations。它表达的是已经明确下达的工作请求，Outpost 会直接接入 Runtime，不要求用户二次确认。当前目录的新工作必须使用 action=current、target=空字符串；另一个项目的新任务使用 project，同目录的新任务也独立创建；action=resume 用于改变进行中任务的要求、追加内容或已完成任务的续办，主题不完整也由本工具澄清，不用于解除暂停；恢复执行用 manage_work，混合请求中用 task_control、operation=resume；只读引用某任务的文字或文件成果另做工作使用 reference；保留原任务另试方案使用 fork。后两者新建独立任务，不修改来源。用户明确给出了名称时按原文提交，即使同名也不要猜编号，由系统列出候选并等待选择。未给出目标时询问用户。不要自行创造 create/new/start 等 action，也不要先用 bash/read 代替工作路由。只有用户明确要求现在直接回答、不要创建任务时，才把 read 当作即时工具。',
+    description: '用户本轮明确说下达任务、发布任务、开始执行、直接执行、交给后台，或要求创建、落实、持续完成一项工作时调用；即使工作只有一步，也必须先调用本工具，不要改成即时 read。同一目标下多份交付物属于一个任务，缺执行信息可在任务中追问。仅同一消息有多项独立工作（含明确要求分任务的前后依赖）或混合补充、控制、查询时，只调用一次，action=batch、target 为空并填写 operations。它表达的是已经明确下达的工作请求，Outpost 会直接接入 Runtime，不要求用户二次确认。当前目录的新工作必须使用 action=current、target=空字符串；另一个项目的新任务使用 project，同目录的新任务也独立创建；action=resume 用于改变进行中任务的要求、追加内容或已完成任务的续办，主题不完整也由本工具澄清，不用于解除暂停；恢复执行用 manage_work，混合请求中用 task_control、operation=resume；只读引用某任务的文字或文件成果另做工作使用 reference；保留原任务另试方案使用 fork。后两者新建独立任务，不修改来源。用户明确给出了名称时按原文提交，即使同名也不要猜编号，由系统列出候选并等待选择。未给出目标时询问用户。不要自行创造 create/new/start 等 action，也不要先用 bash/read 代替工作路由。只有用户明确要求现在直接回答、不要创建任务时，才把 read 当作即时工具。',
     parameters: {
       type: 'object',
       properties: {
@@ -138,7 +140,7 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
         shared_suffix: { type: 'string', maxLength: 4096, description: '仅 batch：原文末尾明确适用于所有独立项的共同约束，逐字引用。不要漏掉或只给最后一项。没有则省略。' },
         operations: {
           type: 'array', minItems: 2, maxItems: 12,
-          description: '只在 batch 时使用。按原文顺序逐字切分，连同条件、限制和连接词，不遗漏、不重叠。共同约束用 shared_prefix、shared_suffix，不在 fragment 重复。用户要求分任务且后项使用前项文字结果时必须拆分，用 depends_on 标记依赖；要求整体执行则不拆。控制动作明确但对象不明时仍用 task_control，填写 operation 并留空 target，由用户选择。动作或依赖不明的项用 ambiguous。',
+          description: '只在 batch 时使用。按原文顺序逐字切分，连同条件、限制和连接词，不遗漏、不重叠。共同约束用 shared_prefix、shared_suffix，不在 fragment 重复。用户要求分任务且后项使用前项文字结果时必须拆分，用 depends_on 标记依赖；要求整体执行则不拆。控制动作明确但对象不明时仍用 task_control，填写 operation 并留空 target，由用户选择。动作或依赖不明的项用 ambiguous，仅填写必填字段，不填文件交付或操作参数。',
           items: { type: 'object', additionalProperties: false, required: ['kind', 'fragment', 'target', 'resource_quotes'], properties: {
             resource_quotes: { type: 'array', maxItems: 12, items: {type: 'string', minLength: 1, maxLength: 4096},
               description: '每项必填。新任务要读写或使用本轮指定的具体资源时，列出实际资源名称原文，路径必须完整。指代其他分项中的同一资源也必须回填所指资源的完整原文，不填代词，系统将核对本项能否独立定位。只用于核对，不会传给执行者。其他操作或未指定资源时填空数组。' },
