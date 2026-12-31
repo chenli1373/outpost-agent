@@ -1019,10 +1019,10 @@ class PiModelAdapter:
                 return None
         return {'allowed': True}
 
-    async def _await_dispatch(self, reader):
+    async def _await_dispatch(self, reader, *, tool=False):
         if self.dispatch_barrier is None or reader is None:
             return
-        pending = self.dispatch_barrier()
+        pending = self.dispatch_barrier(tool=tool)
         if pending is None:
             return
         writer, frame_id, generation = self._bridge_requests[reader]
@@ -1040,7 +1040,7 @@ class PiModelAdapter:
                     raise asyncio.CancelledError
                 if done:
                     pending.result()
-                pending = self.dispatch_barrier()
+                pending = self.dispatch_barrier(tool=tool)
             notify(False)
 
     async def _handle_connection(self, reader, writer):
@@ -1058,7 +1058,9 @@ class PiModelAdapter:
                         return
                     request = json.loads(line)
                     self._bridge_requests[reader] = writer, request.get('id'), generation
-                    await self._await_dispatch(reader)
+                    # 只有模型上下文和只读元数据帧可在共享槽中处理；未知帧按工具处理。
+                    metadata = request.get('kind') in ('pi_context_view', 'pi_tool_budget', 'pi_skill_catalog')
+                    await self._await_dispatch(reader, tool=not metadata)
                     if request.get('kind') == 'pi_sandbox_command':
                         if request.get('token') != self._mcp_token:
                             return

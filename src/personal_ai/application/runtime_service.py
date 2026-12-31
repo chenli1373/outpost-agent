@@ -1092,12 +1092,19 @@ class RuntimeService:
         private = self._project_delivery_directory(task_id) if permission and permission.write_roots else None
         return requires_exclusive_turn(permission, private_delivery=private)
 
+    def _can_defer_project_lock(self, task_id, session_id, permission):
+        # 桌面派发默认携带项目授权；授权上限不是已经开始访问项目的证据。
+        return bool(permission and permission.project_root is not None and not permission.project_read_only
+                    and not permission.unattended and not permission.skill_scripts
+                    and self.runtime.inputs.has_work_receipt(task_id, session_id))
+
     def _schedule(self, task_id, session_id, *, permission=None, paused=False, overwrite=None, ordered_input=False, upload=None):
         # 首次响应必须反映提交时的队列状态，无需等到 Worker 开始运行或有新通知。
         initial_wait = None
         self.runtime.event(task_id, session_id, 'task_scheduled', {})
         if not paused and isinstance(self._slots, ExecutionSlots) and not self.runtime.dependencies.status(task_id):
-            exclusive = bool(overwrite) or self._exclusive_turn(task_id, permission)
+            exclusive = bool(overwrite) or (self._exclusive_turn(task_id, permission) and
+                (bool(upload) or not self._can_defer_project_lock(task_id, session_id, permission)))
             initial_wait = self._slots.wait_reason(exclusive, scheduled=self._scheduled_demands.values())
             if initial_wait:
                 self.runtime.execution_queue_state(task_id, session_id, initial_wait)
@@ -1418,6 +1425,10 @@ class RuntimeService:
                 self._notify_scheduler()
 
         exclusive = bool(overwrite)
+        deferred = False
+
+        def needs_lock():
+            return not deferred and self._exclusive_turn(task_id, permission)
 
         # 启动槽只核对输入，不能消耗等待提升。仅把实际排队时长结转到首次派发，
         # 不计准备上下文和执行耗时，后续模型回合重新排队。
@@ -1436,7 +1447,7 @@ class RuntimeService:
 
             while True:
                 await resume_event.wait()
-                exclusive = exclusive or self._exclusive_turn(task_id, permission)
+                exclusive = exclusive or needs_lock()
                 if isinstance(self._slots, ExecutionSlots):
                     self._scheduled_demands.pop(task_id, None)
                     startup_wait = await self._slots.acquire(
@@ -1449,7 +1460,7 @@ class RuntimeService:
                         waited = True
                         self.runtime.execution_queue_state(task_id, session_id)
                         queued = None
-                    if resume_event.is_set() and (exclusive or not self._exclusive_turn(task_id, permission)):
+                    if resume_event.is_set() and (exclusive or not needs_lock()):
                         if not startup:
                             startup_wait = None
                         return waited
@@ -1480,17 +1491,22 @@ class RuntimeService:
             await acquire_slot()
             turn_slot_held = True
 
-        def dispatch_barrier():
-            nonlocal turn_slot_held, pending_slot
+        def dispatch_barrier(*, tool=False):
+            nonlocal turn_slot_held, pending_slot, deferred
             if owner.cancelling() or owner.done():
                 raise asyncio.CancelledError
             if turn_slot_held:
-                if resume_event.is_set():
+                # 首次工具派发前先交还共享槽，再按原优先级排独占槽。两个 Worker
+                # 同时请求工具也不会各持一槽互等；同轮所有连接共用一次重排。
+                upgrade = tool and deferred and not exclusive
+                if upgrade:
+                    deferred = False
+                if not upgrade and resume_event.is_set():
                     return None
                 release_slot()
                 turn_slot_held = False
                 pending_slot = asyncio.create_task(reacquire())
-                self.runtime.event(task_id, session_id, "dispatch_paused", {})
+                self.runtime.event(task_id, session_id, "project_lock_requested" if upgrade else "dispatch_paused", {})
             if pending_slot is None:
                 raise StateConflict('当前模型回合已结束')
             return pending_slot
@@ -1518,7 +1534,7 @@ class RuntimeService:
                 await resume_event.wait()
 
         async def before_script_dispatch():
-            while pending := dispatch_barrier():
+            while pending := dispatch_barrier(tool=True):
                 await asyncio.shield(pending)
             self._require_discovery_authorization(task_id)
 
@@ -1623,7 +1639,7 @@ class RuntimeService:
                 def check_dispatch():
                     if reason := self._dispatch_permission_blocker(task_id, permission):
                         return reason
-                    if not exclusive and self._exclusive_turn(task_id, permission):
+                    if not exclusive and needs_lock():
                         return 'execution_scope_changed'
                     return None
 
@@ -1665,6 +1681,8 @@ class RuntimeService:
                 adapter.work_assignment = (task['mode'] == 'interactive' and not (scheduled or overwrite or upload)
                                            and self.runtime.inputs.has_work_receipt(task_id, session_id))
                 if adapter.work_assignment:
+                    deferred = (not exclusive and isinstance(self._slots, ExecutionSlots)
+                                and self._can_defer_project_lock(task_id, session_id, permission))
                     adapter.claim_replacement = partial(self.runtime.replace_generation, task_id,
                                                         render_assignment=ProjectWork.assignment_prompt)
                 self._steering_adapters[task_id] = adapter
