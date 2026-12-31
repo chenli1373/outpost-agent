@@ -7,13 +7,15 @@ import { createEditToolDefinition, createReadToolDefinition, createWriteToolDefi
 import { registerCreateOnlyWrite, type ApprovedOverwrite } from './create-only-write.mts';
 
 export type ProjectFile = { root: string; identity: string; path: string;
+  view?: 'stat' | 'search' | 'batch' | 'diff'; members?: string[];
   restoreText?: string; listing?: string; listingInfo?: Record<string, unknown>; before_sha256?: string | null; after_sha256?: string };
 const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const digest = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
 
 // Views are intentionally not native full-file evidence or reusable text reads.
 function view(text: string, coverage?: Record<string, unknown>) {
-  return { content: [{ type: 'text' as const, text }], details: { projectView: true, coverage } };
+  return { content: [{ type: 'text' as const, text }], details: { projectView: true,
+    coverage: { result_digest: digest(text), ...coverage } } };
 }
 
 async function searchLines(file: Awaited<ReturnType<typeof open>>, query: string, offset = 1, limit = 20) {
@@ -41,6 +43,89 @@ async function searchLines(file: Awaited<ReturnType<typeof open>>, query: string
     { kind: 'search', count: matches.length, next_offset: next ?? null, scan_incomplete: truncated, truncated: truncated || !!next });
 }
 
+// Only consume paths returned by policy. Never expand a model-provided pattern on disk here.
+async function readText(scope: ProjectFile) {
+  return withProjectFile(scope, false, false, async file => {
+    const before = await file.stat();
+    if (before.size > 256 * 1024) throw Error('文件过大，请分段读取');
+    const data = Buffer.alloc(before.size);
+    let used = 0;
+    while (used < data.length) {
+      const { bytesRead } = await file.read(data, used, data.length - used, used);
+      if (!bytesRead) throw Error('读取时文件已变化');
+      used += bytesRead;
+    }
+    const after = await file.stat();
+    if (after.nlink !== 1 || after.size !== before.size || after.ctimeMs !== before.ctimeMs) throw Error('读取时文件已变化');
+    if (data.includes(0)) throw Error('需要分段读取或不是文本文件');
+    const text = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(data);
+    return { text, sha: digest(data) };
+  });
+}
+
+async function groupView(scope: ProjectFile, query?: string) {
+  const info = scope.listingInfo;
+  const search = scope.view === 'search';
+  if (!info || (search && !query)) throw Error('缺少目录核对结果或检索词');
+  let partial = !!info.scan_incomplete, count = 0, checked = 0;
+  const rows: string[] = [];
+  const evidence = createHash('sha256');
+  const paths = scope.members ?? [];
+  for (const path of paths) {
+    const label = JSON.stringify(relative(scope.path, path));
+    let source;
+    try { source = await readText({ ...scope, path }); }
+    catch {
+      partial = true;
+      rows.push(`${label}：未读到，需逐文件核对`);
+      continue;
+    }
+    checked++;
+    evidence.update(label).update(source.sha);
+    const lines = search ? source.text.split('\n').flatMap((line, n) =>
+      line.includes(query!) ? [`${n + 1}: ${line}`] : []) : [source.text];
+    count += lines.length;
+    const value = lines.join('\n');
+    const cap = Math.floor(3600 / paths.length);
+    if (value.length > cap) partial = true;
+    rows.push(`${label}：${lines.length ? value.slice(0, cap) : '本文件无匹配'}${value.length > cap ? '…（已截断）' : ''}`);
+  }
+  const header = [`本页核对 ${checked}/${paths.length} 份文本，${search ? `命中 ${count} 行` : '按文件展示'}。`];
+  if (info.next_offset) header.push(`继续查找：offset=${info.next_offset}。`);
+  if (partial) header.push('覆盖不完整：目录、文件或片段未全部查看，请缩小范围或单独读取，不能推断全局结果。');
+  return view([...header, ...rows].join('\n'), { ...info, kind: scope.view, count, files_checked: checked,
+    scan_incomplete: partial, truncated: partial || !!info.next_offset, source_digest: evidence.digest('hex') });
+}
+
+async function compareView(scope: ProjectFile, offset = 1, limit = 40) {
+  const other = scope.members?.[0];
+  if (!other) throw Error('缺少已核对的对照文件');
+  const left = await readText(scope), right = await readText({ ...scope, path: other });
+  const { diffLines } = await import('diff');
+  const changes = diffLines(left.text, right.text, { maxEditLength: 2048, timeout: 500 });
+  if (!changes) throw Error('差异规模超限，需分段核对');
+  const lines: string[] = [];
+  let a = 1, b = 1;
+  for (const part of changes) {
+    if (part.added || part.removed) {
+      const start = part.added ? b : a;
+      const values = part.value.match(/[^\n]*\n|[^\n]+$/g) ?? [];
+      values.forEach((line, i) => lines.push(`${part.added ? '+' : '-'}${start + i}: ${JSON.stringify(line)}`));
+    }
+    if (!part.added) a += part.count;
+    if (!part.removed) b += part.count;
+  }
+  const page = lines.slice(offset - 1, offset - 1 + Math.min(limit, 40));
+  const next = offset - 1 + page.length < lines.length ? offset + page.length : null;
+  const clipped = page.some(line => line.length > 256);
+  const header = [lines.length ? `共 ${lines.length} 行增删（- 旧文件行号，+ 新文件行号）。` : '两份文件内容相同。'];
+  if (next) header.push(`下一页 offset=${next}。`);
+  if (clipped) header.push('长行已截断，请按原文件行号核对。');
+  return view([...header, ...page.map(line => line.slice(0, 256))].join('\n'), {
+    kind: 'diff', count: lines.length, files_checked: 2, next_offset: next,
+    truncated: clipped || !!next, scan_incomplete: clipped, source_digest: digest(left.sha + right.sha) });
+}
+
 export function registerProjectFiles(pi: ExtensionAPI, names: string[], files: Map<string, ProjectFile>,
   overwrites: Map<string, ApprovedOverwrite>) {
   const read = createReadToolDefinition(process.cwd());
@@ -51,13 +136,25 @@ export function registerProjectFiles(pi: ExtensionAPI, names: string[], files: M
     // The definitions have different input types. Keep their individual execute signatures.
     if (tool.name === 'read') pi.registerTool({ ...read,
       parameters: { ...read.parameters, properties: { ...read.parameters.properties,
+        view: { type: 'string', enum: ['stat', 'batch', 'search', 'diff'], description: 'stat 查文件大小和修改时间；目录用 batch 批量读文本、search 按 query 查正文；diff 比较两个文本文件。' },
+        compareTo: { type: 'string', description: '仅 diff 使用：path 是旧文件，compareTo 是新文件的绝对路径。' },
         glob: { type: 'string', maxLength: 128, description: '仅目录：按条目名匹配通配符，如 *.md，不含目录分隔符；用 depth 控制层数。' },
         depth: { type: 'integer', minimum: 1, maximum: 6, description: '仅限用户指定的项目目录，查找子目录的最大层数，默认 1。' },
         query: { type: 'string', description: '仅限授权项目。按目录条目名过滤或在文本文件内检索字面字符串。' } } },
       async execute(id, input, ...args) {
       const scope = files.get(id);
+      if (!scope && 'view' in input) throw Error('未取得项目读取授权');
       if (!scope) return read.execute(id, input, ...args);
       files.delete(id);
+      if (scope.view === 'stat') return withProjectFile(scope, false, false, async file => {
+        const meta = await file.stat();
+        return view(`普通文件，${meta.size} 字节，修改时间 ${meta.mtime.toISOString()}`,
+          { kind: 'stat', count: 1, files_checked: 1, truncated: false, scan_incomplete: false });
+      });
+      if (scope.view === 'diff') return compareView(scope, input.offset, input.limit);
+      if (scope.view === 'batch' || scope.view === 'search') {
+        return groupView(scope, 'query' in input && typeof input.query === 'string' ? input.query : undefined);
+      }
       if (scope.listing !== undefined) return view(scope.listing, scope.listingInfo);
       if ('query' in input && typeof input.query === 'string') {
         const query = input.query;

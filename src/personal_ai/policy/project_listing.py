@@ -35,11 +35,11 @@ def requested_directory(root, path, text, references, *, recursive=False):
     return False
 
 
-def view_depth(root, path, request, depth):
+def view_depth(root, path, request, depth, *, contents=False):
     """Intersect requested depth with the existing grant, never widen a sibling lookup."""
-    if not requested_directory(root, path, *request):
+    if not requested_directory(root, path, *request, recursive=contents):
         return 0
-    if depth > 1 and not requested_directory(root, path, *request, recursive=True):
+    if not contents and depth > 1 and not requested_directory(root, path, *request, recursive=True):
         return 1
     return depth
 
@@ -47,9 +47,10 @@ def view_depth(root, path, request, depth):
 def directory_page(scope, arguments, policy, *, permitted_depth=None):
     root, path = Path(scope['root']), Path(scope['path'])
     flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
-    query = arguments.get('query', '').casefold()
+    group = arguments.get('view') in {'search', 'batch'}
+    query = '' if arguments.get('view') == 'search' else arguments.get('query', '').casefold()
     start = arguments.get('offset', 1) - 1
-    limit = min(arguments.get('limit', 40), 64)
+    limit = min(arguments.get('limit', 40), 6 if group else 64)
     rows = []
     requested = arguments.get('depth', 1)
     depth = requested if permitted_depth is None else min(requested, permitted_depth)
@@ -83,7 +84,7 @@ def directory_page(scope, arguments, policy, *, permitted_depth=None):
                         children.append((name, meta))
                     elif directory and depth > 1:
                         depth_limited = True
-                    if query in name.casefold() and fnmatchcase(name, pattern):
+                    if (not group or not directory) and query in name.casefold() and fnmatchcase(name, pattern):
                         rows.append((str(candidate.relative_to(path)), None if directory else meta.st_size))
                 except (OSError, RuntimeError, ValueError):
                     incomplete = True
@@ -120,12 +121,15 @@ def directory_page(scope, arguments, policy, *, permitted_depth=None):
         visit(fd, path, depth)
     rows.sort()
     page = []
+    files = []
     chars = 0
     for name, size in rows[start:start + limit]:
         line = json.dumps([name + '/'] if size is None else [name, size], ensure_ascii=False)
         if chars + len(line) > 3600:
             break
         page.append(line)
+        if group:
+            files.append(str(path / name))
         chars += len(line)
     header = ['可见条目（名称、字节数；/ 表示目录；不含隐藏、链接和受限项）']
     if depth > 1:
@@ -142,6 +146,7 @@ def directory_page(scope, arguments, policy, *, permitted_depth=None):
     if more:
         header.append(f'下一页 offset={next_offset}')
     return '\n'.join(header + (page or ['本页无匹配项'])), {
+        **({'files': files} if group else {}),
         'kind': 'directory', 'depth': depth, 'count': len(page), 'next_offset': next_offset,
         'scan_incomplete': incomplete or depth_limited, 'truncated': incomplete or depth_limited or more,
     }

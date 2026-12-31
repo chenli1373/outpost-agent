@@ -684,6 +684,8 @@ class PiModelAdapter:
         if project_views and 'read' in names:
             guidance += (f'用户给出的项目相对路径以 {permission.project_root} 为根目录，不是交付目录。'
                          '仅当本项确需已有材料时，read 可分页查看用户明确给出的项目目录及条目大小；query 按名称片段过滤，glob 按条目名匹配通配符（如 *.txt），同目录找替代文件只看当前层。明确给出的目录可用 depth=2 至 6 查找多层子目录，'
+                         '目录正文检索用 view=search 加 query，批量查看文本用 view=batch，可组合 glob、depth，每页最多6份。'
+                         '文件信息用 view=stat；对比两份文本优先用一次 view=diff 而非分别通读，path 为旧文件，compareTo 为新文件绝对路径。'
                          '对文本文件则按字面匹配行。优先定位再按 offset、limit 局部读取，多个独立文件可在同一轮分别调用 read 并行读取；有下一页按提示继续，检索不全时说明范围。'
                          '目录和检索结果仅是线索，不是文件全文。')
         if delivery:
@@ -1568,18 +1570,23 @@ class PiModelAdapter:
                 return self._deny(call, 'edit_checkpoint_unavailable')
             project_file['restoreText'] = inverse.new_text
             decision = replace(decision, edit_preview={**decision.edit_preview, 'restores_call': inverse.source})
-        projection = name == 'read' and (permission.directory or 'query' in arguments)
+        view = arguments.get('view') if name == 'read' else None
+        projection = name == 'read' and (permission.directory or 'query' in arguments or view is not None)
+        members = []
         if projection:
             if (not browse or project_file is None or root != self._permission.project_root
                     or not self._policy.visible_project_entry(path)):
                 return self._deny(call, 'outside_project_view_scope')
+            if view and permission.directory != (view in {'search', 'batch'}):
+                return self._invalid_call(call, 'read_view_target_mismatch')
             if permission.directory:
                 request = self._runtime.project_view_request(self._task_id, self._session_id)
-                depth = view_depth(root, path, request, arguments.get('depth', 1))
+                depth = view_depth(root, path, request, arguments.get('depth', 1), contents=bool(view))
                 if not depth:
                     return self._deny(call, 'directory_not_requested')
                 try:
                     listing, info = await asyncio.to_thread(directory_page, project_file, arguments, self._policy, permitted_depth=depth)
+                    members = info.pop('files', [])
                     project_file.update(listing=listing, listingInfo=info)
                 except (ValueError, RuntimeError, OSError):
                     return self._deny(call, 'project_path_changed')
@@ -1587,6 +1594,15 @@ class PiModelAdapter:
                 if (not self._permission.review(call, binding, browse=True).directory
                         or not self._policy.review(call, binding, recheck=True).allowed):
                     return self._deny(call, 'project_trust_revoked')
+            if view == 'diff':
+                members = [arguments['compareTo']]
+            if view:
+                project_file['view'] = view
+            if members:
+                denial = await self._review_project_members(call, binding, reader, root, members)
+                if denial:
+                    return self._deny(call, denial)
+                project_file['members'] = members
         script_environment = script_workspace = script_inputs = None
         if decision.office_argv:
             if not self._policy.docker_sandbox.office_image:
@@ -1660,7 +1676,7 @@ class PiModelAdapter:
             self._task_id, self._session_id, call, model_call_id=self._model_call_id,
             status='dispatched', side_effect=binding.side_effect, edit_preview=decision.edit_preview,
             edit_snapshot=decision.edit_snapshot, script_environment=script_environment, script_workspace=script_workspace,
-            script_inputs=script_inputs, call_cost=len(web_urls) or 1)
+            script_inputs=script_inputs, call_cost=len(web_urls) or 1 + len(members))
         if record_id is None:
             if overwrite is not None:
                 self._tool_stop_reason = 'tool_budget_exhausted'
@@ -1694,6 +1710,26 @@ class PiModelAdapter:
                 name, decision.office_argv, decision.project_check, review.recheck, snapshot)
             return {'allowed': True, 'docker_sandbox': True}
         return {'allowed': True, **({'shell_argv': decision.shell_argv} if decision.shell_argv is not None else {})}
+
+    async def _review_project_members(self, call, binding, reader, root, members):
+        """A projection cannot turn permission to list names into permission to read bytes."""
+        reads = [ToolCall(call.id, 'read', {'path': member}) for member in members]
+        if self._tool_hooks is not None and 'before_tool_call' in self._tool_hooks.handlers:
+            for child in reads:
+                if denial := await self._run_before_tool_hook(child, binding, reader):
+                    return denial
+            await self._await_dispatch(reader)
+        for child in [call, *reads]:
+            path = Path(child.arguments['path'])
+            if not path.is_relative_to(root) or '..' in path.parts or not self._policy.visible_project_entry(path):
+                return 'outside_project_view_scope'
+            grant = self._permission.review(child, binding, browse=child is call)
+            if not grant.allowed:
+                return grant.reason
+            decision = self._policy.review(child, binding, require_existing_read=True, recheck=child is call)
+            if not decision.allowed:
+                return decision.reason
+        return None
 
     async def _execute_sandbox_command(self, call_id):
         if not isinstance(call_id, str) or call_id not in self._sandbox_approvals:
@@ -2055,7 +2091,11 @@ class PiModelAdapter:
                             content['evidence']['kind'] = 'projection'
                             if isinstance(view, dict):
                                 content['evidence'].update({k: view[k] for k in (
-                                    'kind', 'depth', 'count', 'next_offset', 'scan_incomplete', 'truncated') if k in view})
+                                    'kind', 'depth', 'count', 'next_offset', 'scan_incomplete', 'truncated',
+                                    'files_checked') if k in view})
+                                # Scope, filters, cursor and returned evidence must travel together.
+                                content['evidence']['evidence_digest'] = self._runtime.arguments_digest({
+                                    'request': tool_input, 'coverage': view, 'result': summary})
                     replay_write_output = self._runtime.finish_tool_call(
                         record_id, status=status, reason=reason,
                         side_effect=side_effect,

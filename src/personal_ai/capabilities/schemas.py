@@ -19,7 +19,7 @@ def validate_tool_call(arguments: Any, binding) -> str | None:
         if not isinstance(value, expected) or (expected is str and not value.strip()):
             return f'{name}_required'
     optional = {
-        'read': {'offset': int, 'limit': int, 'query': str, 'depth': int, 'glob': str},
+        'read': {'offset': int, 'limit': int, 'query': str, 'depth': int, 'glob': str, 'view': str, 'compareTo': str},
         'bash': {'cwd': str, 'timeout': int},
         'project_check': {'inputs': list, 'writes': list, 'timeout': int},
         'edit': {'overwrite': bool},
@@ -29,6 +29,15 @@ def validate_tool_call(arguments: Any, binding) -> str | None:
         if name in arguments and not isinstance(arguments[name], expected):
             return f'{name}_has_invalid_type'
     if binding.pi_name == 'read':
+        view = arguments.get('view')
+        if view not in {None, 'search', 'batch', 'stat', 'diff'}:
+            return 'invalid_read_view'
+        if (view == 'diff') != ('compareTo' in arguments) or (view == 'diff' and not arguments['compareTo'].strip()):
+            return 'invalid_comparison_target'
+        if view == 'search' and 'query' not in arguments:
+            return 'search_requires_query'
+        if view in {'diff', 'stat'} and arguments.keys() & {'query', 'depth', 'glob'}:
+            return 'invalid_file_view_filter'
         if 'depth' in arguments and (type(arguments['depth']) is not int or not 1 <= arguments['depth'] <= 6):
             return 'invalid_read_depth'
         if 'glob' in arguments:
