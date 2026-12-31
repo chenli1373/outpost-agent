@@ -242,7 +242,13 @@ class ApprovalReviewer:
                     '新片段字符数': len(call.arguments['new_text'])}
             title = f'局部编辑 {name}（{info["原片段字符数"]} → {info["新片段字符数"]} 字符）'
             role = '局部编辑。用户要求修改或修复且该文件与目标直接相关时才可批准。仅咨询、只读或不相关时拒绝。'
-            if call.arguments.get('restorePrevious') is True:
+            if 'restoreTo' in call.arguments:
+                target = call.arguments['restoreTo']
+                label = '首次编辑前' if target == 'start' else f'第 {target} 版'
+                info['恢复目标'] = label
+                title = f'将 {name} 恢复到本任务{label}'
+                role = '按指定检查点恢复文件全文。仅用户明确指定同一文件及相同恢复目标时批准，普通编辑、仅撤销上次修改或目标不明均拒绝。'
+            elif call.arguments.get('restorePrevious') is True:
                 title = f'撤销上次编辑 {name}'
                 role = '恢复原任务上次编辑前的全文。仅用户明确要求撤销该文件的上一次修改时批准，普通编辑、查看、撤销其他文件均拒绝。'
         else:

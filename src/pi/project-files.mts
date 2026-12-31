@@ -167,6 +167,8 @@ export function registerProjectFiles(pi: ExtensionAPI, names: string[], files: M
     } });
     if (tool.name === 'edit') pi.registerTool({ ...edit,
       parameters: { ...edit.parameters, properties: { ...edit.parameters.properties,
+        restoreTo: { anyOf: [{const: 'start', type: 'string'}, {type: 'integer', minimum: 1, maximum: 2147483647}],
+          description: '只在用户明确指定恢复原任务该文件时填写。首次编辑前填 start，指定交付版本填版本号。edits 传空数组，不与 restorePrevious 同用。' },
         restorePrevious: { type: 'boolean', description: '仅用户明确要求撤销本任务上次编辑时设 true，edits 传空数组。' } } },
       async execute(id, input, ...args) {
       const scope = files.get(id);

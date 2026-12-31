@@ -46,7 +46,7 @@ def work_failure_message(reason):
         'tool_policy_timeout': '工具权限核对超时。',
         'tool_policy_unavailable': '暂时无法核对工具权限。',
         'tool_execution_failed': '本轮没有成功的工具回执，无法确认任务完成。请查看工具记录及失败原因。',
-        'edit_checkpoint_unavailable': '当前任务没有可核验的上次编辑，或有操作尚未核实。未撤销文件。',
+        'edit_checkpoint_unavailable': '当前任务没有可核验的目标版本或连续编辑记录，或有操作尚未核实。未撤销文件。',
         'edit_checkpoint_changed': '文件已变化或无法逐字恢复。已保留当前文件，未执行撤销。',
         'tool_recovery_exhausted': '工具多次尝试仍未成功，已停止重复操作。请核对工具记录和已生成的部分成果。',
         'tool_budget_exhausted': '工具调用额度已用完。',
