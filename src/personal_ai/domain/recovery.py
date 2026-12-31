@@ -58,3 +58,85 @@ class Corrections:
         self.last_round = None
         self.rejected.clear()
         return True
+
+
+@dataclass(frozen=True)
+class ToolFailure:
+    tool: str
+    digest: str
+    status: str
+    reason: str
+    side_effect: str = 'none'
+    retryable: bool = False
+
+    @property
+    def action(self):
+        if self.status == 'unknown' or (self.status == 'timeout' and self.side_effect != 'none'):
+            return Recovery.VERIFY
+        if self.status == 'invalid':  # rejected by schema or deterministic preflight, not by permission
+            return Recovery.CORRECT
+        if self.status == 'partial' or self.reason in {'web_http_404', 'web_multiple_errors'}:
+            return Recovery.REPLAN
+        if self.status in {'failed', 'timeout'}:
+            if self.side_effect == 'none' and (self.retryable or self.status == 'timeout'):
+                return Recovery.BACKOFF
+            return Recovery.REPLAN
+        return Recovery.STOP
+
+
+ADVICE = {
+    Recovery.CORRECT: '参数未通过检查，工具未执行。根据工具定义和当前材料修正参数，不要放宽范围。',
+    Recovery.REPLAN: '不要原样重试。根据实际错误核对已有结果，保留成功项，只对缺项换用已获准的方法。',
+    Recovery.BACKOFF: '只读请求暂时失败。仍需要时可在剩余额度内重新提议一次，系统会重新审查。',
+    Recovery.VERIFY: '操作结果不确定，先核对副作用，不得重复执行。',
+    Recovery.ASK: '停止重复尝试。确需用户补充时按提问协议说明缺项，否则报告失败原因和已有成果。',
+    Recovery.STOP: '已停止重复尝试，说明未完成的部分及原因，不得报告成功。',
+}
+
+
+@dataclass
+class ToolRecovery:
+    """Bound corrective proposals per tool and round. Never dispatch a call here."""
+    rounds: dict[str, set[int]] = field(default_factory=dict)
+    blocked: set[tuple[str, str]] = field(default_factory=set)
+    retry: set[tuple[str, str]] = field(default_factory=set)
+    feedback: dict[Recovery, None] = field(default_factory=dict)
+
+    def failed(self, failure: ToolFailure, round_id: int):
+        key = failure.tool, failure.digest
+        rounds = self.rounds.setdefault(failure.tool, set())
+        rounds.add(round_id)
+        action = failure.action
+        if action not in (Recovery.STOP, Recovery.VERIFY):
+            if len(rounds) >= 4:
+                action = Recovery.STOP
+            elif len(rounds) == 3:
+                action = Recovery.ASK
+            elif key in self.blocked or key in self.retry:
+                action = Recovery.REPLAN
+        if action == Recovery.BACKOFF:
+            self.retry.add(key)
+        else:
+            self.blocked.add(key)
+        self.feedback[action] = None
+        return action
+
+    def admit(self, tool, digest):
+        key = tool, digest
+        if key in self.blocked or len(self.rounds.get(tool, ())) >= 3:
+            return Recovery.STOP
+        if key in self.retry:
+            self.retry.remove(key)
+            self.blocked.add(key)  # reserve before yielding; concurrent duplicates cannot both retry
+            return Recovery.BACKOFF
+        return None
+
+    def succeeded(self, tool, digest):
+        self.retry.discard((tool, digest))
+        self.blocked.discard((tool, digest))
+
+    def take_notice(self):
+        # Do not interpolate model input, external tool names, or raw diagnostics into system text.
+        actions = tuple(self.feedback)
+        self.feedback.clear()
+        return ''.join(ADVICE[action] for action in actions)

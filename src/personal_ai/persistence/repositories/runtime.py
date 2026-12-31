@@ -1842,11 +1842,23 @@ class RuntimeStore:
         """只核对本轮已交办工作。旧轮拒绝不影响续办，允许工具纠错后交付。"""
         with self.store.session() as db:
             row = db.execute("""SELECT min(reason) AS reason, count(DISTINCT reason) AS reasons,
-                       min(tool='read') AS only_reads FROM runtime_tool_calls WHERE task_id=? AND session_id=? AND model_call_id=?
-                HAVING count(*)>0 AND count(*)=sum(status='denied')""",
+                       min(tool='read') AS only_reads, max(status!='denied') AS attempted,
+                       min(status='failed' AND side_effect='none') AS harmless_failures
+                FROM runtime_tool_calls WHERE task_id=? AND session_id=? AND model_call_id=?
+                HAVING count(*)>0 AND count(*)=sum(status IN ('denied','failed','timeout','cancelled'))""",
                 (task_id, session_id, model_call_id)).fetchone()
+            # A superseded text draft is not the final result. Preserve its receipt and let
+            # the same owner's queued replacement run, never bypass a denial or a write.
+            if row and row['only_reads'] and row['harmless_failures']:
+                head = self.inputs.first(db, task_id)
+                if head:
+                    current = self.latest_input_detail(session_id, db=db)
+                    if not current.get('requires_file') and self.inputs.is_work_edit(db, head, current.get('input_id')):
+                        return None
         if row is None or not self.inputs.has_work_receipt(task_id, session_id):
             return None
+        if row['attempted']:
+            return 'tool_execution_failed'
         if row['only_reads'] and row['reasons'] == 1 and row['reason'] in CORRECTABLE_READ_ERRORS:
             return row['reason']
         if row['reasons'] == 1 and row['reason'] == 'command_not_authorized':

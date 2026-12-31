@@ -44,6 +44,8 @@ def work_failure_message(reason):
         'tool_hook_failed': '工具检查失败，未执行该操作。',
         'tool_policy_timeout': '工具权限核对超时。',
         'tool_policy_unavailable': '暂时无法核对工具权限。',
+        'tool_execution_failed': '本轮没有成功的工具回执，无法确认任务完成。请查看工具记录及失败原因。',
+        'tool_recovery_exhausted': '工具多次尝试仍未成功，已停止重复操作。请核对工具记录和已生成的部分成果。',
         'tool_budget_exhausted': '工具调用额度已用完。',
         'tool_proposal_limit': '工具请求次数已达上限。',
         'web_approval_not_granted': '联网请求未获授权。',

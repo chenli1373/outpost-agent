@@ -12,6 +12,14 @@ from ..policy.permissions import protected_project_path
 from .work_rules import project_directory
 
 
+# A path is a material reference, not a task identifier or a filesystem grant.
+_FILE_PATH = re.compile(r'(?<![\w./-])(?:\./)?((?:/?[\w.-]+/)+[\w.-]+\.[a-zA-Z0-9]{1,16})(?![a-zA-Z0-9_./-])')
+
+
+def _file_topics(text):
+    return {match[1] for match in _FILE_PATH.finditer(text)}
+
+
 class ProjectWork:
     def __init__(self, runtime: RuntimeStore, launch_directory: Path | None):
         self.runtime = runtime
@@ -120,6 +128,7 @@ class ProjectWork:
     @staticmethod
     def has_related_work(prompt, candidates):
         """仅提示 Main 存在主题线索，不据此读取正文、选定或续办任务。"""
+        paths = _file_topics(prompt)
         terms = {term for term in RuntimeStore.reference_terms(prompt) if len(term) >= 3}
         if not terms:
             return False
@@ -127,6 +136,8 @@ class ProjectWork:
             if row.get('permission_state') not in ('declared', 'authorized'):
                 continue
             title = row.get('display_title') or row['title'][:100]
+            if paths and not paths.intersection(_file_topics(row['title'])) and row['title'] not in prompt:
+                continue
             if terms.intersection(RuntimeStore.reference_terms(title)):
                 return True
         return False
@@ -164,6 +175,11 @@ class ProjectWork:
             named = [row for row in candidates if row['title'] and row['title'] in topic]
             if named:
                 return named[-8:]
+            # Weak word overlap cannot bind a specific disk path to an unrelated task.
+            # Keep explicit task titles/numbers above, including when a new output path is supplied.
+            paths = _file_topics(topic)
+            if paths:
+                return [row for row in candidates if paths.intersection(_file_topics(row['title']))][-8:]
             terms = RuntimeStore.reference_terms(topic)
             scores = []
             for row in candidates:

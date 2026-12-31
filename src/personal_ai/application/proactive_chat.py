@@ -553,7 +553,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                            '区分回复格式和交付载体。新建和续办（含 task_append）仅当本次明确要求生成、保存或修改文件时设置 requires_file=true。'
                            '要求排版、更新数据或引用输入材料不等于要求输出文件。历史产物仅有聊天回复时，修改原内容仍按聊天回复交付，除非用户明确改为文件。无文件交付依据时省略 requires_file。'
                            '用户明确改为只在聊天中交付、不保存文件时必须设置 requires_file=false；只回答补充问题而未变更交付方式时省略，沿用原要求。'
-                           '本轮目的是让已有任务改变交付内容或继续产出时，单项直接调用 delegate_work(action=resume)，'
+                           '已有文件不等于已有任务。直接指定当前项目的文件做修改，未指向先前任务或其成果时，用 action=current、target 为空；不要用文件路径或编辑内容续办。本轮目的是让已有任务改变交付内容或继续产出时，单项直接调用 delegate_work(action=resume)，'
                            '无论在做还是已完成。只说主题、没给编号也一样：target 逐字摘录本轮主题，不能从历史补编号，系统负责澄清。'
                            '不要先用 manage_work 查询或定位，它会结束本轮，无法交办修改。用户明确改变当前要求、不再需要原版本时设 replace_current=true；要求先完成再追加时设为 false。排除旧依据时设置 fresh_context=true，重建后原任务历史完全不可见。若指定保留部分旧材料，必须同时'
                            '用 context_quotes 逐字摘录该任务用户原话中仍适用的资料和要求，找不到指定原话就先澄清，不要清空原任务材料。普通补充、修改参数或格式不重建，省略 context_quotes，系统会自动传递本轮原文。'

@@ -26,7 +26,7 @@ from ...domain.calls import (
     ModelAuthenticationError, ModelDispatchBlocked, ModelProviderError,
     ModelTimeout, ModelTurn, ToolCall,
 )
-from ...domain.recovery import Corrections, Recovery, recovery_for
+from ...domain.recovery import Corrections, Recovery, ToolFailure, ToolRecovery, recovery_for
 from ...domain.session import Message
 from ...domain.usage import TOKEN_FIELDS
 from ...persistence.repositories.runtime import GLOBAL_WORK_RULES, PROJECT_WORK_RULES, GenerationReplaced, RuntimeStore
@@ -176,6 +176,7 @@ class PiModelAdapter:
         self._proposal_argument_digests = set()
         self._tool_stop_reason = None
         self._corrections = Corrections()
+        self._recovery = ToolRecovery()
         self._unsupported_project_command = False
         self._turn_started_output = False
         self._context_views = 0
@@ -389,6 +390,7 @@ class PiModelAdapter:
         self._web_evidence = WebEvidence()
         self._tool_stop_reason = None
         self._corrections = Corrections()
+        self._recovery = ToolRecovery()
         self._proposal_argument_digests.clear()
         self._unsupported_project_command = False
         self._turn_started_output = False
@@ -1064,6 +1066,7 @@ class PiModelAdapter:
                         else:
                             notice = (f'当前任务工具剩余额度：执行 {remaining[0]}，提议 {remaining[1]}。'
                                       '跨请求累计，失败计执行，拒绝计提议。任一为零即停止调用，按已有证据作答并说明缺口。额度不授予权限。')
+                        notice += self._recovery.take_notice()
                         result = {'allowed': True, 'context_chars_limit': task['context_chars_limit'],
                                   'budget_notice': notice + '优先使用已有证据，除非明确要求复查或内容可能变化，避免重复读取。不得编造结果。'}
                     elif request.get('kind') == 'pi_context_view':
@@ -1198,7 +1201,7 @@ class PiModelAdapter:
         try:
             await asyncio.wait((execution, disconnected), return_when=asyncio.FIRST_COMPLETED)
             if not execution.done():
-                uncertain = binding.adapter == 'harness' and binding.side_effect != 'none'
+                uncertain = binding.side_effect != 'none'
                 self._runtime.finish_tool_call(
                     record_id, status='unknown' if uncertain else 'cancelled',
                     reason='harness_worker_disconnected' if binding.adapter == 'harness' else 'mcp_worker_disconnected',
@@ -1206,6 +1209,8 @@ class PiModelAdapter:
                 )
                 return None
             result = execution.result()
+            if result.status == 'timeout' and binding.side_effect != 'none':
+                result = replace(result, status='unknown')
             if binding.pi_name == 'web_fetch' and call.arguments != request['arguments']:
                 result = replace(result, summary=result.summary + '\n已跳过本轮返回过 404 的地址，仅请求其余页面。')
             content = {'status': result.status, 'summary': result.summary}
@@ -1237,6 +1242,7 @@ class PiModelAdapter:
             self._runtime.finish_tool_call(
                 record_id, status=result.status, reason=reason,
                 side_effect=binding.side_effect, content=json.dumps(content, ensure_ascii=False))
+            self._recover_outcome(call, result.status, reason, binding.side_effect, retryable=result.retryable)
             if call.name == 'web_search' and result.status == 'ok' and self.search_sources:
                 self.search_sources(call.arguments.get('query'), result.data)
             visible = result.summary
@@ -1302,13 +1308,13 @@ class PiModelAdapter:
         if name == 'edit' and isinstance(arguments, dict):
             edits = arguments.get('edits')
             if not isinstance(edits, list) or len(edits) != 1 or not isinstance(edits[0], dict):
-                return self._deny(call, 'edit_requires_single_replacement')
+                return self._invalid_call(call, 'edit_requires_single_replacement')
             edit = edits[0]
             arguments = {**arguments, 'old_text': edit.get('oldText'), 'new_text': edit.get('newText')}
             call = ToolCall(call.id, name, arguments)
         schema_error = self._turn_registry.validate(call, binding)
         if schema_error:
-            return self._deny(call, schema_error)
+            return self._invalid_call(call, schema_error)
         if name in self.proposals:
             # Only the first proposal in a model turn is meaningful. The
             # proposal tool itself terminates the turn, so a second identical
@@ -1349,6 +1355,18 @@ class PiModelAdapter:
             request_count = len(web_urls) if name == 'web_fetch' else 1
             if task['tool_call_limit'] is not None and task['tool_calls'] + request_count > task['tool_call_limit']:
                 return self._deny(call, 'tool_budget_exhausted')
+        if self._recovery.rounds.get(name):
+            admission = self._recovery.admit(name, self._runtime.arguments_digest(arguments))
+            if admission == Recovery.STOP:
+                return self._invalid_call(call, 'tool_repeat_blocked')
+            if admission == Recovery.BACKOFF:
+                if reader is not None:
+                    connected, _ = await self._observe_while_connected(reader, asyncio.sleep(0.5))
+                    if not connected:
+                        return self._deny(call, 'tool_policy_unavailable')
+                else:
+                    await asyncio.sleep(0.5)
+                await self._await_dispatch(reader)
         if (binding.capability == 'skill.load' and isinstance(self._gateway, SkillInvocation)
                 and arguments['name'] in self._gateway.catalog and not self._gateway.offers(arguments['name'])):
             return self._deny(call, 'skill_path_not_activated')
@@ -1464,6 +1482,9 @@ class PiModelAdapter:
         if (decision.shell_argv or decision.office_argv) and not self._permission.skill_scripts:
             return self._deny(call, 'skill_script_not_authorized')
         if not decision.allowed:
+            if decision.reason in {'edit_requires_unique_exact_match', 'edit_requires_old_and_new_text',
+                                   'edit_has_no_changes', 'text_tool_cannot_create_archive'} and overwrite is None:
+                return self._invalid_call(call, decision.reason)
             if self._permission.unattended and decision.reason == 'overwrite_requires_explicit_authorization':
                 return self._deny(call, 'unattended_overwrite_not_authorized')
             if (decision.reason == 'overwrite_requires_explicit_authorization' and decision.edit_preview is not None
@@ -1788,6 +1809,32 @@ class PiModelAdapter:
                                  return_exceptions=True)
         return None
 
+    def _invalid_call(self, call, reason):
+        action = self._recover_outcome(call, 'invalid', reason, 'none')
+        decision = self._deny(call, reason)
+        if action:
+            decision['recovery'] = action.value
+        return decision
+
+    def _recover_outcome(self, call, status, reason, side_effect, *, retryable=False):
+        if (not self.work_assignment or self._permission is None or self._permission.unattended
+                or call.name in self.proposals or status in {'denied', 'cancelled'}):
+            return None
+        if status == 'ok' and call.name not in self._recovery.rounds:
+            return None
+        digest = self._runtime.arguments_digest(call.arguments)
+        if status == 'ok':
+            self._recovery.succeeded(call.name, digest)
+            return None
+        failure = ToolFailure(call.name, digest, status, reason, side_effect, retryable)
+        action = self._recovery.failed(failure, self._context_views)
+        self._event('tool_recovery', {'tool': call.name, 'call_id': call.id, 'action': action.value,
+                                      'attempt': len(self._recovery.rounds[call.name]), 'status': status})
+        if action in {Recovery.STOP, Recovery.VERIFY}:
+            stop = 'tool_result_missing' if action == Recovery.VERIFY else 'tool_recovery_exhausted'
+            self._tool_stop_reason = self._tool_stop_reason or stop
+        return action
+
     def _correct_read(self, call, reason):
         action = self._corrections.reject(call.arguments['path'], self._context_views)
         if action == Recovery.STOP:
@@ -1975,6 +2022,8 @@ class PiModelAdapter:
                                            if project_file is not None and isinstance(self._gateway, SkillInvocation)
                                            else ()),
                         content=json.dumps(content, ensure_ascii=False))
+                    if dispatched:
+                        self._recover_outcome(ToolCall(call_id, name, tool_input), status, reason, side_effect)
                     if name == 'read' and self._corrections.finished(call_id, status == 'ok' and was_dispatched):
                         self._event('tool_recovery', {'tool': name, 'action': 'resumed'})
                     if replay_write_output is not None:
