@@ -25,6 +25,8 @@ def install(db, *, conversation=False):
         db.execute('''CREATE INDEX IF NOT EXISTS work_observation_deadlines
             ON work_observation_controls(julianday(snoozed_until))''')
     else:
+        db.execute('''CREATE INDEX IF NOT EXISTS work_visible_order ON runtime_tasks(updated_at DESC,id DESC)
+            WHERE session_deleted_at IS NULL AND NOT session_archived''')
         db.execute('''CREATE TABLE IF NOT EXISTS work_sync_tasks (
             task INTEGER PRIMARY KEY REFERENCES runtime_tasks(id) ON DELETE CASCADE, sequence INTEGER NOT NULL)''')
         db.execute("""CREATE INDEX IF NOT EXISTS work_permission_deadlines ON runtime_permissions(julianday(expires_at))

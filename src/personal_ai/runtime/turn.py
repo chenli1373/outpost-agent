@@ -53,6 +53,7 @@ class ModelTurnRunner:
         model_call_id = self.runtime.start_model_call(
             task_id, session_id, turn_number, context_summary_through=context_summary_through,
         )
+        turn = None
         try:
             bind_model_call = getattr(self.adapter, 'bind_model_call', None)
             if bind_model_call is not None:
@@ -63,17 +64,25 @@ class ModelTurnRunner:
                 reset_context = getattr(self.adapter, 'reset_context', None)
                 if context_compacted and reset_context is not None:
                     await reset_context()
+                if asyncio.current_task().cancelling():
+                    raise asyncio.CancelledError
                 if context_summary_through is None:
                     self.runtime.apply_model_input(task_id, session_id, model_call_id)
                     turn = await self.adapter.send(messages, self.registry.list())
                 else:
                     summarize = getattr(self.adapter, 'send_context_summary', None)
                     turn = await (summarize(messages) if summarize else self.adapter.send(messages, ()))
+            # 适配器可能在清理连接时消化取消并返回迟到结果；提交前以执行任务为准。
+            if asyncio.current_task().cancelling():
+                raise asyncio.CancelledError
         except StaleModelResult:
             raise
         except asyncio.CancelledError:
             text = self.unfinished_text(model_call_id, cancelled=True) if finalize_reply and self.unfinished_text else None
-            self.runtime.finish_model_call(model_call_id, status='cancelled', stop_reason='cancelled', interrupted_text=text)
+            usage = (dict(tokens=turn.tokens, tokens_partial=turn.tokens_partial, token_usage=turn.token_usage)
+                     if turn is not None else {})
+            self.runtime.finish_model_call(model_call_id, status='cancelled', stop_reason='cancelled',
+                                           interrupted_text=text, **usage)
             raise
         except ContextLimit:
             self.runtime.finish_model_call(model_call_id, status='blocked', stop_reason='context_limit')

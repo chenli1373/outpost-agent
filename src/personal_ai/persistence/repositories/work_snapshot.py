@@ -31,8 +31,8 @@ def _index(db, owner, *, statuses=(), query=None, before_updated_at=None, before
     if before_updated_at is not None:
         if before_task_id is None:
             raise ValueError('before_task_id is required with before_updated_at')
-        conditions.append('(t.updated_at < ? OR (t.updated_at=? AND t.id<?))')
-        params.extend((before_updated_at, before_updated_at, before_task_id))
+        conditions.append('(t.updated_at,t.id) < (?,?)')
+        params.extend((before_updated_at, before_task_id))
     where = ' AND '.join(conditions)
     limit = max(1, min(int(limit), 4096))
     params.append(limit + 1)
@@ -41,30 +41,15 @@ def _index(db, owner, *, statuses=(), query=None, before_updated_at=None, before
         WHERE s.archived=0 AND s.work_thread=0
           AND NOT EXISTS (SELECT 1 FROM proactive_chat_sessions p WHERE p.session_id=s.id)
           AND NOT EXISTS (SELECT 1 FROM main_learning_exclusions x WHERE x.owner=s.id)
-    ), ranked_receipts AS (
-        SELECT l.task,m.id AS latest_receipt,m.session_id AS source_session,
-               row_number() OVER (PARTITION BY l.task ORDER BY m.id DESC) AS receipt_rank
-        FROM main_conversation_messages m
-        JOIN eligible_sessions s ON s.id=m.session_id
-        JOIN main_work_tasks l ON l.receipt=m.id
-        WHERE m.role='assistant'
-    ), owned AS (
-        SELECT task,latest_receipt,source_session FROM ranked_receipts WHERE receipt_rank=1
-    ), ranked_dispatches AS (
-        SELECT d.*, row_number() OVER (PARTITION BY d.task ORDER BY d.first_receipt,d.owner) AS dispatch_rank
-        FROM work_dispatch_sequences d
-        JOIN eligible_sessions s ON s.id=d.owner
-    ), dispatch AS (
-        SELECT * FROM ranked_dispatches WHERE dispatch_rank=1
     )
         SELECT t.id,v.sequence,t.status,t.created_at,t.updated_at,t.applied_revision,t.result_revision,t.input_revision,
             {SessionInputs.DESIRED_SQL} AS desired_revision,t.execution_priority,t.work_display,
-            owned.latest_receipt,dispatch.first_receipt,dispatch.origin,
+            owned.id AS latest_receipt,dispatch.first_receipt,dispatch.origin,
             (SELECT x.notice||':'||x.state||':'||coalesce(x.reply,'') FROM work_notice_state n JOIN work_presentations x ON x.notice=n.message
-             WHERE n.task=t.id AND n.receipt=owned.latest_receipt AND n.outcome=(
+             WHERE n.task=t.id AND n.receipt=owned.id AND n.outcome=(
                 SELECT max(e.id) FROM runtime_events e WHERE e.task_id=t.id AND e.type IN
                 ('session_finished','session_started','user_message','material_scope_reset'))) AS presentation,
-            coalesce(dispatch.owner,owned.source_session) AS source_session, p.directory,
+            coalesce(dispatch.owner,owned.session_id) AS source_session, p.directory,
             {WORK_TITLE_SQL} AS title,
             json_extract(o.proposal,'$.goal_summary') AS summary,
             (SELECT max(id) FROM runtime_events WHERE task_id=t.id) AS event_id,
@@ -79,11 +64,17 @@ def _index(db, owner, *, statuses=(), query=None, before_updated_at=None, before
             (SELECT reason FROM runtime_attempts WHERE task_id=t.id ORDER BY id DESC LIMIT 1) AS block_reason,
             g.updated_at AS grant_at,CASE WHEN g.state='authorized' AND
                 coalesce(julianday(g.expires_at),0)<=julianday('now') THEN 'expired' ELSE g.state END AS permission_state
-        FROM owned JOIN runtime_tasks t ON t.id=owned.task
+        FROM runtime_tasks t
+        JOIN main_conversation_messages owned ON owned.id=(
+            SELECT l.receipt FROM main_work_tasks l JOIN main_conversation_messages m ON m.id=l.receipt
+            JOIN eligible_sessions s ON s.id=m.session_id
+            WHERE l.task=t.id AND m.role='assistant' ORDER BY l.receipt DESC LIMIT 1)
         LEFT JOIN work_sync_tasks v ON v.task=t.id
         LEFT JOIN runtime_permissions g ON g.task_id=t.id
         LEFT JOIN runtime_project_sessions p ON p.task_id=t.id
-        LEFT JOIN dispatch ON dispatch.task=t.id
+        LEFT JOIN work_dispatch_sequences dispatch ON dispatch.task=t.id AND dispatch.owner=(
+            SELECT d.owner FROM work_dispatch_sequences d JOIN eligible_sessions s ON s.id=d.owner
+            WHERE d.task=t.id ORDER BY d.first_receipt,d.owner LIMIT 1)
         LEFT JOIN work_dispatch_operations o ON o.receipt=dispatch.first_receipt AND o.status='accepted'
             AND json_valid(o.proposal) AND NOT EXISTS (SELECT 1 FROM runtime_events e
                 WHERE e.task_id=t.id AND e.type='material_scope_reset')

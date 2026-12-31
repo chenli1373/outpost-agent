@@ -16,6 +16,7 @@ from markdown_it import MarkdownIt
 
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
+from .background_tasks import supervised_thread
 from .conversation_hardening import ExecutionAdmission
 from ..persistence.repositories.desktop_outbox import DesktopOutbox
 from .schedule_library import ScheduleLibrary, documents
@@ -155,6 +156,8 @@ class CalendarTasks:
                     plan_id INTEGER PRIMARY KEY REFERENCES calendar_plans(id) ON DELETE CASCADE,
                     owner INTEGER NOT NULL REFERENCES main_conversation_sessions(id) ON DELETE CASCADE)""")
             db.execute('CREATE INDEX IF NOT EXISTS calendar_timeline ON calendar_runs(due,plan_id)')
+            db.execute("""CREATE INDEX IF NOT EXISTS calendar_runnable ON calendar_runs(due,plan_id)
+                          WHERE status IN ('pending','running')""")
             db.execute('CREATE UNIQUE INDEX IF NOT EXISTS calendar_manual_requests ON calendar_runs(request_key)')
 
     @staticmethod
@@ -537,6 +540,11 @@ class CalendarTasks:
 
     def _enqueue(self, now):
         with self.store.session() as db:
+            # 空轮询不抢写锁；预查只用于跳过本轮，实际推进仍在事务内重新核对。
+            if not db.execute("""SELECT 1 FROM calendar_plans WHERE state='active' AND due<=?1
+                    UNION ALL SELECT 1 FROM calendar_runs WHERE status IN ('pending','running')
+                    AND due<=?1 LIMIT 1""", (now,)).fetchone():
+                return []
             db.execute('BEGIN IMMEDIATE')
             plans = db.execute("SELECT * FROM calendar_plans WHERE state='active' AND due<=?", (now,)).fetchall()
             for raw in plans:
@@ -839,7 +847,7 @@ class CalendarTasks:
     async def _execute_due(self, runtime, now, *, free, validate_model):
         if self.skills is not None:
             self._poll_sources(now)
-        for row in self._enqueue(now):
+        for row in await supervised_thread(self._enqueue, now):
             spec = json.loads(row['spec'])
             try:
                 manifest = self._job(spec)
