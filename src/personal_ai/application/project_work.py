@@ -186,7 +186,7 @@ class ProjectWork:
         if source or '.' in prompt:
             paths = _file_topics(prompt)
             named = self.runtime.delivered_file_owners(candidates, source or prompt, boundary, paths=paths,
-                                                       exact=bool(source))
+                                                       exact=bool(source), history=route.get('action') == 'resume')
             if named:
                 # A derivative can mention the source in its title without owning
                 # it. Check ownership before narrowing by the user's topic.
@@ -224,7 +224,10 @@ class ProjectWork:
             terms = RuntimeStore.reference_terms(topic)
             scores = []
             for row in candidates:
-                common = terms & RuntimeStore.reference_terms(row['title'])
+                # Batch siblings can share an identical request title. Rank by their
+                # individual visible names too, without granting authority to resume.
+                common = terms & (RuntimeStore.reference_terms(row['title']) |
+                                  RuntimeStore.reference_terms(row.get('display_title')))
                 if common:
                     scores.append((len(common), max(map(len, common)), row))
             if scores:

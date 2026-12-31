@@ -167,6 +167,7 @@ export function registerProjectFiles(pi: ExtensionAPI, names: string[], files: M
     } });
     if (tool.name === 'edit') pi.registerTool({ ...edit,
       parameters: { ...edit.parameters, properties: { ...edit.parameters.properties,
+        restoreTask: {type: 'string', minLength: 1, maxLength: 512, description: '仅用户明确要求同时恢复任务状态或历史要求时，与 restoreTo 一起填写，逐字摘录本轮要求恢复任务状态的原文。默认省略，只恢复文件。' },
         restoreTo: { anyOf: [{const: 'start', type: 'string'}, {type: 'integer', minimum: 1, maximum: 2147483647}],
           description: '只在用户明确指定恢复原任务该文件时填写。首次编辑前填 start，指定交付版本填版本号。edits 传空数组，不与 restorePrevious 同用。' },
         restorePrevious: { type: 'boolean', description: '仅用户明确要求撤销本任务上次编辑时设 true，edits 传空数组。' } } },

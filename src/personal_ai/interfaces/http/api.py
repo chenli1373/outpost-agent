@@ -2215,8 +2215,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         reason = ' '.join(str(event.get('reason') or '执行未正常完成').split())
                         pending = (runtime_store.pending_initial_authorizations(task_id=snapshot['task_id'], db=db)
                                    if reason == 'permission_not_authorized' else [])
+                        delivery = None
+                        if reason == 'file_delivery_missing':
+                            revision = db.execute('SELECT applied_revision FROM runtime_tasks WHERE id=?', (snapshot['task_id'],)).fetchone()[0]
+                            delivery = work_snapshot.delivery_failure(db, snapshot['task_id'], revision)
                         reason = (initial_authorization_hint(pending[0]['tool']) + '。' if pending else
-                                  work_failure_message(reason) or '本轮未正常完成，请打开任务核对执行记录。')
+                                  delivery or work_failure_message(reason) or '本轮未正常完成，请打开任务核对执行记录。')
                         lines += ['', '需要注意：', f'- {reason}']
                         if status in {'failed', 'interrupted', 'context_limit'}:
                             lines.append('- 原任务和已有产物已保留，可在任务会话中继续处理')
@@ -4332,7 +4336,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         raise StateConflict('没有可核对的来源，请检查原任务编号和名称。未执行。')
                     states = {'running': '处理中', 'completed': '已完成', 'blocked': '受阻', 'paused': '已暂停',
                               'failed': '失败', 'cancelled': '已取消', 'interrupted': '已中断'}
-                    lines = [f"{row['title'].splitlines()[0][:60]} · {Path(row['directory']).name} · "
+                    lines = [f"{(row.get('display_title') or row['title']).splitlines()[0][:60]} · {Path(row['directory']).name} · "
                              f"{states.get(row['status'], '待核对')} · {datetime.fromisoformat(row['updated_at']).astimezone():%m-%d %H:%M} "
                              f"（#{row['id']}）" for row in options]
                     instruction = (f'请回复「回执 #{receipt} 选择任务 #{options[0]["id"]}」，把任务编号换成所选项。'

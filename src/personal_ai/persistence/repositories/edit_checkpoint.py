@@ -12,6 +12,7 @@ class InverseEdit:
     old_text: str
     new_text: str
     steps: int
+    boundary: int | None
 
     def matches(self, preview):
         return bool(preview and preview.get('before_sha256') == self.before
@@ -31,7 +32,7 @@ def _version_outputs(db, task, session, version, through):
     return {number for _, number in verified_delivery(db, task, row[0]).matched}
 
 
-def previous(runtime, task, session, path, *, target=None):
+def previous(runtime, task, session, path, *, target=None, restore_state=False):
     # Find the last mutation first, then validate it. Never skip a newer write,
     # a pending operation or a missing snapshot to get to an older version.
     with runtime.store.session() as db:
@@ -48,6 +49,19 @@ def previous(runtime, task, session, path, *, target=None):
                 return None
             outputs = _version_outputs(db, task, session, target, detail['through_artifact'])
             if not outputs:
+                return None
+        boundary = None
+        if restore_state:
+            boundary = task_boundary(db, task, session, target, detail['through_artifact'])
+            if boundary is None:
+                return None
+            # Every edit in a joint request must select the same task snapshot.
+            if db.execute("""SELECT 1 FROM runtime_tool_calls c JOIN runtime_edit_previews p ON p.tool_record_id=c.id
+                    JOIN runtime_model_calls m ON m.id=c.model_call_id
+                    WHERE c.task_id=? AND c.session_id=? AND c.status!='denied'
+                    AND m.input_event_id=(SELECT max(id) FROM runtime_events WHERE session_id=? AND type='user_message')
+                    AND json_extract(p.preview,'$.restore_state') IS NOT NULL
+                    AND json_extract(p.preview,'$.restore_state')!=?""", (task, session, session, boundary)).fetchone():
                 return None
         rows = db.execute('''SELECT c.id,c.status,c.tool,p.preview,f.content,f.sha256,s.original,
                 a.id AS output,b.id AS checkpoint FROM runtime_tool_calls c
@@ -91,6 +105,60 @@ def previous(runtime, task, session, path, *, target=None):
             return None
         try:
             return InverseEdit(source, head['sha256'], last['before_sha256'],
-                               head['content'].decode('utf-8-sig'), original.decode('utf-8-sig'), steps)
+                               head['content'].decode('utf-8-sig'), original.decode('utf-8-sig'), steps, boundary)
         except UnicodeDecodeError:
             return None
+
+
+def task_boundary(db, task, session, target, through):
+    """Resolve a delivered result to its immutable transcript position, not a turn number."""
+    if target == 'start':
+        return 0
+    row = db.execute("""SELECT m.id FROM runtime_artifacts a JOIN runtime_messages m
+        ON m.session_id=a.session_id AND a.content_ref='runtime-message://'||m.id AND m.role='assistant'
+        WHERE a.task_id=? AND a.session_id=? AND a.version=? AND a.id<=?
+            AND a.kind='runtime_response' AND a.status IN ('ready','accepted')""",
+        (task, session, target, through)).fetchone()
+    return row[0] if row else None
+
+
+def commit_state(runtime, db, task, session, outputs, message, version):
+    """Only a reviewed edit which actually passed delivery can change the continuation."""
+    if not outputs:
+        return
+    rows = db.execute("""SELECT c.id,p.preview FROM runtime_file_snapshots f
+        JOIN runtime_tool_calls c ON c.id=f.tool_record_id AND c.status='ok' AND c.tool='edit'
+        JOIN runtime_edit_previews p ON p.tool_record_id=c.id
+        JOIN runtime_model_calls m ON m.id=c.model_call_id
+        WHERE c.task_id=? AND c.session_id=? AND f.artifact_id IN (SELECT value FROM json_each(?))
+            AND m.input_event_id=(SELECT max(id) FROM runtime_events WHERE session_id=? AND type='user_message')
+            AND json_extract(p.preview,'$.restore_state') IS NOT NULL""", (task, session, json.dumps(outputs), session))
+    for call, preview in rows:
+        data = json.loads(preview)
+        runtime._event(db, task, session, 'worker_state_restored', {
+            'tool_record_id': call, 'source_version': data['restore_target'], 'version': version,
+            'baseline': data['restore_state'], 'through': message})
+        # A compacted view may include superseded constraints. Keep its audit
+        # checkpoint but rebuild the next effective context from the active branch.
+        db.execute('DELETE FROM runtime_context_views WHERE session_id=?', (session,))
+        break
+
+
+def inactive_ranges(db, session, through=None):
+    """Walk the active ancestry. Restoring a prior branch can reselect an earlier result."""
+    gaps = []
+    for row in db.execute("""SELECT detail FROM runtime_events WHERE session_id=?
+            AND type='worker_state_restored' ORDER BY id DESC""", (session,)):
+        event = json.loads(row[0])
+        if through is None or event['through'] <= through:
+            gaps.append((event['baseline'], event['through']))
+            through = event['baseline']
+    return gaps
+
+
+def active(row, gaps):
+    # Current policy snapshots always win. Never replay old tool data, approvals
+    # or hooks when re-entering a checkpoint; the live file may have changed.
+    if not gaps or row['role'] == 'system' or row['id'] > gaps[0][1]:
+        return True
+    return row['role'] in ('user', 'assistant') and not any(lo < row['id'] <= hi for lo, hi in gaps)

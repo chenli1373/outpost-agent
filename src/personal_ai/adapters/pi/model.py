@@ -697,7 +697,7 @@ class PiModelAdapter:
         else:
             guidance += '请仅提议这些工具，每次执行仍需经过参数与权限审查。'
         if self.work_assignment and 'write' in self._active_tools:
-            guidance += ('仅用户明确要求撤销本任务上一次文件编辑时，使用 edit(path, restorePrevious=true, edits=[])。用户指定本任务第N版时改用 edit(path, restoreTo=N, edits=[])，恢复任务首次编辑前用 restoreTo="start"。仅恢复指定文件，不回滚外部操作。不能猜测旧内容或绕过检查点冲突。'
+            guidance += ('仅用户明确要求撤销本任务上一次文件编辑时，使用 edit(path, restorePrevious=true, edits=[])。用户指定本任务第N版时改用 edit(path, restoreTo=N, edits=[])，恢复任务首次编辑前用 restoreTo="start"。默认只恢复文件。用户明确要求一并恢复任务状态时，必须同时传 restoreTask，逐字引用当前用户关于恢复任务状态的原文。不要回滚外部操作。不能猜测旧内容或绕过检查点冲突。'
                          '普通文件的读取、新建、修改分别使用 read、write、edit，不要用 bash 探测路径或代替文件工具。'
                          '有先后顺序的操作逐步执行，收到前一步成功回执后再提议下一步。')
         if self.work_assignment and capabilities and self._runtime is not None:
@@ -1320,6 +1320,12 @@ class PiModelAdapter:
         inverse = None
         if name == 'edit' and isinstance(arguments, dict):
             edits = arguments.get('edits')
+            state_quote = arguments.get('restoreTask')
+            if 'restoreTask' in arguments:
+                if ('restoreTo' not in arguments or not self.work_assignment or not isinstance(state_quote, str)
+                        or not state_quote.strip() or len(state_quote) > 512
+                        or state_quote not in self._runtime.project_view_request(self._task_id, self._session_id)[0]):
+                    return self._invalid_call(call, 'invalid_restore_target')
             if arguments.get('restorePrevious') is True or 'restoreTo' in arguments:
                 target = arguments.get('restoreTo')
                 if 'restoreTo' in arguments and (target is None or arguments.get('restorePrevious')):
@@ -1331,7 +1337,8 @@ class PiModelAdapter:
                         or not self._permission.review(call, binding).allowed
                         or self._policy.replay_read_digests is not None):
                     return self._deny(call, 'edit_checkpoint_unavailable')
-                inverse = edit_checkpoint.previous(self._runtime, self._task_id, self._session_id, path, target=target)
+                inverse = edit_checkpoint.previous(self._runtime, self._task_id, self._session_id, path,
+                                                   target=target, restore_state=bool(state_quote))
                 if not inverse:
                     self._tool_stop_reason = 'edit_checkpoint_unavailable'
                     return self._deny(call, self._tool_stop_reason)
@@ -1573,7 +1580,8 @@ class PiModelAdapter:
                 return self._deny(call, 'edit_checkpoint_unavailable')
             project_file['restoreText'] = inverse.new_text
             decision = replace(decision, edit_preview={**decision.edit_preview, 'restores_call': inverse.source,
-                               'restore_steps': inverse.steps, 'restore_target': arguments.get('restoreTo', 'previous')})
+                               'restore_steps': inverse.steps, 'restore_target': arguments.get('restoreTo', 'previous'),
+                               'restore_state': inverse.boundary})
         view = arguments.get('view') if name == 'read' else None
         projection = name == 'read' and (permission.directory or 'query' in arguments or view is not None)
         members = []

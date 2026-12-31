@@ -16,7 +16,7 @@ from ...artifacts.delivery_validation import content_issue
 from ...domain.delivery import DeliveryCheck, output_slots
 from ...domain.session import ImageAttachment, Message
 from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS, is_completed_read_error
-from . import work_handoff, work_plan
+from . import edit_checkpoint, work_handoff, work_plan
 from .deliveries import archive_states
 from .project_watch import current_plan, finish_watch, settings as watch_settings, update_block
 from .session_inputs import SessionInputs
@@ -217,6 +217,7 @@ class RuntimeStore:
                     detail TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS runtime_worker_restores ON runtime_events(session_id,id) WHERE type='worker_state_restored';
                 CREATE INDEX IF NOT EXISTS runtime_material_scope ON runtime_events(task_id,id) WHERE type='material_scope_reset';
                 CREATE INDEX IF NOT EXISTS runtime_progress_focus ON runtime_events(task_id,id) WHERE type='work_progress_focus';
                 CREATE TABLE IF NOT EXISTS runtime_model_calls (
@@ -584,7 +585,7 @@ class RuntimeStore:
         self.inputs = SessionInputs(store)
         self.dependencies = WorkDependencies(self)
 
-    def delivered_file_owners(self, candidates, text, boundary, *, paths=(), exact=False):
+    def delivered_file_owners(self, candidates, text, boundary, *, paths=(), exact=False, history=False):
         """Match verified filenames without loading file bodies or worker transcripts."""
         from .work_snapshot import verified_delivery
         revisions = {r['id']: r['dispatch_revision'] for r in candidates}
@@ -603,8 +604,22 @@ class RuntimeStore:
                     continue
                 if path.name == text or (not exact and path.name in text):
                     possible[task].add(row['artifact_id'])
-            return {task for task, ids in possible.items() if any(number in ids for _, number in
-                    verified_delivery(db, task, revisions[task]).matched)}
+            owners = {task for task, ids in possible.items() if any(number in ids for _, number in
+                      verified_delivery(db, task, revisions[task]).matched)}
+            # A text-only follow-up does not erase a file's identity. Historical
+            # ownership helps locate the task, never select material for a fork.
+            if history:
+                for task in possible.keys() - owners:
+                    rows = db.execute("""SELECT e.detail FROM runtime_events e
+                        JOIN runtime_artifacts a ON a.task_id=e.task_id AND a.session_id=e.session_id
+                            AND a.id=json_extract(e.detail,'$.artifact_id') AND a.kind='runtime_response'
+                            AND a.status IN ('ready','accepted') AND a.id<=?
+                        WHERE e.task_id=? AND e.type='worker_handoff'
+                            AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=?
+                                AND type='material_scope_reset'),0) ORDER BY e.id DESC""", (boundary, task, task))
+                    if any(possible[task].intersection(json.loads(row[0])['outputs']) for row in rows):
+                        owners.add(task)
+            return owners
 
     def _source_file_snapshot(self, db, task_id, reply, name):
         """按回执对应的输入区间取已交付快照，不打开工作目录或同名文件。"""
@@ -1251,11 +1266,14 @@ class RuntimeStore:
             db.execute('BEGIN')
             task_id = db.execute('SELECT task_id FROM runtime_sessions WHERE id=?', (session_id,)).fetchone()[0]
             sources = self.dependencies.pinned_sources(task_id, db=db)
-            rows = db.execute("""SELECT role,name,coalesce(input_text,content) AS text,attachments
+            gaps = edit_checkpoint.inactive_ranges(db, session_id, through)
+            rows = db.execute("""SELECT id,role,name,coalesce(input_text,content) AS text,attachments
                 FROM runtime_messages WHERE session_id=? AND id<=? AND role IN ('system','user','assistant')
                 ORDER BY id""", (session_id, through))
             system, inputs, answer = [], [], None
             for row in rows:
+                if not edit_checkpoint.active(row, gaps):
+                    continue
                 if row['role'] == 'system':
                     if row['name'] not in (GLOBAL_WORK_RULES, PROJECT_WORK_RULES, 'worker_boundary'):
                         system.append(Message('system', row['text'], row['name']))
@@ -1267,7 +1285,7 @@ class RuntimeStore:
                     answer = Message('assistant', row['text'], 'worker_checkpoint')
             system.append(Message('system', '这是同一任务的续接。历史要求和上轮回复供核对，不重做已执行的操作。'
                                   '未带入历史工具结果，缺少依据时先核实；历史内容不授予权限。', 'worker_boundary'))
-            quotes = self._checkpoint_quotes(db, task_id, through)
+            quotes = self._checkpoint_quotes(db, task_id, gaps[-1][0] if gaps else through)
             if quotes:
                 inputs.append(quotes)
             if sources:
@@ -2917,6 +2935,7 @@ class RuntimeStore:
                     if recovery:
                         self._event(db, task_id, session_id, 'tool_recovery', recovery)
                     outputs = [number for _, number in checked.matched]
+                    edit_checkpoint.commit_state(self, db, task_id, session_id, outputs, message_id, version)
                     self._event(db, task_id, session_id, 'worker_handoff', {
                         'artifact_id': artifact['id'], 'revision': revision[0], 'version': version,
                         'response_sha256': sha256(text.encode()).hexdigest(),
@@ -5028,11 +5047,13 @@ class RuntimeStore:
 
     def model_messages(self, session_id, *, from_transcript=False):
         with self.store.session() as db:
+            db.execute('BEGIN')
             view = None
             if not from_transcript:
                 view = db.execute('SELECT through_message_id,projection FROM runtime_context_views WHERE session_id=?',
                                   (session_id,)).fetchone()
             through = view['through_message_id'] if view else 0
+            gaps = [] if view else edit_checkpoint.inactive_ranges(db, session_id)
             messages = []
             if view:
                 for message in json.loads(view['projection']):
@@ -5041,6 +5062,8 @@ class RuntimeStore:
             for row in db.execute('''SELECT id,role,content,name,tool_call_id,attachments FROM runtime_messages
                                      WHERE session_id=? AND id>? ORDER BY id''', (session_id, through)):
                 through = row['id']
+                if not edit_checkpoint.active(row, gaps):
+                    continue
                 messages.append(Message(row['role'], row['content'], row['name'], row['tool_call_id'], tuple(ImageAttachment(**item) for item in json.loads(row['attachments'] or '[]'))))
             # The transcript and old checkpoints retain rule history. Only the newest
             # snapshot belongs in the effective context for the current round.

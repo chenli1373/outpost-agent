@@ -86,6 +86,20 @@ def _index(db, owner, *, statuses=(), query=None, before_updated_at=None, before
     return rows[:limit], has_more
 
 
+def delivery_failure(db, task, revision):
+    check = verified_delivery(db, task, revision)
+    if not check.missing:
+        return None
+    last = db.execute("""SELECT c.status,c.reason FROM runtime_tool_calls c
+        JOIN runtime_model_calls m ON m.id=c.model_call_id AND m.task_id=c.task_id
+        JOIN runtime_events e ON e.id=m.input_event_id AND e.task_id=c.task_id AND e.type='user_message'
+        WHERE c.task_id=? AND json_extract(e.detail,'$.task_revision')=? AND c.tool IN ('write','edit')
+        ORDER BY c.id DESC LIMIT 1""", (task, revision)).fetchone()
+    if last and tuple(last) == ('denied', 'local_approval_denied'):
+        return '文件编辑未通过审批，该次修改未执行。请核对文件名和修改范围后再补充要求。'
+    return check.explanation()
+
+
 def verified_delivery(db, task, revision):
     """Use the final decision for this input, never a previous repair attempt or worker."""
     row = db.execute("""SELECT d.detail FROM runtime_events d
@@ -196,9 +210,8 @@ def _card(db, row, owner):
             AND e.id>(SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=e.task_id AND type='user_message')
             LIMIT 1''', (task,row['attempt_id'])).fetchone())
         if row['block_reason'] == 'file_delivery_missing':
-            check = verified_delivery(db, task, row['applied_revision'])
-            if check.missing:
-                item['failure_reason_text'] = check.explanation()
+            if explanation := delivery_failure(db, task, row['applied_revision']):
+                item['failure_reason_text'] = explanation
         if row['block_reason'] == 'user_input_required':
             question = db.execute('''SELECT m.content
                 FROM runtime_sessions s
