@@ -823,6 +823,10 @@ function boardAsset(entry,task,asset) {
   element(open,'small',`${version} ↗`);
 }
 function boardUtilities(host) {
+  const alerts=element(host,'section','','health-alerts');
+  alerts.setAttribute('role','status');
+  alerts.dataset.health='alerts';
+  refreshHealth();
   const sandbox=element(host,'details');const heading=element(sandbox,'summary','运行环境');
   const badge=element(heading,'span','','environment-header-status');
   element(badge,'span','核对中');
