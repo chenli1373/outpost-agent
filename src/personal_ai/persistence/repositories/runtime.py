@@ -19,6 +19,7 @@ from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS, 
 from .work_outcome import target_reference
 from . import edit_checkpoint, work_handoff, work_plan
 from .deliveries import archive_states
+from .desktop_outbox import DesktopOutbox
 from .project_watch import current_plan, finish_watch, settings as watch_settings, update_block
 from .session_inputs import SessionInputs
 from .work_dependencies import WorkDependencies
@@ -53,6 +54,7 @@ class RuntimeStore:
         self.store = store
         self.office_grants = {}  # 仅限当前运行实例，服务重启后不恢复执行权。
         with store.session() as db:
+            DesktopOutbox.install(db)
             db.executescript('''
                 CREATE TABLE IF NOT EXISTS runtime_file_revisions (
                     input_id INTEGER PRIMARY KEY REFERENCES runtime_messages(id) ON DELETE CASCADE,
@@ -2764,7 +2766,7 @@ class RuntimeStore:
             return self._record_artifact(db, task_id, session_id, kind, format, content_ref, version, _now(), status)
 
     def record_delivery(self, task_id, artifact_id, *, channel, target='', idempotency_key,
-                        status='pending', request_digest=None, retry_allowed=False):
+                        status='pending', request_digest=None, retry_allowed=False, db=None):
         """Create one delivery attempt without replacing an earlier attempt."""
         if status not in {'pending', 'sending', 'sent', 'failed', 'unknown', 'not_delivered', 'cancelled'}:
             raise ValueError(f'未知的交付状态：{status}')
@@ -2772,7 +2774,7 @@ class RuntimeStore:
             raise ValueError('交付渠道和幂等键不能为空')
         columns = ("id,task_id,artifact_id,channel,target,idempotency_key,status,"
                    "request_digest,external_receipt,error_category,retry_allowed,started_at,finished_at")
-        with self.store.session() as db:
+        with (self.store.session() if db is None else nullcontext(db)) as db:
             # The idempotency key is a request identity, not merely a lookup hint.
             # Validate an existing receipt before returning it, otherwise a caller
             # could accidentally reuse a key for another artifact or target.
@@ -2805,10 +2807,10 @@ class RuntimeStore:
             return dict(row)
 
     def finish_delivery(self, delivery_id, status, *, external_receipt=None, error_category=None,
-                        retry_allowed=False):
+                        retry_allowed=False, db=None):
         if status not in {'sent', 'failed', 'unknown', 'not_delivered', 'cancelled'}:
             raise ValueError(f'交付完成状态无效：{status}')
-        with self.store.session() as db:
+        with (self.store.session() if db is None else nullcontext(db)) as db:
             current = db.execute('''SELECT id,task_id,artifact_id,channel,target,idempotency_key,status,
                     request_digest,external_receipt,error_category,retry_allowed,started_at,finished_at
                 FROM runtime_delivery_attempts WHERE id=?''', (delivery_id,)).fetchone()
@@ -4859,10 +4861,10 @@ class RuntimeStore:
                         claimed.append({'task_id': task_id, 'status': status})
         return claimed
 
-    def claim_desktop_outcome(self, task_id, session_id, status, *, input_id=None):
+    def claim_desktop_outcome(self, task_id, session_id, status, *, input_id=None, expected=None, db=None):
         if status == 'cancelled':
             return False
-        with self.store.session() as db:
+        with (self.store.session() if db is None else nullcontext(db)) as db:
             row = db.execute('''
                 WITH outcome AS (
                     SELECT e.id FROM runtime_tasks t JOIN runtime_events e ON e.task_id=t.id
@@ -4883,7 +4885,7 @@ class RuntimeStore:
                 )
                 INSERT INTO runtime_events(task_id,session_id,type,detail,created_at)
                 SELECT :task_id,:session_id,'desktop_reminder_queued',json_object('outcome_event_id',outcome.id),:now
-                FROM outcome WHERE EXISTS (
+                FROM outcome WHERE (:expected IS NULL OR outcome.id=:expected) AND EXISTS (
                     SELECT 1 FROM runtime_events e WHERE e.id=outcome.id AND json_extract(e.detail,'$.status')=:status
                         AND coalesce(json_extract(e.detail,'$.watch'),0)=0
                 ) AND NOT EXISTS (
@@ -4892,7 +4894,7 @@ class RuntimeStore:
                 )
                 RETURNING json_extract(detail,'$.outcome_event_id')
             ''', {'task_id': task_id, 'session_id': session_id, 'status': status,
-                  'input_id': input_id, 'now': _now()}).fetchone()
+                  'input_id': input_id, 'now': _now(), 'expected': expected}).fetchone()
             return row[0] if row else None
 
     def background_confirmations(self, *, db=None):
@@ -5613,9 +5615,9 @@ class RuntimeStore:
 
     @staticmethod
     def _event(db, task_id, session_id, event_type, detail, *, created_at=None):
-        db.execute('''INSERT INTO runtime_events(task_id,session_id,type,detail,created_at)
+        return db.execute('''INSERT INTO runtime_events(task_id,session_id,type,detail,created_at)
                       VALUES (?,?,?,?,?)''', (task_id, session_id, event_type,
-                                               json.dumps(detail, ensure_ascii=False), created_at or _now()))
+                                               json.dumps(detail, ensure_ascii=False), created_at or _now())).lastrowid
 
     def finish(self, task_id, session_id, status, *, reason=None, context_preflight=None):
         with self.store.session() as db:
@@ -5657,7 +5659,19 @@ class RuntimeStore:
         if evidence is not None:
             detail['replay_evidence'] = evidence
         finish_watch(self, db, task_id, session_id, detail)
-        self._event(db, task_id, session_id, 'session_finished', detail)
+        outcome = self._event(db, task_id, session_id, 'session_finished', detail)
+        if status in {'completed', 'failed', 'iteration_limit', 'output_limit', 'context_limit'} and not detail.get('watch'):
+            # 仅为已启用本地通知的运行环境保存定位；恢复不扫描或补推历史结果。
+            if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='work_notification_preferences'").fetchone():
+                from .work_notices import delivery_mode
+                if delivery_mode(db) == 'system':
+                    event = db.execute("""SELECT json_extract(e.detail,'$.input_id') FROM runtime_events e
+                        JOIN runtime_tasks t ON t.id=e.task_id WHERE e.task_id=? AND e.session_id=?
+                        AND e.type='user_message' AND (t.notify_completion OR ?!='completed')
+                        ORDER BY e.id DESC LIMIT 1""", (task_id, session_id, status)).fetchone()
+                    if event:
+                        DesktopOutbox.enqueue(db, 'runtime', dict(task_id=task_id, session_id=session_id,
+                            input_id=event[0], status=status, outcome=outcome), datetime.fromisoformat(now).timestamp() + 3600)
 
     def cancel_blocked(self, task_id):
         """受阻任务已没有运行中的协程，按当前执行轮次原子收口，不推断在途操作结果。"""

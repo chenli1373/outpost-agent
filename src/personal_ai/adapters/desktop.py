@@ -50,12 +50,10 @@ class DesktopNotifications:
         job = self._queue(self._send(plan_id, title, 'schedule-notice'))
 
         def completed(task):
-            if task.cancelled():
+            if task.cancelled() or task.exception() is not None:
                 on_result('unknown')
-            elif task.exception() is not None:
-                on_result('failed')
             else:
-                on_result('shown' if task.result() else 'failed')
+                on_result('suppressed' if task.result() is None else 'shown' if task.result() else 'failed')
 
         job.add_done_callback(completed)
         return True
@@ -79,7 +77,7 @@ class DesktopNotifications:
         if not self.available or not suggestion.get('task_ids'):
             return
         title = f"{suggestion.get('label', '工作观察')}：{suggestion.get('titles', [''])[0]}"[:120]
-        self._queue(self._send(suggestion['task_ids'][0], title, 'runtime-show'))
+        return self._queue(self._send(suggestion['task_ids'][0], title, 'runtime-show'))
 
     def _queue(self, send):
         job = asyncio.create_task(send)
@@ -107,7 +105,7 @@ class DesktopNotifications:
                 # 先取得已在启动的进程句柄，再由 finally 终止并回收。
                 process = await startup
                 raise
-            code = await process.wait()
+            code = await asyncio.wait_for(process.wait(), timeout=135)
             if code == 3:
                 return None  # 前台或系统免打扰，不能记为已送达。
             if code:
@@ -116,6 +114,8 @@ class DesktopNotifications:
             return True
         except OSError as error:
             logger.warning('桌面通知进程失败 (%s)', type(error).__name__)
+            if process is not None:
+                raise
             return False
         finally:
             if process is not None and process.returncode is None:

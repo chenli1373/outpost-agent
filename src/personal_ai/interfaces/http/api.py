@@ -29,6 +29,8 @@ from pydantic import AwareDatetime, BaseModel, Field, ValidationError, field_val
 
 from ...persistence.migration import backup_dispatch_upgrade
 from ...application.desktop_documents import Upload
+from ...application.desktop_notices import CompanionNotices, RuntimeNotices, dispatch_desktop, track_banner
+from ...persistence.repositories.desktop_outbox import DesktopOutbox
 from ...application.model_connections import ModelConnectionInput, ModelConnectionStore
 from ...application.document_routing import classify_request
 from ...application.background_tasks import BackgroundSupervisor, ChannelClock, supervised_thread
@@ -1192,6 +1194,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     intake_pause_generation = dict.fromkeys(workflows, 0)
     clawbot = None
     calendar_tasks = None
+    runtime_notices = companion_notices = observation_notices = None
     background_supervisor = None
 
     async def run_exclusive(job, *args):
@@ -1953,9 +1956,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                                              validate_model=frozen_runner)
         if calendar_tasks is not None:
             await calendar_tasks.tick(runtime_service, datetime.now(timezone.utc).timestamp(),
-                                      free=dispatch_free() and not runtime_runnable(), validate_model=frozen_runner,
-                                      notify=(desktop_notifications.scheduled if desktop_notifications is not None
-                                              and desktop_notifications.available else None))
+                                      free=dispatch_free() and not runtime_runnable(), validate_model=frozen_runner)
+
+    async def desktop_notice_tick():
+        if calendar_tasks is not None:
+            dispatch_desktop(calendar_tasks.notices, desktop_notifications, getattr(desktop_notifications, 'scheduled', None))
+        if runtime_notices is not None:
+            runtime_notices.dispatch()
+        companion_notices.dispatch()
+        if observation_notices is not None:
+            dispatch_desktop(observation_notices, desktop_notifications, send_observation_notice)
 
     async def companion_tick():
         nonlocal chat_job, proactive_defer_pending
@@ -2085,7 +2095,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @asynccontextmanager
     async def lifespan(app):
-        nonlocal store, memory, evaluations, skill_sets, persona, runtime_service, auto_revisions, discovery, proactive, chat_job, skill_library, package_candidates, package_comparisons, material_inbox, clawbot, calendar_tasks, background_supervisor
+        nonlocal store, memory, evaluations, skill_sets, persona, runtime_service, auto_revisions, discovery, proactive, chat_job, skill_library, package_candidates, package_comparisons, material_inbox, clawbot, calendar_tasks, background_supervisor, runtime_notices, companion_notices, observation_notices
         with (state / 'service.lock').open('a') as lock:
             try:
                 acquire_lock(lock, blocking=False)
@@ -2098,6 +2108,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             discovery = DiscoveryRecords(store)
             proactive = ProactiveChatRecords(store, notice_failure=_notice_failure)
             proactive.restart()
+            companion_notices = CompanionNotices(proactive, desktop_notifications, lambda: main_reply_lock.locked()
+                or any(expires > monotonic() for expires in foreground_chat_clients.values()))
+            if managed_runtime or isinstance(runtime_service, RuntimeService):
+                observation_notices = DesktopOutbox(store, 'work-observer', prepare_observation_notice)
             memory = Memory(store)
             skill_sets = {}
             for inbox, workflow in workflows.items():
@@ -2119,6 +2133,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             persona = PersonaStore(store, persona_file)
             if managed_runtime:
                 runtime_store = RuntimeStore(store)
+                runtime_notices = RuntimeNotices(runtime_store, desktop_notifications)
                 calendar_tasks = CalendarTasks(store, project_archive_root or state / "outputs",
                                                skills=ScheduledSkills(skill_library, sandbox), runtime=runtime_store, conversations=proactive)
 
@@ -2275,6 +2290,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     snapshot = deliver_work_receipt(event)
                     if snapshot:
                         replies.submit(snapshot, event)
+                    if event['status'] not in {'blocked', 'awaiting_user'}:
+                        runtime_notices.dispatch()
+                        return
                     if not work_banners_enabled():
                         return
                     task = runtime_store.task(event['task_id'])
@@ -2286,44 +2304,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     if event['status'] == 'blocked' and any(
                             item['task_id'] == task['id'] for item in runtime_store.pending_initial_authorizations()):
                         return
-                    if event['status'] == 'completed' and not task['notify_completion']:
-                        return
                     if outcome_id := runtime_store.claim_desktop_outcome(
                             task['id'], event['session_id'], event['status'], input_id=event.get('input_id')):
-                        # 失败提醒不是交付，不能把上一轮产物再次登记为已送达。
-                        artifact = (snapshot['result'] if snapshot and event['status'] == 'completed'
-                                    and snapshot['outcome'] == outcome_id else None)
-                        delivery = None
-                        if artifact:
-                            delivery = runtime_store.record_delivery(
-                                task['id'], artifact['id'], channel='desktop', target='desktop',
-                                idempotency_key=f'desktop:{task["id"]}:{outcome_id}',
-                                status='sending')
-                        try:
-                            job = desktop_notifications.finished(dict(event, outcome=outcome_id))
-                        except Exception as error:
-                            if delivery:
-                                runtime_store.finish_delivery(delivery['id'], 'unknown',
-                                                               error_category=type(error).__name__, retry_allowed=True)
-                            raise
-                        else:
-                            if delivery:
-                                # 提交异步发送不等于已提醒；进程失败和退出取消保留真实状态。
-                                def delivered(result):
-                                    if result.cancelled():
-                                        status = 'unknown'
-                                    else:
-                                        delivered_ok = False if result.exception() else result.result()
-                                        status = 'not_delivered' if delivered_ok is None else 'sent' if delivered_ok else 'failed'
-                                    try:
-                                        runtime_store.finish_delivery(delivery['id'], status)
-                                    except (KeyError, StateConflict):
-                                        logger.info('桌面通知记录已移除或状态已变更，忽略迟到回执')
-
-                                if job is not None:
-                                    job.add_done_callback(delivered)
-                                else:
-                                    runtime_store.finish_delivery(delivery['id'], 'unknown')
+                        desktop_notifications.finished(dict(event, outcome=outcome_id))
 
                 def check_runtime_dependencies(item, *, task_id=None, selected_model=None):
                     required = set(item['dependencies']['capabilities'])
@@ -2550,6 +2533,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             cadence = min(interval, 1) if calendar_tasks is not None else interval
             wake.register(background_supervisor, 'scheduler', runtime_tick, interval=cadence)
             wake.register(background_supervisor, 'calendar', calendar_tick, interval=cadence)
+            wake.register(background_supervisor, 'desktop-notices', desktop_notice_tick, interval=cadence)
             wake.register(background_supervisor, 'work-observer', observer_tick, interval=300, on_wake=False)
             wake.register(background_supervisor, 'companion', companion_tick, interval=cadence)
             wake.register(background_supervisor, 'memory', memory_tick, interval=cadence)
@@ -2919,6 +2903,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     'pending_approval': len(approvals), 'needs_attention': len(attention - approvals),
                     'suggestions': suggestions}
 
+        def prepare_observation_notice(db, ref, now, attempt):
+            if not work_banners_enabled(db):
+                return None
+            suggestions = work_proactivity.evaluate(db, work_sessions(db), limit=6)
+            return next(((item,) for item in suggestions if item['id'] == ref['id']
+                         and item['revision'] == ref['revision']), None)
+
+        def send_observation_notice(item, ack):
+            return track_banner(desktop_notifications.work_observation(item), ack)
+
         def notify_main_work_observation():
             """Send at most one new evidence-backed work reminder per cycle.
 
@@ -2936,8 +2930,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         return
                     suggestions = work_proactivity.evaluate(db, work_sessions(db), limit=6)
                     reminder = next((item for item in suggestions if work_proactivity.claim_notification(db, item)), None)
+                    if reminder is not None:
+                        DesktopOutbox.enqueue(db, 'work-observer',
+                            dict(id=reminder['id'], revision=reminder['revision']), datetime.now().timestamp() + 300)
                 if reminder is not None:
-                    desktop_notifications.work_observation(reminder)
+                    dispatch_desktop(observation_notices, desktop_notifications, send_observation_notice)
             except (OperationalError, KeyError, TypeError, ValueError):
                 logger.info('工作观察暂不能发送桌面提醒')
 
@@ -6353,15 +6350,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if current != selection:
                 raise StateConflict('主会话模型配置已变化，请重新发送')
         def notify_proactive(message_id):
-            if main_reply_lock.locked():
-                return 'suppressed'  # 仅在陪伴会话保留未读，不打断前台工作。
-            if clawbot is not None and clawbot.status == 'connected':
+            # 连接器保留自身送达协议；桌面补发绝不再次触发外部通道。
+            companion_notices.dispatch()
+            if not main_reply_lock.locked() and clawbot is not None and clawbot.status == 'connected':
                 clawbot.connector.enqueue_proactive_reminder(message_id)
-            if desktop_notifications is None or not desktop_notifications.available:
-                return 'unavailable'
-            if any(expires > monotonic() for expires in foreground_chat_clients.values()):
-                return 'suppressed'
-            return desktop_notifications.proactive(proactive.proactive_session()['id'])
 
         # 用户回复和自动 Companion 都是独立的聊天 lane，不与 Worker
         # 争抢执行槽；只有有副作用的工作流沿用 auxiliary。

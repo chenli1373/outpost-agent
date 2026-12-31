@@ -30,6 +30,7 @@ class StaleQuestion(StateConflict):
 class ProactiveChatRecords(WorkContext):
     def __init__(self, store, *, clock=None, interval=None, notice_failure=None):
         self.notice_failure = notice_failure
+        self.enqueue_desktop = None
         self.store = store
         self.clock = clock or (lambda: datetime.now().astimezone())
         self.interval = interval or random.uniform
@@ -1647,6 +1648,8 @@ class ProactiveChatRecords(WorkContext):
             sleep_sent = state['sleep_sent_count'] if same_day else 0
             sleep_sent += int(proactive and not self._window(state, completed_at)[0])
             if proactive:
+                if self.enqueue_desktop is not None:
+                    self.enqueue_desktop(db, generation, message_id, row['proactive_session_id'], completed_at)
                 reason = (recall or {}).get('diagnostics', {}).get('proactive_reason', 'send')
                 opportunities.finish(db, generation, completed_at, status='sent', reason=reason, message=message_id)
                 next_due = self._due(db, completed_at, dict(state, sleep_sent_count=sleep_sent))

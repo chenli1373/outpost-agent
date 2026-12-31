@@ -225,7 +225,8 @@ def show_calendar(call_api, request, *, display, confirm):
                     f"{delivery.get(run['delivery'], run['delivery'])}")
             if run['reason']:
                 display(f"  {_REASONS.get(run['reason'], '未能正常完成，请核对任务记录。')}")
-            notice = {'queued': '正在通知', 'shown': '已通知', 'failed': '通知失败',
+            notice = {'pending': '等待通知', 'suppressed': '无需通知',
+                      'queued': '正在通知', 'shown': '已通知', 'failed': '通知失败',
                       'unknown': '通知结果未知', 'unavailable': '桌面通知不可用'}
             if run['notice'] in notice:
                 display(f"  {notice[run['notice']]}")

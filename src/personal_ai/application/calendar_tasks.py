@@ -17,6 +17,7 @@ from markdown_it import MarkdownIt
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from .conversation_hardening import ExecutionAdmission
+from ..persistence.repositories.desktop_outbox import DesktopOutbox
 from .schedule_library import ScheduleLibrary, documents
 from .scheduled_job import JobManifest, evaluate_answer, prepare_agent_prompt
 DEFAULT_TIMEZONE = 'Asia/Shanghai'
@@ -115,6 +116,7 @@ class CalendarTasks:
         self.next_poll = {}
         self.store = store
         self.output_root = Path(output_root)
+        self.notices = DesktopOutbox(store, 'calendar', self._prepare_notice, self._project_notice)
         self.library = ScheduleLibrary(store, self.output_root)
         self.catalog = dict(SOURCES if catalog is None else catalog)
         self.sources = report_sources(Path(store.path).parent, self.catalog)
@@ -146,6 +148,7 @@ class CalendarTasks:
                     PRIMARY KEY (plan_id, due)
                 );
             ''')
+            DesktopOutbox.install(db)
             self.library.install(db)
             if conversations is not None:
                 db.execute("""CREATE TABLE IF NOT EXISTS calendar_conversations (
@@ -586,6 +589,12 @@ class CalendarTasks:
              ' '.join((excerpt or '').split())[:240], 'pending' if notify else 'off', stage, failure_category,
              output_digest, row['plan_id'], row['due'], row['status'], row['spec'], row['attempt'])).rowcount
 
+        if saved and (files or status in ('reminded', 'failed')):
+            reference = dict(plan=row['plan_id'], due=row['due'], attempt=row['attempt'] + int(status == 'reminded'),
+                             finished=finished, status=status)
+            expires = min(spec.get('expires') or 0, (finished or time.time()) + (spec.get('window') or 0))
+            if DesktopOutbox.enqueue(db, 'calendar', reference, expires):
+                self._project_notice(db, reference, 'pending', 0)
         if saved and self.conversations is not None:
             owner = db.execute('SELECT owner FROM calendar_conversations WHERE plan_id=?', (row['plan_id'],)).fetchone()
             if owner:
@@ -646,18 +655,28 @@ class CalendarTasks:
             return sha256(value.encode()).hexdigest()
         return sha256(json.dumps(value, ensure_ascii=False, sort_keys=True, default=str).encode()).hexdigest()
 
-    def _notify(self, row, notify, title):
-        def record(status):
-            with self.store.session() as db:
-                db.execute('UPDATE calendar_runs SET notice=? WHERE plan_id=? AND due=?',
-                           (status, row['plan_id'], row['due']))
+    @staticmethod
+    def _project_notice(db, ref, status, attempt):
+        db.execute("""UPDATE calendar_runs SET notice=:notice WHERE plan_id=:plan AND due=:due
+            AND attempt=:attempt AND finished IS :finished AND status=:status""", dict(ref, notice=status))
 
-        if notify is None:
-            record('unavailable')
-            return
-        record('queued')
-        if not notify(row['plan_id'], title, record):
-            record('unavailable')
+    @staticmethod
+    def _prepare_notice(db, ref, now, attempt):
+        row = db.execute("""SELECT r.spec,r.reason,r.delivery,p.spec AS current_spec FROM calendar_runs r
+            JOIN calendar_plans p ON p.id=r.plan_id AND p.state='active' AND p.hidden_at IS NULL
+            WHERE r.plan_id=:plan AND r.due=:due AND r.attempt=:attempt
+            AND r.finished IS :finished AND r.status=:status""", ref).fetchone()
+        if not row or json.loads(row['current_spec'])['expires'] <= now:
+            return None
+        if ref['status'] == 'reminded':
+            title = '定时提醒（已延迟）' if row['reason'] == 'delayed' else '定时提醒'
+        else:
+            suffix = {'completed': '已保存', 'partial': '已部分生成', 'failed': '执行失败',
+                      'insufficient': '证据不足，已保存说明', 'waiting': '等待基线，已保存说明',
+                      'collection_failed': '采集失败，已保存说明', 'empty': '无可交付内容，已保存说明'}
+            outcome = '交付待核对' if row['delivery'] == 'unknown' else suffix.get(ref['status'], '已记录')
+            title = json.loads(row['spec'])['title'] + outcome
+        return ref['plan'], title
 
     def _source_grant(self, name, now, *, sampling=False):
         entry = self.catalog.get(name)
@@ -737,7 +756,7 @@ class CalendarTasks:
             job.cancel()
         await asyncio.gather(*jobs, return_exceptions=True)
 
-    async def _script(self, row, spec, now, notify, source=None, inputs=None):
+    async def _script(self, row, spec, now, source=None, inputs=None):
         plan_id, due = row['plan_id'], row['due']
         end = min(spec['expires'], now + spec['time_limit'], (row['queued_at'] or due) + spec['window'])
 
@@ -794,7 +813,6 @@ class CalendarTasks:
             self._record_unified_delivery(row, files, status='completed')
         except (KeyError, OSError, sqlite3.Error, ValueError):
             pass
-        self._notify(row, notify, spec['title'] + '已保存')
 
     def _wait_for_previous(self, row):
         # A global free slot is not a per-plan lock. Include retries in backoff
@@ -814,6 +832,11 @@ class CalendarTasks:
             return False
 
     async def tick(self, runtime, now, *, free, validate_model, notify=None):
+        await self._execute_due(runtime, now, free=free, validate_model=validate_model)
+        if notify is not None:
+            self.notices.dispatch(notify)
+
+    async def _execute_due(self, runtime, now, *, free, validate_model):
         if self.skills is not None:
             self._poll_sources(now)
         for row in self._enqueue(now):
@@ -921,16 +944,6 @@ class CalendarTasks:
                         with self.store.session() as db:
                             db.execute("UPDATE calendar_runs SET delivery='unknown', reason='delivery_record_failed', delivery_error=?, failure_category='delivery_unknown' WHERE plan_id=? AND due=?",
                                        (str(error)[:240], row['plan_id'], row['due']))
-                    notice = {
-                        'completed': '已保存',
-                        'partial': '已部分生成',
-                        'insufficient': '证据不足，已保存说明',
-                        'waiting': '等待基线，已保存说明',
-                        'collection_failed': '采集失败，已保存说明',
-                        'empty': '无可交付内容，已保存说明',
-                        'failed': '执行失败，已保存说明',
-                    }.get(status, '已记录')
-                    self._notify(row, notify, spec['title'] + notice)
                 continue
             if now >= spec['expires']:
                 with self.store.session() as db:
@@ -968,14 +981,12 @@ class CalendarTasks:
                     continue
             if binding and binding['script']:
                 if row['plan_id'] not in self.jobs:
-                    self._start_job(row['plan_id'], self._script(row, spec, now, notify))
+                    self._start_job(row['plan_id'], self._script(row, spec, now))
                 continue
             if manifest.mode == 'reminder':
                 with self.store.session() as db:
-                    saved = self._finish(db, row, 'reminded', 'delayed' if now - (row['queued_at'] or row['due']) >= 60 else None,
+                    self._finish(db, row, 'reminded', 'delayed' if now - (row['queued_at'] or row['due']) >= 60 else None,
                                          delivery='local', started=now, finished=now)
-                if saved:
-                    self._notify(row, notify, '定时提醒（已延迟）' if now - (row['queued_at'] or row['due']) >= 60 else '定时提醒')
                 continue
             if source:
                 if row['plan_id'] in self.jobs:
@@ -1000,7 +1011,7 @@ class CalendarTasks:
                                      failure_category='contract_invalid')
                     continue
                 if inputs and 'payload' in inputs and spec.get('transform') and 'missing' not in inputs:
-                    self._start_job(row['plan_id'], self._script(row, spec, now, notify, source, inputs))
+                    self._start_job(row['plan_id'], self._script(row, spec, now, source, inputs))
                     continue
                 if inputs is None:
                     if row['reason'] != 'waiting_for_source':
@@ -1032,7 +1043,6 @@ class CalendarTasks:
                                 self._record_unified_delivery(row, files, status=report_status)
                             except (KeyError, OSError, sqlite3.Error, ValueError):
                                 pass
-                            self._notify(row, notify, spec['title'] + '数据状态已记录')
                     continue
             budget = self.store.automatic_usage()
             # None means no daily automatic limit, not zero capacity. A missing
