@@ -18,6 +18,7 @@ class WorkStore {
     this.tasks.clear(); this.order=[]; this.notices=null; this.suggestions=[]; this.usage=null;
     this.error=null; this.loading=false; this.again=false; this.usageSeq=0;
     this.ready=false;this.highlight=null;
+    this.observedReceipt=0;this.checkedReceipt=0;
     if(id !== null && id !== undefined && id !== '') {this.initial=this.refresh(); this.readUsage();}
     return true;
   }
@@ -35,10 +36,20 @@ class WorkStore {
     }
     this.changed('usage');
   }
+  // A snapshot already in flight when a receipt appears cannot prove absence.
+  // Only a successful request started after observation can settle that gap.
+  observeReceipt(id) {
+    if(this.space!=='daily'||!Number.isSafeInteger(id)||id<=this.observedReceipt)return;
+    this.observedReceipt=id;
+    void this.refresh();
+  }
+  pendingReceipt(id) {
+    return !this.error&&id>this.checkedReceipt&&id<=this.observedReceipt;
+  }
   async refresh() {
     if(this.space!=='daily'||this.owner === null || this.owner === undefined || this.owner === '') return;
     if(this.loading) {this.again=true;return;}
-    const epoch=this.epoch;
+    const epoch=this.epoch, receipt=this.observedReceipt;
     this.loading=true;
     try {
       const known=this.error?{}:Object.fromEntries(this.order.slice(0,4096).map(id=>[id,this.tasks.get(id).revision]));
@@ -49,7 +60,7 @@ class WorkStore {
       for(const row of data.changed) next.set(row.id,{...row,received:performance.now()});
       for(const id of next.keys()) if(!visible.has(id)) next.delete(id);
       if(data.order.some(id=>!next.has(id))) {this.tasks.clear();this.order=[];throw Error('正在重新核对任务');}
-      const dirty=!this.ready || this.error || data.changed.length || next.size!==this.tasks.size ||
+      const dirty=receipt!==this.checkedReceipt || !this.ready || this.error || data.changed.length || next.size!==this.tasks.size ||
         data.order.some((id,i)=>this.order[i]!==id) ||
         JSON.stringify(data.notices)!==JSON.stringify(this.notices) ||
         JSON.stringify(data.suggestions)!==JSON.stringify(this.suggestions);
@@ -60,6 +71,7 @@ class WorkStore {
       }
       if(this.error)this.readUsage();
       this.tasks=next; this.order=data.order; this.notices=data.notices; this.suggestions=Array.isArray(data.suggestions)?data.suggestions:[];
+      this.checkedReceipt=receipt;
       this.error=null; this.ready=true;
       if(dirty) this.changed('tasks');
     } catch(error) {
