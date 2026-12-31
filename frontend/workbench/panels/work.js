@@ -535,7 +535,7 @@ function refreshWorkPanel() {
   if(detail) {
     const task=store.tasks.get(Number(detail.dataset.detail));
     if(!task || task.restricted) {show('工作环境',false);return;}
-    if(String(task.revision)!==detail.dataset.revision && !detail.querySelector('.requirement-edit,.work-decision:focus-within')) {
+    if(String(task.revision)!==detail.dataset.revision && !detail.querySelector('.work-decision:focus-within')) {
       workDetail(task,'overview',detail);
     }
   }
@@ -1092,7 +1092,7 @@ function workDetail(task,tab='overview',previous=null,saved=null,back=null) {
     button(box,'执行记录与交付操作',()=>detail(task),'result-link');
   },false,task.tool_calls!=null?`${task.tool_calls} 次工具调用`:'');
   const footer=previous?host.nextElementSibling:element(panel,'div','','task-footer');footer.replaceChildren();
-  if(!task.initial_authorization&&['running','completed'].includes(task.status))button(footer,'补充要求',()=>requirementEditor(host,task),'primary');
+  if(!hasInitialAuthorization)requirementAction(footer,task,'primary');
   if(task.latest_receipt)button(footer,'回到对话',()=>locateReceipt(task));
   if(tab!=='overview'){
     const target=records.querySelector(`[data-section="${tab}"]`);

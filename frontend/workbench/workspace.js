@@ -554,7 +554,7 @@ function renderLiveTrace(trace, done=false) {
   const host = $('#runStatus');
   if (!host) return;
   host.replaceChildren();
-  if (area !== 'daily'||desktop) { host.hidden = true; return; }
+  if (area !== 'daily'||desktop) { host.hidden = true; if(desktop&&!done)refreshPendingRun(); return; }
   if (!trace || !Array.isArray(trace.operations) || !trace.operations.length) {
     host.hidden = !busy;
     if (busy) {
@@ -583,9 +583,12 @@ async function pollLiveTrace(requestId) {
     const trace = Array.isArray(rows) ? rows[0] : null;
     if (trace && requestId === activeRequestId) {
       dailyTrace = trace;
+      traceUnavailable=false;
       if (area === 'daily') renderLiveTrace(trace);
     }
-  } catch {}
+  } catch {
+    if(requestId===activeRequestId){traceUnavailable=true;refreshPendingRun();}
+  }
 }
 function clearRecovery(message='') {
   retryRequest = null;
@@ -1754,6 +1757,7 @@ function render() {
     } else if(!workMessage(content,message)) {
       readReply(element(content,'div','','message-text'),message.content);
       if(!desktop)renderTrace(content, message.trace);
+      else if(message.elapsed!=null)finishedRun(content,message);
       if (message.plan) hubChoices(content, message.plan);
       const actions = element(content,'div','','message-actions');
       copyText(actions,message.content,'复制回复');
@@ -1778,6 +1782,7 @@ function render() {
   }
   for (const id of messageNodes.keys()) if (!retained.has(id)) messageNodes.delete(id);
   if(desktop && area==='daily')updateTaskCards();
+  if(desktop && current.messages.at(-1)?.pending)pendingRun();
   $('#hint').textContent = live ? '' : '仅演示，不会外发';
   navigate();
 }
@@ -3361,6 +3366,7 @@ async function sync(text, target, sentImages=[], requestId=null, skillVersion=nu
   const pinnedSession = dailySession;
   const keepPinned = Boolean(target && target !== 'new' && pinnedSession && String(pinnedSession.id) !== String(target));
   dailyTrace = null;
+  traceUnavailable=false;
   setBusy(scope, true);
   activeRequestId = text ? requestId : null;
   stopLiveTracePolling();
@@ -3441,6 +3447,8 @@ async function sync(text, target, sentImages=[], requestId=null, skillVersion=nu
     saveDesktop(true);
     setConnectionState('connected');
     void refreshNavigationSummary();
+    const answer=owner.messages.find(message=>message.id===data.reply);
+    if(desktop&&text&&answer)answer.elapsed=performance.now()-workStore.turns.get(scope);
     if (data.trace_id) {
       try {
         const traceResponse = await fetch(`/trace/${encodeURIComponent(data.trace_id)}`, {headers:{'X-Preview':key,'X-Session':stamp}, cache:'no-store',signal:AbortSignal.timeout(5000)});
@@ -3685,7 +3693,7 @@ async function sendProactive(text) {
   setBusy('proactive', true);
   const prompt = text || '继续聊聊';
   session.draft = session.notice = '';
-  session.messages.push({role:'user', content:prompt, pending:true});
+  session.messages.push({role:'user', content:prompt, pending:true,started:performance.now()});
   if (isVisible()) {
     editor.readOnly = true;
     $('#sendButton').disabled = true;
@@ -3727,6 +3735,7 @@ async function sendProactive(text) {
 }
 function send() {
   if (modelSaving) return;
+  if(requirementTarget){requirementTarget.submit();return;}
   clearPrediction();
   const text = editor.value.trim();
   const skill=area==='daily'&&skillDrafts.get(current.id);
@@ -3756,7 +3765,7 @@ function send() {
   const requestId = crypto.randomUUID();
   const imageCount = sentImages.filter(item => item.kind === 'image').length;
   const referenceCount = sentImages.filter(item => item.kind === 'file').length;
-  current.messages.push({role:'user',content:text || '请看看这些材料。',image_count:imageCount || undefined,reference_count:referenceCount || undefined,pending:live});
+  current.messages.push({role:'user',content:text || '请看看这些材料。',image_count:imageCount || undefined,reference_count:referenceCount || undefined,pending:live,started:performance.now()});
   editor.value = '';
   if (live) {
     current.draft = '';
