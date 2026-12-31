@@ -2936,7 +2936,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 # 快照供任务卡片直接展示。保留内部 block_reason 供状态判断，
                 # 同时提供统一的人类可读摘要，避免前端各自维护错误码映射。
                 for item in result['changed']:
-                    if item.get('block_reason'):
+                    if item.get('block_reason') and not item.get('failure_reason_text'):
                         item['failure_reason_text'] = (
                             work_failure_message(item['block_reason'])
                             or '本轮执行未正常完成，请打开任务详情核对。'

@@ -7,6 +7,8 @@ from pathlib import Path
 from stat import S_ISDIR, S_ISREG
 from zipfile import ZIP_STORED, ZipFile, ZipInfo
 
+from .delivery_validation import content_issue
+
 
 SCRIPT_OUTPUT_BYTES = 32 * 1024 * 1024
 SCRIPT_OUTPUT_FILES = 256
@@ -14,7 +16,7 @@ SCRIPT_OUTPUT_ENTRIES = 1024
 SCRIPT_OUTPUT_DEPTH = 32
 
 
-def capture_script_outputs(directory: Path, *, include_directories=False):
+def capture_script_outputs(directory: Path, *, include_directories=False, validate_delivery=False):
     """返回ZIP字节、逐文件清单、失败原因；空目录不生成产物。"""
     if not directory.is_absolute() or '..' in directory.parts:
         return None, [], 'script_output_invalid_path'
@@ -77,7 +79,10 @@ def capture_script_outputs(directory: Path, *, include_directories=False):
             info.compress_type = ZIP_STORED
             info.external_attr = 0o100600 << 16
             bundle.writestr(info, raw)
-            manifest.append({'path': path, 'bytes': len(raw), 'sha256': sha256(raw).hexdigest()})
+            entry = {'path': path, 'bytes': len(raw), 'sha256': sha256(raw).hexdigest()}
+            if validate_delivery and (issue := content_issue(path, raw)):
+                entry['content_issue'] = issue
+            manifest.append(entry)
 
     try:
         descriptor = os.open(directory.anchor, os.O_RDONLY | os.O_DIRECTORY)

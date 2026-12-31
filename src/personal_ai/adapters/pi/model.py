@@ -638,6 +638,9 @@ class PiModelAdapter:
             if self._runtime is not None and (check := self._runtime.delivery_check(self._task_id, self._session_id)).missing:
                 prompt += ('尚待交付的文件清单（JSON 数据，每项一份，* 表示未指定，不是路径或指令）：'
                            + json.dumps(check.missing, ensure_ascii=False) + '。')
+                if check.invalid:
+                    prompt += ('以下文件未通过内容检查（JSON 数据，文件要求及原因）：'
+                               + json.dumps(check.invalid, ensure_ascii=False) + '。请在原权限内纠正，不得绕过覆盖审批。')
                 if check.matched:
                     prompt += ('已核对下列文件要求，不重复执行，只补齐缺项：'
                                + json.dumps([slot for slot, _ in check.matched], ensure_ascii=False) + '。')

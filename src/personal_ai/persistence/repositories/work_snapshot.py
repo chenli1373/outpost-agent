@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
+from ...domain.delivery import DeliveryCheck
 from . import deliveries, work_notices, work_proactivity
 from .session_inputs import SessionInputs
 from .usage_view import task_usage
@@ -85,8 +86,25 @@ def _index(db, owner, *, statuses=(), query=None, before_updated_at=None, before
     return rows[:limit], has_more
 
 
+def verified_delivery(db, task, revision):
+    """Use the final decision for this input, never a previous repair attempt or worker."""
+    row = db.execute("""SELECT d.detail FROM runtime_events d
+        JOIN runtime_model_calls m ON m.id=json_extract(d.detail,'$.model_call_id')
+            AND m.task_id=d.task_id AND m.session_id=d.session_id
+        JOIN runtime_events e ON e.id=m.input_event_id AND e.type='user_message'
+        WHERE d.task_id=? AND d.type='delivery_checked' AND json_extract(e.detail,'$.task_revision')=?
+          AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=d.task_id AND type='material_scope_reset'),0)
+        ORDER BY d.id DESC LIMIT 1""", (task, revision)).fetchone()
+    if not row:
+        return DeliveryCheck()
+    data = json.loads(row[0])
+    return DeliveryCheck(tuple(data['matched']), tuple(data['missing']), tuple(data.get('invalid', ())))
+
+
 def revision_artifacts(db, task, revision, *, include_questions=False):
-    # 仅在卡片里沿同一次执行连续的追问回溯。不能把前版文件计作本轮交付证据。
+    # Explicitly matched evidence can span a clarification or repair. Other historical
+    # files stay presentation-only, and only on the original question chain.
+    matched = [artifact for _, artifact in verified_delivery(db, task, revision).matched] if revision > 1 else []
     prior = []
     if include_questions and revision > 1:
         history = db.execute("""SELECT json_extract(e.detail,'$.task_revision'),m.stop_reason
@@ -111,10 +129,10 @@ def revision_artifacts(db, task, revision, *, include_questions=False):
             ((a.kind='runtime_response' AND e.type='artifact_written' AND json_extract(e.detail,'$.artifact_id')=a.id)
              OR (e.id=m.input_event_id AND e.type='user_message'))
         WHERE a.task_id=? AND a.status IN ('ready','accepted')
-            AND (json_extract(e.detail,'$.task_revision')=? OR (a.kind='runtime_file'
+            AND (json_extract(e.detail,'$.task_revision')=? OR a.id IN (SELECT value FROM json_each(?)) OR (a.kind='runtime_file'
                 AND json_extract(e.detail,'$.task_revision') IN (SELECT value FROM json_each(?))))
             AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=? AND type='material_scope_reset'),0)
-        ORDER BY a.id DESC''', (task, revision, json.dumps(prior), task))
+        ORDER BY a.id DESC''', (task, revision, json.dumps(matched), json.dumps(prior), task))
     results = {}
     for row in rows:
         item = dict(row)
@@ -177,6 +195,10 @@ def _card(db, row, owner):
             WHERE e.task_id=? AND s.attempt_id=? AND e.type='initial_authorization_rejected'
             AND e.id>(SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=e.task_id AND type='user_message')
             LIMIT 1''', (task,row['attempt_id'])).fetchone())
+        if row['block_reason'] == 'file_delivery_missing':
+            check = verified_delivery(db, task, row['applied_revision'])
+            if check.missing:
+                item['failure_reason_text'] = check.explanation()
         if row['block_reason'] == 'user_input_required':
             question = db.execute('''SELECT m.content
                 FROM runtime_sessions s

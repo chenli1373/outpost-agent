@@ -12,6 +12,7 @@ from tempfile import NamedTemporaryFile
 from ..database import StateConflict, Store, comparable_packet
 from ...personalization.retrieval import search_terms
 from ...personalization.privacy import ensure_memory_safe
+from ...artifacts.delivery_validation import content_issue
 from ...domain.delivery import DeliveryCheck, output_slots
 from ...domain.session import ImageAttachment, Message
 from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS, is_completed_read_error
@@ -1847,7 +1848,7 @@ class RuntimeStore:
             if not detail.get('requires_file'):
                 return DeliveryCheck()
             boundary = detail.get('delivery_boundary', detail['through_artifact'])
-            rows = db.execute("""SELECT a.id,f.path,length(f.content),b.manifest
+            rows = db.execute("""SELECT a.id,f.path,f.content,f.sha256,b.manifest
                 FROM runtime_artifacts a
                 LEFT JOIN runtime_file_snapshots f ON a.kind='runtime_file' AND f.artifact_id=a.id
                 LEFT JOIN runtime_script_snapshots b ON a.kind='runtime_script_bundle' AND b.artifact_id=a.id
@@ -1857,13 +1858,13 @@ class RuntimeStore:
                 WHERE a.task_id=? AND a.session_id=? AND a.status IN ('ready','accepted') AND a.id>?
                 ORDER BY a.id""", (task_id, session_id, boundary))
             snapshots = {}
-            for artifact, path, size, manifest in rows:
+            for artifact, path, data, digest, manifest in rows:
                 if path:
-                    snapshots[path] = (artifact, size)
+                    snapshots[path] = (artifact, content_issue(path, data, digest=digest))
                 elif manifest:
                     for item in json.loads(manifest):
                         if not item.get('directory'):
-                            snapshots[item['path']] = (artifact, item['bytes'])
+                            snapshots[item['path']] = (artifact, item.get('content_issue') if item['bytes'] else 'empty')
             return DeliveryCheck.evaluate(detail.get('outputs') or ['*'], snapshots)
 
     def can_repair_delivery(self, task_id, session_id, model_call_id):
@@ -2479,7 +2480,7 @@ class RuntimeStore:
                     approved = (permission.effective_state == 'authorized' and permission.skill_scripts
                                 and 'shell.command' in permission.capabilities)
                 if approved:
-                    raw, manifest, failure = capture_script_outputs(script_output_root)
+                    raw, manifest, failure = capture_script_outputs(script_output_root, validate_delivery=True)
                 else:
                     raw, manifest, failure = None, [], 'script_output_permission_inactive'
                 if raw is not None:
@@ -3251,6 +3252,10 @@ class RuntimeStore:
             goal = '' if detail.get('followup') else task['goal']
             boundary = detail['through_artifact']
             retained = self.retained_files(task_id, session_id, detail, db=db)
+            if status == 'completed' and 'delivery_boundary' in detail:
+                from .work_snapshot import verified_delivery
+                check = verified_delivery(db, task_id, detail['task_revision'])
+                retained.update(number for _, number in check.matched if number <= boundary)
             result = db.execute("""SELECT a.id,a.kind,a.format,a.version,a.content_ref,a.status,a.created_at,
                     m.content AS text FROM runtime_artifacts a JOIN runtime_messages m
                     ON m.session_id=a.session_id AND a.content_ref='runtime-message://' || m.id
