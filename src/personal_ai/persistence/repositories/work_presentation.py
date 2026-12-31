@@ -83,7 +83,7 @@ def question_view(text):
     parsed = model_question(text, marked_only=True)
     if not parsed:
         return dict(text=text, choices=[])
-    return dict(text=text, title=parsed.title, choices=parsed.choices)
+    return dict(text=text, title=parsed.title, choices=parsed.choices, context=parsed.context)
 
 
 def editable_status(status, reason):
