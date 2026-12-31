@@ -42,17 +42,16 @@ function openWorkTab(tab){
 async function memoryBoard(host,state={filter:'首页',query:'',page:0}) {
   host.replaceChildren();element(host,'p','正在读取记忆…');
   try {
-    const profile=await desktopRequest('/memory-profile',null,AbortSignal.timeout(15000));
-    const {items,agent_access:agentAccess}=profile;
+    const {items}=await desktopRequest('/memory-profile',null,AbortSignal.timeout(15000));
     if(!host.isConnected)return;
     host.replaceChildren();
     if(!items.length){stateCard(host,'还没有记忆','确认保存后，你的偏好和个人信息会出现在这里。','刷新',()=>memoryBoard(host));return;}
-    profileView(host,items,state,agentAccess);
+    profileView(host,items,state);
   } catch {
     host.replaceChildren();stateCard(host,'记忆暂时无法读取','','重试',()=>memoryBoard(host,state),'error');
   }
 }
-function profileView(host,items,state,agentAccess) {
+function profileView(host,items,state) {
   const active=item=>item.state==='已确认'&&item.group!=='临时要求';
   const groups=['关于你','沟通偏好','工作习惯','兴趣与生活','项目记忆','参考信息'];
   const filters=new Map([['全部',()=>true],['待核对',item=>item.conflict],
@@ -74,17 +73,6 @@ function profileView(host,items,state,agentAccess) {
     element(heroText,'strong','让 Outpost 更懂你');
     element(heroText,'small','只展示已确认、仍在生效的个人信息；临时要求和项目记忆不会混在这里。');
     const count=element(heading,'div','','memory-hero-count');element(count,'strong',String(confirmed.length));element(count,'small','条已确认');
-    if(agentAccess?.agents){
-      const access=element(body,'div','','memory-access-card');
-      element(access,'strong','记忆会去哪儿');
-      element(access,'small','不同 Agent 只会看到与其职责和授权匹配的记忆，不共享私聊原文。');
-      const grid=element(access,'div','','memory-access-grid');
-      for(const [agent,label] of [['main','总会话'],['companion','主动聊天'],['worker','后台任务']]){
-        const item=agentAccess.agents[agent]||{};const card=element(grid,'div','','memory-access-item');
-        element(card,'span',label);element(card,'strong',agent==='worker'?'任务快照':item.can_read?'已授权':'未共享');
-        element(card,'small',item.summary||'按当前授权和任务范围读取');
-      }
-    }
     const controls=element(body,'div','','memory-toolbar');
     button(controls,`管理全部 · ${items.length}`,()=>go('全部'),'result-link');
     button(controls,'刷新',refresh,'result-link');
