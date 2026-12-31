@@ -96,13 +96,19 @@ function workTokens(usage) {
   return n==null ? (usage?.token_status==='pending'?'统计中':'未上报') : `${n.toLocaleString('zh-CN')} Token${usage.tokens==null?'（部分）':''}`;
 }
 const phaseNames={queued:'排队',executing:'执行',approval:'等授权',waiting:'等处理',paused:'暂停',dependency:'等前置',idle:'间隔',unknown:'未标记'};
-function workClock(task) {
+function workClock(task,compact=false) {
   const clock=task.timing;
   if(!clock) return '';
   const phase=clock.phase==='finished'?'executing':clock.phase;
   const seconds=clock.seconds[phase];
   if(seconds==null) return '';
   const delta=clock.phase==='finished'?0:(performance.now()-task.received)/1000;
+  if(compact){
+    const duration=Math.floor(Math.max(0,seconds+delta));
+    const parts=[Math.floor(duration/60)%60,duration%60];
+    if(duration>=3600)parts.unshift(Math.floor(duration/3600));
+    return parts.map(n=>String(n).padStart(2,'0')).join(':');
+  }
   return `${phaseNames[phase]} ${workDuration(seconds+delta)}`;
 }
 function workTotals(rows,now=performance.now()) {
@@ -139,7 +145,7 @@ const workPhases={
   context_limit:['异常','上下文已达上限'],output_limit:['异常','模型输出已达上限'],
   iteration_limit:['异常','已达到执行上限'],running:['进行中','正在处理'],executing:['进行中','执行中'],
   pending:['排队中','排队中'],scheduled:['排队中','等待计划时间'],
-  undelivered:['异常','本次未交付'],rejected:['异常','已拒绝授权 · 未重试'],authorization:['等你处理','等你授权'],input_required:['等你处理','等待补充信息']
+  stopped:['异常','执行受阻'],undelivered:['异常','本次未交付'],rejected:['异常','已拒绝授权 · 未重试'],authorization:['等你处理','等你授权'],input_required:['等你处理','等待补充信息']
 };
 function workActivity(task) {
   const phase=task.timing?.phase;
@@ -147,6 +153,7 @@ function workActivity(task) {
   const key=task.initial_authorization&&task.status==='blocked'?'authorization':
     task.status==='blocked'&&blockReason==='user_input_required'?'input_required':task.authorization_rejected?'rejected':
     task.status==='blocked'&&blockReason==='file_delivery_missing'?'undelivered':
+    task.status==='blocked'&&blockReason?'stopped':
     task.status==='running'&&workPhases[phase]?phase:task.status;
   const [group,label]=workPhases[key]||['最近更新',null];
   const reason=key==='queued'?task.wait_reason||'等待开始执行':
@@ -174,7 +181,7 @@ const tuckedTasks=new Map();
 function boardRows(tasks,owner) {
   return tasks.filter(task=>!task.restricted).map(task=>{
     const activity=workActivity(task);
-    const group=activity.group==='最近更新'?'已结束':activity.group;
+    const group=task.status==='paused'?'已暂停':activity.group==='最近更新'?'已结束':activity.group;
     const canTuck=['等你处理','异常'].includes(group);
     const key=`${owner}:${task.id}`;
     const artifacts=[...(task.artifacts||[])].sort((a,b)=>Number(a.kind==='runtime_response')-Number(b.kind==='runtime_response'));
@@ -188,21 +195,17 @@ function boardSuggestions(records,suggestions) {
   const hidden=new Set(records.filter(row=>row.tucked).map(row=>String(row.task.id)));
   return suggestions.filter(item=>!(item.task_ids||[]).some(id=>hidden.has(String(id))));
 }
-function boardSummary(records,waiting,errors) {
-  const completed=records.filter(row=>row.group==='已结束'&&row.task.status==='completed').length;
-  const cancelled=records.filter(row=>row.group==='已结束'&&row.task.status==='cancelled').length;
-  const line=items=>items.filter(([count])=>count).map(([count,label])=>`${count} 项${label}`).join(' · ');
-  return [line([[waiting,'等你处理'],[errors,'异常']]),line([[completed,'已完成'],[cancelled,'已取消']])].filter(Boolean);
-}
 function visibleBoardRows(rows,filter,query) {
   const needle=query.trim().toLowerCase();
-  return rows.filter(({group,artifacts,tucked,task,canTuck})=>{
+  return rows.filter(({group,artifacts,tucked,task})=>{
     const names=filter==='有回复'?[]:artifacts.map(a=>a.name);
     if(needle&&![task.title,task.project,task.summary,...names].join(' ').toLowerCase().includes(needle))return false;
-    if(filter==='概览')return Boolean(needle)||!canTuck;
+    if(filter==='概览')return Boolean(needle)||(!tucked&&group!=='等你处理');
     if(filter==='全部')return true;
     if(filter==='已收起')return tucked;
     if(tucked)return false;
+    if(filter==='已完成')return task.status==='completed';
+    if(filter==='已取消')return task.status==='cancelled';
     if(filter==='有文件')return artifacts.some(a=>a.kind!=='runtime_response');
     if(filter==='有回复')return artifacts.some(a=>a.kind==='runtime_response');
     return group===filter;

@@ -167,6 +167,8 @@ function initWorkUI() {
   setInterval(()=>{
     if(document.hidden)return;
     if(busy && box.hidden)sessionStatusBar();
+    const timeline=panel.querySelector('.task-timeline');
+    if(timeline?.choiceIds)timeline.syncChoices();
     for(const timer of thread.querySelectorAll('.turn-time'))timer.tick();
     for(const row of thread.querySelectorAll('.work-confirmation[data-expires]')) {
       if(Date.now()>=Number(row.dataset.expires))row.expire();
@@ -174,7 +176,7 @@ function initWorkUI() {
     if(!workStore.error)thread.querySelectorAll('.group-stats').forEach(paintGroup);
     for(const node of document.querySelectorAll('[data-work-clock]')) {
       const task=workStore.tasks.get(Number(node.dataset.workClock));
-      if(task && !workStore.error && task.timing?.phase!=='finished')node.textContent=workClock(task);
+      if(task && !workStore.error && task.timing?.phase!=='finished')node.textContent=workClock(task,Boolean(timeline?.contains(node)));
     }
   },1000);
   setInterval(()=>{if(!document.hidden)workStore.refresh();},2500);
@@ -328,6 +330,7 @@ function updateTaskCards() {
   for(const node of thread.querySelectorAll('.lookup-results'))paintLookup(node);
   for(const node of thread.querySelectorAll('.work-card[data-task]'))paintTaskCard(node);
   syncQuestionSheet();
+  panel.querySelector('.task-timeline')?.syncChoices?.();
   annotateFollowups();
   observeReplies();
   taskGroups();
