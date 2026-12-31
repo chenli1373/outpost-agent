@@ -636,6 +636,8 @@ function createWorkBoard(host,tab) {
       observations.filter(item=>item.task_ids?.some(id=>Number(id)===row.task.id)));
     if(live.length){
       const section=boardSection(list,'正在进行',live.length,'active');
+      // Progress updates change updated_at, not the order of running tasks.
+      live.sort((a,b)=>b.task.id-a.task.id);
       for(const row of live)render(section,row);
     }
     if(overview&&waiting){
@@ -761,6 +763,7 @@ function boardTask(host,row,tuck,time,observations){
   const label=activity.label||states[task.status]||'待核对';
   const details=()=>workDetail(task,task.initial_authorization?'approval':'overview');
   const entry=element(host,'div','','task-entry');
+  if(live)entry.classList.add('is-running');
   const open=button(entry,'',details,'board-row');
   open.dataset.boardKey=`task-${task.id}`;
   open.title=[task.title,task.source_session_id&&task.source_session_id!==current.id?'来自其他会话':''].filter(Boolean).join(' · ');

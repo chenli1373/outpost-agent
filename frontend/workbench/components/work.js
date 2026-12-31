@@ -176,7 +176,9 @@ function initWorkUI() {
     if(!workStore.error)thread.querySelectorAll('.group-stats').forEach(paintGroup);
     for(const node of document.querySelectorAll('[data-work-clock]')) {
       const task=workStore.tasks.get(Number(node.dataset.workClock));
-      if(task && !workStore.error && task.timing?.phase!=='finished')node.textContent=workClock(task,Boolean(timeline?.contains(node)));
+      if(!task || workStore.error || task.timing?.phase==='finished')continue;
+      const value=workClock(task,node.matches('.board-row time'));
+      if(value && value!==node.textContent)node.textContent=value;
     }
   },1000);
   setInterval(()=>{if(!document.hidden)workStore.refresh();},2500);
@@ -323,13 +325,30 @@ function paintReply(node,render) {
   node.replaceChildren();render();
   if(track)feed.scrollTop+=anchor.getBoundingClientRect().top-top;
 }
+function resultPresentation(task,message) {
+  if(!task||task.restricted||workStore.error)return null;
+  const view=task.latest_receipt===message.id?task.presentation:message.blocks[0].presentation;
+  return view?.receipt===message.id?view:null;
+}
 function renderReceiptReplies(card,task) {
   const host=card.parentElement;
   for(const node of host.querySelectorAll('.work-reply'))node.remove();
   if(workStore.error)return;
   const epoch=workStore.epoch;
+  const view=resultPresentation(task,card.receipt);
   for(const asset of receiptReplies(task,card.receipt)) {
+    const current=view?.artifact===(asset.artifact_id||asset.id)?view:null;
+    if(current?.state==='card')continue;
     const node=element(host,'div','','work-reply');
+    const show=content=>paintReply(node,()=>{
+      readReply(element(node,'div','','message-text'),content);
+      copyText(element(node,'div','','message-actions'),content,'复制回复');
+    });
+    if(current?.state==='pending') {
+      element(node,'small','正在整理回复…').setAttribute('role','status');
+      continue;
+    }
+    if(current?.state==='ready'&&current.reply){show(current.reply);continue;}
     const load=async()=>{
       node.pending=null;paintReply(node,()=>element(node,'small','正在读取回复…'));
       const valid=()=>node.isConnected&&epoch===workStore.epoch&&!workStore.error;
@@ -337,10 +356,7 @@ function renderReceiptReplies(card,task) {
         const {content}=await readActivity(`/${task.id}/${asset.artifact_id||asset.id}`);
         if(!valid())return;
         if(typeof content!=='string'||!content.trim())throw Error();
-        paintReply(node,()=>{
-          readReply(element(node,'div','','message-text'),content);
-          copyText(element(node,'div','','message-actions'),content,'复制回复');
-        });
+        show(content);
       } catch {
         if(!valid())return;
         paintReply(node,()=>button(node,'回复暂不可用，点击重试',load));
@@ -487,7 +503,8 @@ function paintTaskCard(card) {
     const failure=element(card.parentElement,'div','','task-failure message-text');
     failure.rawCause=cause;
     card.after(failure);
-    readReply(failure,cause);
+    const view=resultPresentation(task,message);
+    readReply(failure,view?.state==='ready'&&!view.artifact&&view.reply||cause);
   } else if(needsInput&&!task.can_edit_requirements)element(card,'p',task.question?.title||task.pending_question);
   else if(activity.reason&&activity.group!=='排队中')element(card,'p',activity.reason);
   if(task.depends_on?.length) {
