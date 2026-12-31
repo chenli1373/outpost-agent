@@ -16,7 +16,7 @@ from ...artifacts.delivery_validation import content_issue
 from ...domain.delivery import DeliveryCheck, output_slots
 from ...domain.session import ImageAttachment, Message
 from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS, is_completed_read_error
-from . import work_plan
+from . import work_handoff, work_plan
 from .deliveries import archive_states
 from .project_watch import current_plan, finish_watch, settings as watch_settings, update_block
 from .session_inputs import SessionInputs
@@ -703,11 +703,20 @@ class RuntimeStore:
                 (task_id, row['session_id'], row['artifact_id'])).fetchone()
             if handoff:
                 packet = json.loads(handoff[0])
-                if sha256(row['content'].encode()).hexdigest() != packet['response_sha256']:
+                if (row['version'] != packet['version'] or
+                        sha256(row['content'].encode()).hexdigest() != packet['response_sha256']):
                     raise StateConflict('来源回复校验失败，不能继续引用。')
                 # A text dependency is not permission to copy other files, paths or tool logs.
                 data['handoff'] = {'revision': packet['revision'], 'version': row['version'],
                                    'verified_outputs': len(packet['outputs']), 'includes_file_content': False}
+                if 'manifest' in packet:
+                    entries = work_handoff.manifest(db, task_id, row['session_id'], packet['outputs'])
+                    if entries != packet['manifest']:
+                        raise StateConflict('来源文件版本已变化，不能继续引用。')
+                    # Never send target or content digests to a text-only dependent.
+                    data['handoff']['snapshot_verification'] = [entry['kind'] for entry in entries]
+                    if packet.get('recovery'):
+                        data['handoff']['recovery'] = packet['recovery']
             binding = {}
             if source_file is not None:
                 file, number, digest = self._source_file_snapshot(db, task_id, row, source_file)
@@ -2907,10 +2916,12 @@ class RuntimeStore:
                     recovery = self._handoff_recovery(db, task_id, session_id, turn_detail['model_call_id'], checked)
                     if recovery:
                         self._event(db, task_id, session_id, 'tool_recovery', recovery)
+                    outputs = [number for _, number in checked.matched]
                     self._event(db, task_id, session_id, 'worker_handoff', {
                         'artifact_id': artifact['id'], 'revision': revision[0], 'version': version,
                         'response_sha256': sha256(text.encode()).hexdigest(),
-                        'outputs': [number for _, number in checked.matched]})
+                        'outputs': outputs, 'manifest': work_handoff.manifest(db, task_id, session_id, outputs),
+                        'recovery': recovery['action'] if recovery else None})
             self._event(db, task_id, session_id, 'artifact_written', evidence)
             self._finish(db, task_id, session_id, 'completed', 'model_stop', now)
             dispatch = db.execute('''SELECT id,detail FROM runtime_events WHERE task_id=? AND session_id=?

@@ -2245,7 +2245,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                 text += '\n\n前置成果：' + versions
                                 if dependency['stale']:
                                     text += '（前置结果已换版，本项可能过期，未自动重做）'
-                            elif dependency and event.get('reason') == 'dependency_unavailable':
+                            elif dependency and event.get('reason') in {'dependency_unavailable', 'dependency_output_conflict'}:
                                 text += '\n前置任务：' + '、'.join(f"#{s['task_id']}" for s in dependency['depends_on'])
                             if event['status'] == 'completed' and snapshot.get('result') and snapshot['result']['version'] > 1:
                                 affected = runtime_store.dependencies.affected(db, task_id, input_id, snapshot['result']['id'])

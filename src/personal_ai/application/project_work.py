@@ -58,7 +58,13 @@ class ProjectWork:
             resources = operation.pop('resource_quotes', ())
             if item.kind == 'new_task' and resources:
                 visible = (prefix, fragment, suffix)
-                if any(not any(resource in part for part in visible) for resource in resources):
+                # A named upstream deliverable can identify a reply, but it never
+                # becomes a path in the downstream assignment or a file grant.
+                upstream = {name for pos in operation.get('depends_on', ()) if 1 <= pos <= len(result)
+                            for parent in (result[pos - 1],) if parent['kind'] == 'new_task'
+                            for name in parent.get('outputs', ()) if name in parent['fragment']}
+                if any(resource not in upstream and not any(resource in part for part in visible)
+                       for resource in resources):
                     operation = dict(kind='ambiguous', action='ambiguous', fragment=fragment,
                                      dependency_error=f'第 {len(result) + 1} 项缺少可独立核对的目标，尚未执行。'
                                                       '请单独提交这一项并写明资源名称或完整路径。')
@@ -89,8 +95,8 @@ class ProjectWork:
             if cyclic(pos, edges):
                 item.update(action='ambiguous', dependency_error='存在循环依赖，该项未执行。请取消相互等待。')
             elif (item['kind'] != 'new_task' or len(set(edges)) != len(edges)
-                  or any(i >= pos or result[i - 1]['kind'] != 'new_task' or result[i - 1].get('requires_file') for i in edges)):
-                item.update(action='ambiguous', dependency_error='请将前置文字任务列在使用其结果的新任务之前，尚未执行。')
+                  or any(not 1 <= i < pos or result[i - 1]['kind'] != 'new_task' for i in edges)):
+                item.update(action='ambiguous', dependency_error='请将前置任务列在使用其结果的新任务之前，尚未执行。')
         return result
 
     @staticmethod

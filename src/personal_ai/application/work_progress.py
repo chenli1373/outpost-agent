@@ -26,6 +26,7 @@ def work_failure_message(reason):
         'tool_requests_denied': '本轮工具请求全部被拒绝，未执行。请核对工具记录和授权范围。',
         'permission_not_authorized': '操作未获授权，请打开任务核对权限和操作范围。',
         'unattended_permission_blocked': '后台操作未获授权，请打开任务核对被拦截的操作。',
+        'dependency_output_conflict': '前置任务对同一文件交付了不同版本，未自动合并。请指定要采用的版本后重新交代汇总任务。',
         'dependency_unavailable': '前置任务未完成、已变化或结果不可用，未执行本项。请核对后重新指定来源。',
         'user_input_required': '等待补充信息，请查看原回执并带任务编号回复。',
         'file_delivery_missing': '本轮没有生成可交付的全部文件，请核对缺项后继续。',

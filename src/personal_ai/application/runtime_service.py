@@ -32,6 +32,7 @@ from ..domain.calls import (PI_LOCAL_FAILURE_REASONS, TRANSIENT_PROVIDER_ERRORS,
                             is_non_patchable_runtime_reason)
 from ..domain.session import FILE_REFERENCE_HEADER, Message, directory_reference_preview
 from ..persistence.database import StateConflict
+from ..persistence.repositories.work_handoff import DependencyOutputConflict
 from ..runtime.context import ContextLimit, compact_messages, runtime_context_bytes
 from ..runtime.engine import RunResult
 from .agent_execution import AgentExecutionService
@@ -1054,7 +1055,7 @@ class RuntimeService:
             key = active.get('step_key', 'execute') if active.get('input_version') else 'execute'
             if status in {'blocked', 'awaiting_user'}:
                 action = {'user_input_required': 'wait_for_user', 'dependency_unavailable': 'review_dependencies',
-                          'file_delivery_missing': 'review_outputs'}.get(failure)
+                          'dependency_output_conflict': 'review_dependencies', 'file_delivery_missing': 'review_outputs'}.get(failure)
                 return self.runtime.block_task_step(
                     task_id, key, attempt_id=attempt_id, title=active.get('title') if key == active.get('step_key') else '执行任务',
                     failure_category=failure or status,
@@ -1526,8 +1527,8 @@ class RuntimeService:
             try:
                 await self._prepare_dependencies(task_id, session_id, input_detail.get('input_id'), resume_event)
                 input_detail = self.runtime.latest_input_detail(session_id)
-            except StateConflict:
-                reason = 'dependency_unavailable'
+            except StateConflict as error:
+                reason = 'dependency_output_conflict' if isinstance(error, DependencyOutputConflict) else 'dependency_unavailable'
                 self.runtime.finish(task_id, session_id, 'blocked', reason=reason)
                 self._update_execution_step(task_id, session_id, 'blocked', failure=reason)
                 await emit_observation(self.hooks, self.runtime, task_id, session_id, 'task_finished',
