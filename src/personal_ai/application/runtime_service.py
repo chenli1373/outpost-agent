@@ -14,6 +14,7 @@ from typing import Callable
 from unicodedata import category
 
 from ..domain.work_versions import DRAFT_GUIDE
+from ..adapters.pi.admission import model_lane
 from .execution_slots import ExecutionSlots, requires_exclusive_turn
 from .desktop_documents import DesktopDocuments
 from .project_work import ProjectWork
@@ -1502,7 +1503,8 @@ class RuntimeService:
             try:
                 if reason := self._dispatch_permission_blocker(task_id, permission):
                     raise ModelDispatchBlocked(reason)
-                yield
+                with model_lane('runtime'):
+                    yield
             finally:
                 pending, pending_slot = pending_slot, None
                 if pending is not None and not pending.done():

@@ -17,6 +17,7 @@ from ...runtime.context import ContextBudget, ContextLimit
 from ...persistence.database import StateConflict
 from ...config import settings
 from .provider_health import provider_request
+from .admission import model_admission
 
 ROOT = Path(__file__).resolve().parents[4]
 # An edit can carry two 256 KiB strings, each expanded up to sixfold by JSON escaping.
@@ -369,13 +370,14 @@ class PiRunner:
                 raise WorkerError('模型请求额度已达到上限或额度记录不可用', reason='model_budget')
 
     async def run(self, prompt, on_dispatch=None, *, images=(), extra_env=None, on_event=None):
-        self.check_model_budget()
-        with provider_request(self, WorkerError):
-            stdout = await self.exchange({'prompt': prompt, **({'images': list(images)} if images else {})}, on_dispatch, extra_env=extra_env, on_event=on_event)
-            records = [line for line in stdout.splitlines() if line.strip()]
-            if not records:
-                raise WorkerError('Pi returned no structured result')
-            return _worker_result(records[-1])
+        async with model_admission():
+            self.check_model_budget()
+            with provider_request(self, WorkerError):
+                stdout = await self.exchange({'prompt': prompt, **({'images': list(images)} if images else {})}, on_dispatch, extra_env=extra_env, on_event=on_event)
+                records = [line for line in stdout.splitlines() if line.strip()]
+                if not records:
+                    raise WorkerError('Pi returned no structured result')
+                return _worker_result(records[-1])
 
     async def open_session(self, *, extra_env=None):
         return PiSession(self, self._prepare_environment(extra_env))
@@ -384,7 +386,8 @@ class PiRunner:
         request = {'probe': True}
         if switch_to is not None:
             request['switch_to'] = switch_to
-        model = json.loads(await self.exchange(request))['model']
+        async with model_admission(probe=True):
+            model = json.loads(await self.exchange(request))['model']
         if (not model or (model['provider'], model['id']) != (self.provider, switch_to or self.model)
                 or model['context_window'] <= 0 or model['output_reserve'] <= 0):
             raise WorkerError('Configured Pi model context limits are unavailable')
@@ -598,11 +601,12 @@ class PiSession:
             raise WorkerError('Cannot start the local Pi session adapter; check npm dependencies') from error
 
     async def run(self, prompt, on_dispatch=None, *, images=(), on_event=None):
-        self.runner.check_model_budget()
-        if self.closed:
-            raise WorkerError('Pi session is closed', reason='session_closed')
-        with provider_request(self.runner, WorkerError):
-            return await self._request(prompt, on_dispatch, images, on_event)
+        async with model_admission():
+            self.runner.check_model_budget()
+            if self.closed:
+                raise WorkerError('Pi session is closed', reason='session_closed')
+            with provider_request(self.runner, WorkerError):
+                return await self._request(prompt, on_dispatch, images, on_event)
 
     async def _request(self, prompt, on_dispatch, images, on_event):
         await self._start()

@@ -20,6 +20,7 @@ import logging
 logger = logging.getLogger(__name__)
 
 from ..adapters.pi.model import PiModelAdapter
+from ..adapters.pi.admission import model_lane
 from ..adapters.pi.runner import PiRunner, WorkerError, WorkRoute
 from ..capabilities.network import DEEPSEEK_SEARCH_TOOL, WEB_FETCH_TOOL
 from ..capabilities.registry import ToolRegistry
@@ -312,7 +313,14 @@ class AgentExecutionService:
                         events.append({key: row.get(key) for key in ('call_id', 'tool', 'status', 'reason', 'arguments_digest')}
                                       | {'evidence': row.get('evidence')})
             elif isinstance(runner, PiRunner):
-                with TemporaryDirectory(prefix='outpost-turn-') as directory:
+                if request.kind == 'approval_review':
+                    lane = model_lane('approval')
+                elif (request.kind == 'main_conversation' and not request.automatic
+                      and request.profile.role in (AgentRole.MAIN, AgentRole.COMPANION)):
+                    lane = model_lane(request.profile.role.value)
+                else:
+                    lane = model_lane('background', priority=-int(request.automatic))
+                with lane, TemporaryDirectory(prefix='outpost-turn-') as directory:
                     runtime = RuntimeStore(Store(Path(directory) / 'turn.sqlite3'))
                     result = await self._turn(request, runner, dispatch, foreground, gateway, observe, runtime, events)
                     context_view = result.context_view
