@@ -840,7 +840,7 @@ function boardUtilities(host) {
     }
   };
   sandbox.ontoggle=()=>{if(sandbox.open&&!badge.classList.contains('error'))inspect();};
-  inspect();
+  watchSandbox(badge);
 }
 function workPage(title,back=null) {
   show('工作环境',false);panel.replaceChildren();
