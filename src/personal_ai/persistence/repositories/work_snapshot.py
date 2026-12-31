@@ -11,11 +11,15 @@ from .usage_view import task_usage
 from .work_presentation import WORK_TITLE_SQL, editable_status, question_view
 
 
-def _index(db, owner, *, statuses=(), query=None, before_updated_at=None, before_task_id=None, limit=4096):
+def _index(db, owner, *, statuses=(), query=None, before_updated_at=None, before_task_id=None, limit=4096,
+           task_ids=None):
     # 工作台是用户级的成果视图，而不是当前会话的消息附件列表。只从仍然可见的
     # Main 会话回执建立索引；Companion、工作线程、归档/删除会话不能把成果带入这里。
     conditions = ['t.session_deleted_at IS NULL', 'NOT t.session_archived']
     params = []
+    if task_ids is not None:
+        conditions.append('t.id IN (SELECT value FROM json_each(?))')
+        params.append(json.dumps(task_ids))
     if statuses:
         placeholders = ','.join('?' for _ in statuses)
         conditions.append(f't.status IN ({placeholders})')
@@ -264,10 +268,17 @@ def snapshot(db, owner, known, runtime, *, statuses=(), query=None,
     visible = {r['id'] for r in rows}
     changed = []
     dependencies = runtime.dependencies.statuses(db, visible)
+    # A cursor delimits the page, not the set of accessible prerequisites. Resolve
+    # only referenced rows outside this page, using the same visibility rules.
+    readable = {r['id'] for r in rows if r['permission_state'] in ('declared', 'authorized')}
+    missing = sorted({ref['task_id'] for deps in dependencies.values() for ref in deps.get('depends_on', ())} - visible)
+    for start in range(0, len(missing), 4096):
+        sources, _ = _index(db, owner, statuses=statuses, query=query, task_ids=missing[start:start+4096])
+        readable.update(r['id'] for r in sources if r['permission_state'] in ('declared', 'authorized'))
     for row in rows:
         deps = dependencies.get(row['id'], {})
         # 版本含权限、入队和上下游变化，不能只比较任务更新时间。
-        links = [ref['task_id'] for ref in deps.get('depends_on', ()) if ref['task_id'] in visible]
+        links = [ref['task_id'] for ref in deps.get('depends_on', ()) if ref['task_id'] in readable]
         revision = sha256(json.dumps([owner, tuple(row), deps, links], sort_keys=True).encode()).hexdigest()
         if known.get(str(row['id'])) == revision:
             continue

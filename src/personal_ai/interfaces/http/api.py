@@ -2861,10 +2861,17 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     @app.get('/runtime/doctor')
     async def runtime_doctor(
+        readiness: bool = False,
         storage: bool = False,
         project_key: Annotated[str | None, Query(max_length=512)] = None,
         task_id: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
     ):
+        # Lifespan has completed before requests are served. The launcher needs
+        # authenticated Runtime availability, not a full SQLite integrity scan.
+        if readiness:
+            if storage or project_key is not None or task_id is not None:
+                raise HTTPException(422, '启动检查不能与完整诊断合用')
+            return {'confirmed': {'runtime_enabled': runtime_service is not None}}
         result = await asyncio.to_thread(doctor, state, storage=storage, archive_root=project_archive_root,
                                          growth=storage_monitor.growth)
         result.update(await runtime_skill_diagnostics(project_key, task_id))

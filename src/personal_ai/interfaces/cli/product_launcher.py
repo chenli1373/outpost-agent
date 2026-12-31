@@ -25,7 +25,7 @@ def wait_for_runtime(service, state, port):
     while monotonic() < deadline and service.poll() is None:
         try:
             token = (state / 'api.token').read_text()
-            request = Request(f'http://127.0.0.1:{port}/runtime/doctor',
+            request = Request(f'http://127.0.0.1:{port}/runtime/doctor?readiness=true',
                               headers={'Authorization': f'Bearer {token}'})
             with fetch(request, timeout=0.5) as response:
                 if not json.load(response)['confirmed']['runtime_enabled']:
