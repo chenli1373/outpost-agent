@@ -134,6 +134,9 @@ from ...policy.approvals import ConfirmationResolution
 from ...observability import automatic_backup
 from ...personalization import maintenance as memory_maintenance
 from ...observability.diagnostics import doctor
+from ...observability.storage import StorageMonitor
+from ...observability.trace_archive import archive_batch
+from ...persistence.repositories.history_index import cold_cache_batch
 from ...observability.trace_context import TraceStore, BadCaseIntake, BadCaseRegistry, scope as trace_scope
 from ...capabilities.mcp.event_plane import McpEventPlane
 
@@ -1853,6 +1856,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     # 仅运行时领取工单。维护通道公布最近一次完整扫描结果，评估须覆盖当前队首。
     scanned_evaluation = None
     failed_scans = None
+    storage_monitor = StorageMonitor(state)
     next_scan = next_rsi_summary = 0
     proactive_defer_pending = False
 
@@ -1970,6 +1974,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     async def companion_tick():
         nonlocal chat_job, proactive_defer_pending
+        if storage_monitor.restricted and chat_job is None:
+            return
         observe_proactive_tick()
         if chat_job is not None and chat_job.done():
             if not chat_job.cancelled() and (error := chat_job.exception()) is not None:
@@ -1977,7 +1983,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 # 模型配置检查可能在预留前失败，此时跳过仍然到期的开口。
                 proactive_defer_pending = True
             chat_job = None
-        if (runner is not None and chat_job is None
+        if (not storage_monitor.restricted and runner is not None and chat_job is None
                 and (proactive_defer_pending or proactive.ready(check_budget=True))):
             # Main/Companion use independent foreground lanes. Worker、工作流
             # 和等待用户处理的任务不再把自动 Companion 当成排队任务；
@@ -2013,7 +2019,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 dream_job.add_done_callback(lambda _: wake.set())
 
     async def observer_tick():
-        if isinstance(runtime_service, RuntimeService):
+        if not storage_monitor.restricted and isinstance(runtime_service, RuntimeService):
             notify_main_work_observation()
 
     def scan_workflows():
@@ -2033,8 +2039,22 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 failures.add(inbox)
         return failures
 
+    archive_cursor = 0
+
+    def maintain_storage(cursor):
+        if storage_monitor.level == 'maintenance':
+            with store.session() as db:
+                cold_cache_batch(db, preview=False)
+        with store.session() as db:
+            return archive_batch(db, cursor, preview=False)[0]
+
     async def maintenance_tick():
-        nonlocal next_scan, next_rsi_summary, scanned_evaluation, failed_scans
+        nonlocal next_scan, next_rsi_summary, scanned_evaluation, failed_scans, archive_cursor
+        sampled = storage_monitor.sample()
+        if storage_monitor.restricted:
+            return
+        if sampled and not dream_busy():
+            archive_cursor = await supervised_thread(maintain_storage, archive_cursor)
         loop = asyncio.get_running_loop()
         pending = evaluations.waiting()
         scan_due = loop.time() >= next_scan
@@ -2104,6 +2124,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 raise RuntimeError('Another service is already using this state directory') from error
             backup_dispatch_upgrade((state / 'tickets.sqlite3').absolute(), upgrade_runtime=managed_runtime)
             store = Store(state / 'tickets.sqlite3')
+            storage_monitor.sample()
             material_inbox = InboxArchive(inbox_root, store) if unified_inbox else None
             load_registered_models()
             discovery = DiscoveryRecords(store)
@@ -2523,7 +2544,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 background_supervisor = BackgroundSupervisor(state_path=state / 'background-workers.json')
             backup_stop = asyncio.Event()
             background_supervisor.register('backup', lambda: automatic_backup.monitor(
-                state, lambda: dream_job is not None or maintenance_busy(), backup_wake, backup_stop,
+                state, lambda: storage_monitor.restricted or dream_job is not None or maintenance_busy(), backup_wake, backup_stop,
                 heartbeat=lambda delay: background_supervisor.set_next_check('backup', delay),
                 succeeded=lambda: background_supervisor.succeeded('backup')), heartbeat_timeout=3700)
             background_supervisor.register('memory-maintenance', lambda: memory_maintenance.monitor(
@@ -2847,7 +2868,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         project_key: Annotated[str | None, Query(max_length=512)] = None,
         task_id: Annotated[int | None, Query(ge=1, le=2**63 - 1)] = None,
     ):
-        result = await asyncio.to_thread(doctor, state, storage=storage)
+        result = await asyncio.to_thread(doctor, state, storage=storage, archive_root=project_archive_root,
+                                         growth=storage_monitor.growth)
         result.update(await runtime_skill_diagnostics(project_key, task_id))
         confirmed = result['confirmed']
         confirmed['runtime_enabled'] = runtime_service is not None
@@ -6275,7 +6297,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     def dream_busy():
         # 整理不与前台或可运行的 Worker 争用；历史待确认、暂停与阻塞不占执行槽。
-        return bool(pending_replies or foreground_busy() or chat_job or experience_busy()
+        return bool(storage_monitor.restricted or pending_replies or foreground_busy() or chat_job or experience_busy()
                     or (isinstance(runtime_service, RuntimeService) and runtime_service.runtime.has_running_tasks()))
 
     def maintenance_busy():

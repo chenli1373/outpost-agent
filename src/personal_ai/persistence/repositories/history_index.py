@@ -23,6 +23,7 @@ def initialize_history_index(db):
             term_hashes TEXT NOT NULL,
             indexed_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
         );
+        CREATE INDEX IF NOT EXISTS runtime_history_age ON runtime_history_index(indexed_at);
         CREATE TABLE IF NOT EXISTS runtime_history_index_maintenance (
             id INTEGER PRIMARY KEY AUTOINCREMENT,
             observation_scope TEXT,
@@ -253,3 +254,19 @@ def history_index_maintenance(store, *, observation_scope, project_digest, limit
             (observation_scope, project_digest, limit),
         ).fetchall()
     return [dict(row) for row in rows]
+
+
+def cold_cache_batch(db, *, preview=True):
+    """Only rebuildable summaries. Re-evaluate eligibility inside each short write transaction."""
+    if not db.execute("SELECT 1 FROM sqlite_schema WHERE name='runtime_history_index'").fetchone():
+        return 0
+    if not preview:
+        db.execute('BEGIN IMMEDIATE')
+    rows = db.execute("""SELECT i.task_id FROM runtime_history_index i JOIN runtime_tasks t ON t.id=i.task_id
+        WHERE i.indexed_at<datetime('now','-30 days') AND t.status='completed' AND i.state='ready'
+        ORDER BY i.indexed_at LIMIT 64""").fetchall()
+    if rows and not preview:
+        db.executemany('DELETE FROM runtime_history_index WHERE task_id=?', [(r[0],) for r in rows])
+        db.execute("""INSERT INTO runtime_history_index_maintenance(cleared_count,reason)
+            VALUES(?,'storage_pressure')""", (len(rows),))
+    return len(rows)

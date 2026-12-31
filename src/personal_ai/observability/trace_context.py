@@ -7,6 +7,8 @@ import json
 import re
 import hashlib
 
+from .trace_archive import unpack
+
 def _now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -67,6 +69,10 @@ def initialize(db):
             kind TEXT NOT NULL, receipt INTEGER, task_id INTEGER, session_id INTEGER, attempt_id INTEGER,
             status TEXT NOT NULL, summary TEXT, error_category TEXT,
             created_at TEXT DEFAULT CURRENT_TIMESTAMP, finished_at TEXT, event_key TEXT);
+        CREATE TABLE IF NOT EXISTS trace_blocks(
+            anchor TEXT PRIMARY KEY REFERENCES trace_operations(operation_id) ON DELETE CASCADE,
+            payload BLOB NOT NULL, digest BLOB NOT NULL, archived_at TEXT DEFAULT CURRENT_TIMESTAMP);
+        CREATE INDEX IF NOT EXISTS trace_parent ON trace_operations(parent_operation_id);
         CREATE INDEX IF NOT EXISTS trace_tree ON trace_operations(trace_id);
         CREATE INDEX IF NOT EXISTS trace_task ON trace_operations(task_id,attempt_id);
         CREATE INDEX IF NOT EXISTS trace_receipt ON trace_operations(kind,receipt);
@@ -628,5 +634,13 @@ class TraceStore:
             row = db.execute('SELECT * FROM traces WHERE trace_id=?', (trace_id,)).fetchone()
             if not row:
                 raise KeyError(trace_id)
-            return dict(row, operations=[dict(op) for op in db.execute(
-                'SELECT * FROM trace_operations WHERE trace_id=? ORDER BY rowid', (trace_id,))])
+            operations = []
+            for op in db.execute("""SELECT o.*,b.payload,b.digest FROM trace_operations o
+                    LEFT JOIN trace_blocks b ON b.anchor=o.operation_id WHERE o.trace_id=? ORDER BY o.rowid""",
+                    (trace_id,)):
+                item = dict(op)
+                payload, digest = item.pop('payload'), item.pop('digest')
+                operations.append(item)
+                if payload is not None:
+                    operations.extend(unpack(item, payload, digest))
+            return dict(row, operations=operations)

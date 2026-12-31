@@ -220,7 +220,18 @@ def storage_fields(report):
                 return f'{size / 1024:.1f} KB'
             return f'{size / 1024**2:.1f} MB'
 
-        for key, label in [('index_bytes', '其中索引'), ('wechat_image_bytes', '微信图片附件'),
+        levels = {'normal': '正常', 'warning': '空间偏低，请检查备份和缓存',
+                  'maintenance': '空间不足，空闲时分批清理可重建索引',
+                  'danger': '空间紧张，已限制后台整理，请尽快腾出空间'}
+        if details.get('level') in levels:
+            fields.append(('存储水位', levels[details['level']]))
+        if 'cache_preview_count' in details:
+            fields.append(('可清理预览', f"下一批 {details['cache_preview_count']} 条历史索引，不删除对话和成果"))
+        for key, label in [('used_page_bytes', '主库非空闲页'), ('reusable_bytes', '库内可复用（尚未释放到磁盘）'),
+                           ('trace_bytes', '库内追踪'), ('snapshot_bytes', '库内快照'), ('index_bytes', '库内索引'),
+                           ('journal_bytes', '数据库日志和共享内存'), ('log_bytes', '日志目录'),
+                           ('workspace_bytes', '运行沙箱'), ('output_bytes', '成果目录'),
+                           ('upgrade_backup_bytes', '升级前副本'), ('wechat_image_bytes', '微信图片附件'),
                            ('script_cache_bytes', '脚本环境缓存'), ('wiki_bytes', '知识库文件')]:
             fields.append((label, size_text(details.get(key))))
         if 'automatic' in details:

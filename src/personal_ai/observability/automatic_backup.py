@@ -10,6 +10,7 @@ import shutil
 import sqlite3
 from uuid import uuid4
 
+from .storage import backup_space
 from .diagnostics import DATABASE, _INCOMPLETE, private_directory, regular, write_snapshot
 from ..persistence.database import StateConflict, database_connection, database_problem
 
@@ -84,7 +85,7 @@ def _snapshot(db, state, today):
         except (FileNotFoundError, StateConflict):
             pass
         del catalog[name]
-    if shutil.disk_usage(state).free < (state / DATABASE).stat().st_size * 2 + 64 * 1024**2:
+    if shutil.disk_usage(state).free < backup_space((state / DATABASE).stat().st_size):
         raise OSError(errno.ENOSPC, 'Insufficient space')
     name = today.isoformat() + '-' + uuid4().hex
     folder = root / name

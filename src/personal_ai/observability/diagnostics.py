@@ -11,6 +11,9 @@ import shutil
 import sqlite3
 import stat
 
+from .storage import budget
+from .trace_archive import archive_batch, verify_blocks
+from ..persistence.repositories.history_index import cold_cache_batch
 from ..file_lock import acquire_lock
 from ..adapters.pi.runner import PI_AUTH_ERROR, PI_SETTINGS_ERROR, PI_THINKING_CHANGED, ROOT
 from ..domain.calls import TRANSIENT_PROVIDER_ERRORS
@@ -241,6 +244,7 @@ def write_snapshot(state, destination, *, publish=True):
     with database_connection(destination / DATABASE) as db:
         db.execute("INSERT OR REPLACE INTO settings VALUES ('backup_manifest',?)", (json.dumps(manifest),))
         counts = verify_database(db)
+        verify_blocks(db)
     size = sum(path.stat().st_size for path in destination.rglob('*') if path.is_file())
     if publish:
         marker.unlink()
@@ -394,6 +398,62 @@ def _reconcile_memories(source, db):
             'isolated_sessions': len(lost)}
 
 
+def _isolate_restored_work(db, tables, now):
+    """备份是历史证据，不是恢复后继续执行、发送或访问目录的授权。"""
+    for table in ('main_session_permission_modes', 'runtime_project_permission_mode',
+                  'runtime_office_trust', 'runtime_project_trust', 'runtime_project_round_access',
+                  'runtime_project_read_roots'):
+        if table in tables:
+            db.execute(f'DELETE FROM {table}')
+    if 'runtime_input_queue' in tables:
+        db.execute("UPDATE runtime_input_queue SET status='draft' WHERE status='queued'")
+    if 'runtime_project_schedules' in tables:
+        for task, remaining in db.execute('SELECT task_id,remaining FROM runtime_project_schedules WHERE remaining>0'):
+            RuntimeStore._event(db, task, None, 'schedule_stopped',
+                                {'reason': 'state_restored', 'remaining': remaining}, created_at=now)
+        db.execute('UPDATE runtime_project_schedules SET remaining=0 WHERE remaining>0')
+    if 'calendar_plans' in tables:
+        db.execute("UPDATE calendar_plans SET state='paused' WHERE state='active'")
+    if 'calendar_runs' in tables:
+        columns = {r[1] for r in db.execute('PRAGMA table_info(calendar_runs)')}
+        if 'notice' in columns:
+            db.execute("UPDATE calendar_runs SET notice='unknown' WHERE notice='queued'")
+        # 已入队的轮次独立于计划，不能在恢复后按到期时间自动补发。
+        extra = ",stage='failed'" if 'stage' in columns else ''
+        db.execute(f"""UPDATE calendar_runs SET status='failed',reason='authorization_required_after_restore',
+            finished=?,delivery=CASE WHEN delivery!='pending' THEN delivery WHEN status='running' THEN 'unknown'
+            ELSE 'not_delivered' END{extra} WHERE status IN ('pending','running')""",
+            (datetime.fromisoformat(now).timestamp(),))
+    if 'desktop_outbox' in tables:
+        db.execute("""UPDATE desktop_outbox SET next_at=NULL,
+            state=CASE WHEN state='sending' THEN 'unknown' ELSE 'suppressed' END WHERE next_at IS NOT NULL""")
+    if 'runtime_delivery_attempts' in tables:
+        db.execute("""UPDATE runtime_delivery_attempts SET status='unknown',retry_allowed=0,finished_at=?
+            WHERE status='sending'""", (now,))
+    if 'runtime_tool_calls' in tables:
+        calls = db.execute("""UPDATE runtime_tool_calls SET finished_at=?,reason='state_restored',
+            status=CASE WHEN status='proposed' OR side_effect='none' THEN 'cancelled' ELSE 'unknown' END
+            WHERE status IN ('proposed','dispatched') RETURNING task_id,session_id,id,status""", (now,))
+        for task, session, record, status in calls:
+            RuntimeStore._event(db, task, session, 'tool_interrupted', {'id': record, 'status': status}, created_at=now)
+    if {'runtime_tasks', 'runtime_sessions', 'runtime_attempts', 'runtime_events'} <= tables:
+        # 恢复扫描会接管 running 和 paused；同步关闭当前尝试，不触碰历史尝试。
+        for task, in db.execute("SELECT id FROM runtime_tasks WHERE status IN ('running','paused')").fetchall():
+            session = db.execute("""SELECT id FROM runtime_sessions WHERE task_id=? AND role='executor'
+                ORDER BY attempt DESC,id DESC LIMIT 1""", (task,)).fetchone()
+            unknown = 'runtime_tool_calls' in tables and db.execute("""SELECT 1 FROM runtime_tool_calls
+                WHERE task_id=? AND status='unknown' AND resolution IS NULL LIMIT 1""", (task,)).fetchone()
+            status, reason = ('awaiting_user', 'tool_result_missing') if unknown else (
+                'interrupted', 'authorization_required_after_restore')
+            db.execute('UPDATE runtime_tasks SET status=?,updated_at=? WHERE id=?', (status, now, task))
+            db.execute("""UPDATE runtime_sessions SET status=?,updated_at=? WHERE task_id=?
+                AND status IN ('running','paused')""", (status, now, task))
+            db.execute("""UPDATE runtime_attempts SET status=?,reason=?,updated_at=? WHERE task_id=?
+                AND status IN ('running','paused')""", (status, reason, now, task))
+            RuntimeStore._event(db, task, session[0] if session else None, 'session_finished',
+                                {'status': status, 'reason': reason}, created_at=now)
+
+
 def restore(source, destination):
     private_directory(source)
     if (source / _INCOMPLETE).exists() or (source / _INCOMPLETE).is_symlink():
@@ -515,8 +575,10 @@ def restore(source, destination):
                                          WHERE status='started'""").fetchall()
                 for task_id, session_id in sessions:
                     RuntimeStore.reconcile_interrupted_model_calls(db, task_id, session_id)
+            _isolate_restored_work(db, tables, now)
         with readonly_database(destination) as db:
             counts = verify_database(db)
+            verify_blocks(db)
         (destination / 'service.lock').touch(mode=0o600, exist_ok=False)
     isolation = review.get('isolated_sessions', 0)
     notice = f'已隔离原库已不存在的 {isolation} 个会话的旧消息和工作标题。' if isolation else ''
@@ -527,7 +589,7 @@ def restore(source, destination):
             'memory_notice': ('已按原库核对记忆状态和禁止学习的会话。' + notice if review['checked'] else
                               '无法核对备份后的变更，已停用旧记忆并隔离旧对话的自动引用。') +
                              '原始对话仍保留。记忆共享与空闲整理已关闭，自动摘要需重新生成。'
-                             '恢复副本不会沿用原微信绑定。如需微信，请重新连接并选择共享范围。'
+                             '恢复副本需重新授权，定时计划已暂停，未发通知不会补发。不会沿用原微信绑定。如需微信，请重新连接并选择共享范围。'
                              '请先查看个人记忆，再按需说“开启记忆共享”或“开启空闲整理”。'}
 
 
@@ -720,21 +782,50 @@ def _directory_size(state, *parts, limit=20000):
     return total
 
 
-def _storage_breakdown(state, db):
+def _storage_breakdown(state, db, report, archive_root, growth):
+    page = db.execute('PRAGMA page_size').fetchone()[0]
+    reusable = page * db.execute('PRAGMA freelist_count').fetchone()[0]
+    size = report['size_bytes']
+    details = dict(reusable_bytes=reusable, used_page_bytes=max(0, size - reusable),
+                   cache_preview_count=cold_cache_batch(db),
+                   trace_preview_count=archive_batch(db)[1],
+                   workspace_bytes=_directory_size(state, 'runtime-workspace'),
+                   output_bytes=_directory_size(Path(archive_root).parent, Path(archive_root).name)
+                   if archive_root else _directory_size(state, 'outputs'),
+                   log_bytes=_directory_size(state, 'logs'))
+    if 'free_bytes' in report:
+        details.update(budget(size, report['free_bytes'], growth))
     try:
-        index_bytes = db.execute("""SELECT coalesce(sum(pgsize), 0) FROM dbstat
-            WHERE aggregate = 1 AND (name = 'runtime_history_index' OR name IN
-                (SELECT name FROM sqlite_schema WHERE type = 'index'))""").fetchone()[0]
+        upgrades = journals = 0
+        with os.scandir(state) as entries:
+            for entry in entries:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                if entry.name.startswith('before-dispatch-') and entry.name.endswith('.sqlite3'):
+                    upgrades += entry.stat(follow_symlinks=False).st_size
+                elif entry.name in (DATABASE + '-wal', DATABASE + '-shm', DATABASE + '-journal'):
+                    journals += entry.stat(follow_symlinks=False).st_size
+        details.update(upgrade_backup_bytes=upgrades, journal_bytes=journals)
+    except OSError:
+        details.update(upgrade_backup_bytes=None, journal_bytes=None)
+    try:
+        index_bytes, trace_bytes, snapshot_bytes = db.execute("""SELECT
+            coalesce(sum(pgsize) FILTER (WHERE name='runtime_history_index' OR name IN
+                (SELECT name FROM sqlite_schema WHERE type='index')),0),
+            coalesce(sum(pgsize) FILTER (WHERE name GLOB 'trace_*'),0),
+            coalesce(sum(pgsize) FILTER (WHERE name GLOB 'runtime_*snapshots'),0)
+            FROM dbstat WHERE aggregate=1""").fetchone()
     except sqlite3.Error:
-        index_bytes = None
+        index_bytes = trace_bytes = snapshot_bytes = None
+    details.update(trace_bytes=trace_bytes, snapshot_bytes=snapshot_bytes)
     enabled = db.execute("SELECT 1 FROM settings WHERE key='automatic_backup' AND value='on'").fetchone()
-    return {'automatic': bool(enabled), 'automatic_bytes': _directory_size(state, 'automatic-backups'),
+    return {**details, 'automatic': bool(enabled), 'automatic_bytes': _directory_size(state, 'automatic-backups'),
             'index_bytes': index_bytes, 'wechat_image_bytes': _directory_size(state, 'wechat', 'images'),
             'script_cache_bytes': _directory_size(state, 'script-environments'),
             'wiki_bytes': _directory_size(state, 'wiki')}
 
 
-def doctor(state: Path, *, ticket=None, evaluation=None, migration=False, storage=False):
+def doctor(state: Path, *, ticket=None, evaluation=None, migration=False, storage=False, archive_root=None, growth=0):
     result = {'confirmed': {}, 'limitations': [
         '持有锁不能证明 HTTP 服务正在响应。',
         'Pi 静态检查不能验证凭据、网络连通性或模型调用是否成功。',
@@ -813,7 +904,7 @@ def doctor(state: Path, *, ticket=None, evaluation=None, migration=False, storag
                     if key == 'last_restore' and isinstance(value.get('memory_review'), dict):
                         checks['database'][key]['memory_review'] = value['memory_review']
             if storage:
-                checks['database']['storage'] = _storage_breakdown(state, db)
+                checks['database']['storage'] = _storage_breakdown(state, db, checks['database'], archive_root, growth)
             if migration:
                 checks['database']['migration'] = migration_contract(db)
             if ticket is not None:
