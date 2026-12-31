@@ -31,7 +31,7 @@ from ...persistence.migration import backup_dispatch_upgrade
 from ...application.desktop_documents import Upload
 from ...application.model_connections import ModelConnectionInput, ModelConnectionStore
 from ...application.document_routing import classify_request
-from ...application.background_tasks import BackgroundSupervisor
+from ...application.background_tasks import BackgroundSupervisor, supervised_thread
 from ...adapters.pi.profiles import ModelProfile
 from ...adapters.pi.model_discovery import DirectoryUnavailable, discovered_profile, fetch_models, model_id as valid_model_id, official
 from ...skills.library import SkillLibrary
@@ -1917,7 +1917,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if pending or scan_due:
                 if scan_due and material_inbox is not None:
                     try:
-                        await asyncio.to_thread(material_inbox.scan)
+                        await supervised_thread(material_inbox.scan)
                     except (OSError, ValueError, OperationalError) as error:
                         logger.warning('Inbox 暂时无法归档（%s）', type(error).__name__)
                 store.purge_expired_observations()
@@ -1991,16 +1991,16 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 chat_job = None
             if (scan_due and free and not pending and not active and not evaluation_job
                     and not repair_job and not extraction_job and not runtime_runnable()):
-                discovered = await asyncio.to_thread(discover, discovery)
+                discovered = await supervised_thread(discover, discovery)
                 if desktop_notifications is not None and desktop_notifications.available:
                     for number in discovered:
                         desktop_notifications.discovered(number)
-                await asyncio.to_thread(store.archive_large_observation)
+                await supervised_thread(store.archive_large_observation)
                 if (loop.time() >= next_rsi_summary and not pending_replies and not dream_job and not maintenance_busy()):
                     from ...rsi.weekly import prepare_week
                     next_rsi_summary = loop.time() + 60
                     try:
-                        if await asyncio.to_thread(prepare_week, store):
+                        if await supervised_thread(prepare_week, store):
                             next_rsi_summary = loop.time() + interval
                     except OperationalError:
                         logger.info('本周反馈暂未整理，空闲后再试')
@@ -2540,10 +2540,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             backup_stop = asyncio.Event()
             background_supervisor.register('backup', lambda: automatic_backup.monitor(
                 state, lambda: dream_job is not None or maintenance_busy(), backup_wake, backup_stop,
-                heartbeat=lambda delay: background_supervisor.set_next_check('backup', delay)), heartbeat_timeout=3700)
+                heartbeat=lambda delay: background_supervisor.set_next_check('backup', delay),
+                succeeded=lambda: background_supervisor.succeeded('backup')), heartbeat_timeout=3700)
             background_supervisor.register('memory-maintenance', lambda: memory_maintenance.monitor(
                 memory, lambda: dream_job is not None or dream_busy(), backup_stop,
-                heartbeat=lambda delay: background_supervisor.set_next_check('memory-maintenance', delay)), heartbeat_timeout=1000)
+                heartbeat=lambda delay: background_supervisor.set_next_check('memory-maintenance', delay),
+                succeeded=lambda: background_supervisor.succeeded('memory-maintenance')), heartbeat_timeout=1000)
             background_supervisor.register('scheduler', schedule, heartbeat_timeout=120)
             try:
                 yield
@@ -2630,10 +2632,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     async def background_status():
         return {'workers': background_supervisor.snapshot() if background_supervisor is not None else [],
                 'summary': ('正常' if background_supervisor is not None and all(
-                    row['status'] in {'registered', 'running', 'starting'} for row in background_supervisor.snapshot())
+                    row['status'] not in BackgroundSupervisor.ATTENTION for row in background_supervisor.snapshot())
                     else '部分后台能力需要核对') if background_supervisor is not None else '服务尚未启动',
                 'attention': [row for row in (background_supervisor.snapshot() if background_supervisor is not None else [])
-                              if row['status'] in {'paused', 'recovering', 'previously_interrupted', 'cancelled'}]}
+                              if row['status'] in BackgroundSupervisor.ATTENTION]}
 
     @app.get('/runtime/background/recovery')
     async def background_recovery():
@@ -2693,7 +2695,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             items.append({'kind': '微信投递', 'status': 'unknown', 'title': '微信投递',
                           'message': '微信投递状态暂时无法核对', 'suggestion': '稍后再查'})
         attention = [row for row in (background_supervisor.snapshot() if background_supervisor is not None else [])
-                     if row.get('status') in {'paused', 'recovering', 'previously_interrupted', 'cancelled'}]
+                     if row.get('status') in BackgroundSupervisor.ATTENTION]
         for worker in attention:
             items.append({'kind': '后台服务', 'status': worker.get('status', 'unknown'),
                           'title': {'scheduler': '定时任务服务', 'wechat-poll': '微信接收',

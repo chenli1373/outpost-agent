@@ -137,7 +137,9 @@ def run_due(state, today=None):
             return 'failed'
 
 
-async def monitor(state, busy, wake, stop, heartbeat=None):
+async def monitor(state, busy, wake, stop, heartbeat=None, succeeded=None):
+    from ..application.background_tasks import supervised_thread
+
     delay = 60
     while not stop.is_set():
         if heartbeat is not None:
@@ -152,7 +154,9 @@ async def monitor(state, busy, wake, stop, heartbeat=None):
         delay = 60
         try:
             if not busy():
-                outcome = await asyncio.to_thread(run_due, state)
+                outcome = await supervised_thread(run_due, state)
+                if outcome == 'saved' and succeeded is not None:
+                    succeeded()
                 delay = {'off': 3600, 'current': 900, 'saved': 900, 'failed': 900}.get(outcome, 60)
         except Exception:
             logging.getLogger(__name__).warning('本次自动备份未完成，稍后重试。')

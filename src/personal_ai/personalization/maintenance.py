@@ -85,7 +85,9 @@ def maintain(memory, limit=16, *, busy=None):
     return limit
 
 
-async def monitor(memory, busy, stop, heartbeat=None):
+async def monitor(memory, busy, stop, heartbeat=None, succeeded=None):
+    from ..application.background_tasks import supervised_thread
+
     delay = 60
     while not stop.is_set():
         if heartbeat is not None:
@@ -98,12 +100,14 @@ async def monitor(memory, busy, stop, heartbeat=None):
         try:
             delay = 60
             if not busy():
-                await asyncio.to_thread(inspect, memory, automatic=True)
+                await supervised_thread(inspect, memory, automatic=True)
                 if not busy():
                     from .learning import consolidate
-                    await asyncio.to_thread(consolidate, memory)
+                    await supervised_thread(consolidate, memory)
                 if not busy():
-                    checked = await asyncio.to_thread(maintain, memory, busy=busy)
+                    checked = await supervised_thread(maintain, memory, busy=busy)
+                    if checked and succeeded is not None:
+                        succeeded()
                     delay = 60 if checked else 900
         except Exception:
             logging.getLogger(__name__).warning('本机记忆检查未完成，稍后重试。')
