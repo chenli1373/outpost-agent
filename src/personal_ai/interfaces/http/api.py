@@ -31,7 +31,7 @@ from ...persistence.migration import backup_dispatch_upgrade
 from ...application.desktop_documents import Upload
 from ...application.model_connections import ModelConnectionInput, ModelConnectionStore
 from ...application.document_routing import classify_request
-from ...application.background_tasks import BackgroundSupervisor, supervised_thread
+from ...application.background_tasks import BackgroundSupervisor, ChannelClock, supervised_thread
 from ...adapters.pi.profiles import ModelProfile
 from ...adapters.pi.model_discovery import DirectoryUnavailable, discovered_profile, fetch_models, model_id as valid_model_id, official
 from ...skills.library import SkillLibrary
@@ -1157,7 +1157,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     workflow_specs = {'research': RESEARCH_WORKFLOW, 'weekly': WEEKLY_WORKFLOW}
     workflows = {path: Workflow(workflow_specs[name], Wiki(state / 'wiki', path))
                  for name, path in sources.items()}
-    wake = asyncio.Event()
+    wake = ChannelClock()
     auxiliary = ExecutionSlots()
     main_reply_lock = asyncio.Lock()
     # 主会话与主动聊天是两个独立的前台空间；Worker 不占用这两把锁。
@@ -1846,212 +1846,212 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         if proactive.observe_tick():
             cancel_proactive_chat()
 
-    async def schedule():
-        nonlocal evaluation_job, repair_job, extraction_job, proactive, chat_job, dream_job, dream_batch
-        loop = asyncio.get_running_loop()
-        next_scan = 0
-        next_rsi_summary = 0
-        next_work_observation = 0
-        proactive_defer_pending = False
-        while True:
-            if background_supervisor is not None:
-                background_supervisor.heartbeat('scheduler')
-            proactive_clock_ready = True
-            try:
-                observe_proactive_tick()
-            except OperationalError:
-                proactive_clock_ready = False
-                logger.warning('主动聊天恢复时间暂未保存，将在下次轮询复核')
-            if evaluation_job and evaluation_job[1].done():
-                evaluation_id, job = evaluation_job
-                evaluation_job = None
-                if job.cancelled():
-                    evaluations.transition(evaluation_id, 'cancelling', 'cancelled')
-                elif (error := job.exception()) is not None:
-                    logger.error('Evaluation %s stopped unexpectedly: %s', evaluation_id, type(error).__name__)
-                    evaluations.transition(evaluation_id, 'running', 'failed', error='Unexpected evaluation failure')
-            for ticket_id, job in tuple(active.items()):
-                if job.done():
-                    del active[ticket_id]
-                    if not job.cancelled() and (error := job.exception()) is not None:
-                        kind = type(error).__name__
-                        logger.error('Ticket %s stopped unexpectedly: %s', ticket_id, kind)
-                        if store.get(ticket_id)['status'] == 'running':
-                            detail = f'工单执行异常（{kind}）'
-                            store.change(ticket_id, 'running', 'failed', error=detail, detail=detail)
-            if repair_job and repair_job.done():
-                job, repair_job = repair_job, None
+    # 仅运行时领取工单。维护通道公布最近一次完整扫描结果，评估须覆盖当前队首。
+    scanned_evaluation = None
+    failed_scans = None
+    next_scan = next_rsi_summary = 0
+    proactive_defer_pending = False
+
+    def dispatch_free():
+        return not (active or evaluation_job or repair_job or extraction_job or auxiliary.locked())
+
+    async def runtime_tick():
+        nonlocal evaluation_job, repair_job, extraction_job
+        if evaluation_job and evaluation_job[1].done():
+            evaluation_id, job = evaluation_job
+            evaluation_job = None
+            if job.cancelled():
+                evaluations.transition(evaluation_id, 'cancelling', 'cancelled')
+            elif (error := job.exception()) is not None:
+                logger.error('Evaluation %s stopped unexpectedly: %s', evaluation_id, type(error).__name__)
+                evaluations.transition(evaluation_id, 'running', 'failed', error='Unexpected evaluation failure')
+        for ticket_id, job in tuple(active.items()):
+            if job.done():
+                del active[ticket_id]
                 if not job.cancelled() and (error := job.exception()) is not None:
-                    logger.error('Background review format repair failed: %s', type(error).__name__)
-            if extraction_job and extraction_job.done():
-                job, extraction_job = extraction_job, None
-                if not job.cancelled() and (error := job.exception()) is not None:
-                    logger.error('Background extraction or classification stopped unexpectedly: %s', type(error).__name__)
-            if isinstance(runtime_service, RuntimeService) and work_banners_enabled():
-                for reminder in runtime_service.runtime.claim_pending_desktop_reminders():
+                    kind = type(error).__name__
+                    logger.error('Ticket %s stopped unexpectedly: %s', ticket_id, kind)
+                    if store.get(ticket_id)['status'] == 'running':
+                        detail = f'工单执行异常（{kind}）'
+                        store.change(ticket_id, 'running', 'failed', error=detail, detail=detail)
+        if repair_job and repair_job.done():
+            job, repair_job = repair_job, None
+            if not job.cancelled() and (error := job.exception()) is not None:
+                logger.error('Background review format repair failed: %s', type(error).__name__)
+        if extraction_job and extraction_job.done():
+            job, extraction_job = extraction_job, None
+            if not job.cancelled() and (error := job.exception()) is not None:
+                logger.error('Background extraction or classification stopped unexpectedly: %s', type(error).__name__)
+        if isinstance(runtime_service, RuntimeService) and work_banners_enabled():
+            for reminder in runtime_service.runtime.claim_pending_desktop_reminders():
+                desktop_notifications.finished(reminder)
+            if not any(expires > monotonic() for expires in foreground_chat_clients.values()):
+                for reminder in claim_notices(runtime_service.runtime):
                     desktop_notifications.finished(reminder)
-                if not any(expires > monotonic() for expires in foreground_chat_clients.values()):
-                    for reminder in claim_notices(runtime_service.runtime):
-                        desktop_notifications.finished(reminder)
-            if isinstance(runtime_service, RuntimeService):
+        if isinstance(runtime_service, RuntimeService):
+            try:
+                await runtime_service.dispatch_inputs(require_task_model)
+            except OperationalError:
+                logger.warning('消息队列暂时不可用，下次轮询重试')
+        if failed_scans is None or not dispatch_free() or (calendar_tasks is not None and runtime_runnable()):
+            return
+        pending = evaluations.waiting()
+        if pending and scanned_evaluation != pending['id']:
+            return
+        ticket = store.claim_from(workflows, model_id) if runner is not None else None
+        if ticket:
+            job = active[ticket['id']] = asyncio.create_task(
+                run_exclusive(execute, ticket, intake_pause_generation.copy()))
+            job.add_done_callback(lambda _: wake.set())
+        elif pending and not pending_replies and not runtime_runnable():
+            evaluation_id = pending['id']
+            metadata, _ = evaluations.pending_request(evaluation_id)
+            if Path(metadata['scope']) not in failed_scans:
+                evaluations.transition(evaluation_id, 'queued', 'running')
+                job = asyncio.create_task(run_exclusive(run_evaluation, evaluation_id))
+                evaluation_job = (evaluation_id, job)
+                job.add_done_callback(lambda _: wake.set())
+            else:
+                evaluations.transition(evaluation_id, 'queued', 'not_run', error='Cannot check the inbox')
+        elif runner is not None and not pending_replies and not runtime_runnable():
+            queued = store.claim_review_format_repair()
+            if queued:
+                pause_generation = intake_pause_generation.get(Path(queued['scope']))
+                repair_job = asyncio.create_task(run_exclusive(execute_review_repair, queued, pause_generation))
+                repair_job.add_done_callback(lambda _: wake.set())
+            else:
+                eligible_scopes = workflows.keys() - failed_scans
+                evaluation_scheduled = False
+                for batch_id in store.observation_batches_ready_for_evaluation(model_id, eligible_scopes):
+                    try:
+                        schedule_observation_evaluation(batch_id)
+                    except StateConflict as error:
+                        logger.info('Skill batch %s is waiting for evaluation: %s', batch_id, error)
+                    else:
+                        evaluation_scheduled = True
+                        break
+                extraction = None if evaluation_scheduled else store.claim_observation_trial(model_id, eligible_scopes)
+                if extraction:
+                    extraction_job = asyncio.create_task(run_exclusive(extract_job, extraction))
+                elif not evaluation_scheduled and (pending_revision := next((
+                        (job, path) for path in workflows if path in eligible_scopes and workflows[path].spec.revision
+                        and (job := auto_revisions.claim(str(path), model_id))), None)):
+                    extraction_job = asyncio.create_task(run_exclusive(execute_workflow_revision, *pending_revision))
+                elif not evaluation_scheduled and not foreground_busy() and (package_job := package_candidates.claim_execution()):
+                    extraction_job = asyncio.create_task(run_exclusive(execute_installed_revision, package_job))
+                elif not evaluation_scheduled and isinstance(runtime_service, RuntimeService):
+                    scopes = [path for path in sources.values() if path not in failed_scans
+                              and store.auto_enabled(path, model_id) and not store.is_paused(path)]
+                    if scopes and (claim := runtime_service.runtime.claim_classification(scopes)):
+                        extraction_job = asyncio.create_task(run_exclusive(classify_in_background, *claim))
+                if extraction_job:
+                    extraction_job.add_done_callback(lambda _: wake.set())
+
+    async def calendar_tick():
+        if managed_runtime and launch_directory is not None:
+            await runtime_service.dispatch_project_schedules(datetime.now(timezone.utc).timestamp(),
+                                                             validate_model=frozen_runner)
+        if calendar_tasks is not None:
+            await calendar_tasks.tick(runtime_service, datetime.now(timezone.utc).timestamp(),
+                                      free=dispatch_free() and not runtime_runnable(), validate_model=frozen_runner,
+                                      notify=(desktop_notifications.scheduled if desktop_notifications is not None
+                                              and desktop_notifications.available else None))
+
+    async def companion_tick():
+        nonlocal chat_job, proactive_defer_pending
+        observe_proactive_tick()
+        if chat_job is not None and chat_job.done():
+            if not chat_job.cancelled() and (error := chat_job.exception()) is not None:
+                logger.info('主会话停止：%s', type(error).__name__)
+                # 模型配置检查可能在预留前失败，此时跳过仍然到期的开口。
+                proactive_defer_pending = True
+            chat_job = None
+        if (runner is not None and chat_job is None
+                and (proactive_defer_pending or proactive.ready(check_budget=True))):
+            # Main/Companion use independent foreground lanes. Worker、工作流
+            # 和等待用户处理的任务不再把自动 Companion 当成排队任务；
+            # 共享模型预算仍由正式 dispatch budget 统一限制。
+            if companion_reply_lock.locked():
                 try:
-                    await runtime_service.dispatch_inputs(require_task_model)
+                    proactive.reserve(has_runnable_work=True)
                 except OperationalError:
-                    logger.warning('消息队列暂时不可用，下次轮询重试')
-            if managed_runtime and launch_directory is not None:
-                await runtime_service.dispatch_project_schedules(datetime.now(timezone.utc).timestamp(),
-                                                                 validate_model=frozen_runner)
-            free = not active and not evaluation_job and not repair_job and not extraction_job and not auxiliary.locked()
-            if calendar_tasks is not None:
-                try:
-                    await calendar_tasks.tick(runtime_service, datetime.now(timezone.utc).timestamp(),
-                                              free=free and not runtime_runnable(), validate_model=frozen_runner,
-                                              notify=(desktop_notifications.scheduled if desktop_notifications is not None
-                                                      and desktop_notifications.available else None))
-                except (OperationalError, OSError):
-                    logger.warning('定时任务暂时不可用，将在下次轮询重试')
-                free = free and not runtime_runnable()
-            pending = evaluations.waiting() if free else None
-            failed_scans = set()
-            scan_due = loop.time() >= next_scan
-            if pending or scan_due:
-                if scan_due and material_inbox is not None:
-                    try:
-                        await supervised_thread(material_inbox.scan)
-                    except (OSError, ValueError, OperationalError) as error:
-                        logger.warning('Inbox 暂时无法归档（%s）', type(error).__name__)
-                store.purge_expired_observations()
-                for inbox in workflows:
-                    if unified_inbox and inbox == inbox_root:
-                        continue
-                    try:
-                        current_skill = skill_sets[inbox].current(str(inbox))
-                        if current_skill is None:
-                            continue
-                        scan(inbox, store, auto_model=scan_model, skill_version=current_skill,
-                             **workflows[inbox].intake_options())
-                    except OSError:
-                        logger.exception('Cannot scan configured inbox')
-                        failed_scans.add(inbox)
-                next_scan = loop.time() + interval
-            if free:
-                ticket = store.claim_from(workflows, model_id) if runner is not None else None
-                if ticket:
-                    job = active[ticket['id']] = asyncio.create_task(
-                        run_exclusive(execute, ticket, intake_pause_generation.copy()))
-                    job.add_done_callback(lambda _: wake.set())
-                elif pending and not pending_replies and not runtime_runnable():
-                    evaluation_id = pending['id']
-                    metadata, _ = evaluations.pending_request(evaluation_id)
-                    if Path(metadata['scope']) not in failed_scans:
-                        evaluations.transition(evaluation_id, 'queued', 'running')
-                        job = asyncio.create_task(run_exclusive(run_evaluation, evaluation_id))
-                        evaluation_job = (evaluation_id, job)
-                        job.add_done_callback(lambda _: wake.set())
-                    else:
-                        evaluations.transition(evaluation_id, 'queued', 'not_run', error='Cannot check the inbox')
-                elif runner is not None and not pending_replies and not runtime_runnable():
-                    queued = store.claim_review_format_repair()
-                    if queued:
-                        pause_generation = intake_pause_generation.get(Path(queued['scope']))
-                        repair_job = asyncio.create_task(run_exclusive(execute_review_repair, queued, pause_generation))
-                        repair_job.add_done_callback(lambda _: wake.set())
-                    else:
-                        eligible_scopes = workflows.keys() - failed_scans
-                        evaluation_scheduled = False
-                        for batch_id in store.observation_batches_ready_for_evaluation(model_id, eligible_scopes):
-                            try:
-                                schedule_observation_evaluation(batch_id)
-                            except StateConflict as error:
-                                logger.info('Skill batch %s is waiting for evaluation: %s', batch_id, error)
-                            else:
-                                evaluation_scheduled = True
-                                break
-                        extraction = None if evaluation_scheduled else store.claim_observation_trial(model_id, eligible_scopes)
-                        if extraction:
-                            extraction_job = asyncio.create_task(run_exclusive(extract_job, extraction))
-                        elif not evaluation_scheduled and (pending_revision := next((
-                                (job, path) for path in workflows if path in eligible_scopes and workflows[path].spec.revision
-                                and (job := auto_revisions.claim(str(path), model_id))), None)):
-                            extraction_job = asyncio.create_task(run_exclusive(execute_workflow_revision, *pending_revision))
-                        elif not evaluation_scheduled and not foreground_busy() and (package_job := package_candidates.claim_execution()):
-                            extraction_job = asyncio.create_task(run_exclusive(execute_installed_revision, package_job))
-                        elif not evaluation_scheduled and isinstance(runtime_service, RuntimeService):
-                            scopes = [path for path in sources.values() if path not in failed_scans
-                                      and store.auto_enabled(path, model_id) and not store.is_paused(path)]
-                            if scopes and (claim := runtime_service.runtime.claim_classification(scopes)):
-                                extraction_job = asyncio.create_task(run_exclusive(classify_in_background, *claim))
-                        if extraction_job:
-                            extraction_job.add_done_callback(lambda _: wake.set())
-            if chat_job is not None and chat_job.done():
-                if not chat_job.cancelled() and (error := chat_job.exception()) is not None:
-                    logger.info('主会话停止：%s', type(error).__name__)
-                    # 模型配置检查可能在预留前失败，此时跳过仍然到期的开口。
                     proactive_defer_pending = True
-                chat_job = None
-            if (scan_due and free and not pending and not active and not evaluation_job
-                    and not repair_job and not extraction_job and not runtime_runnable()):
-                discovered = await supervised_thread(discover, discovery)
-                if desktop_notifications is not None and desktop_notifications.available:
-                    for number in discovered:
-                        desktop_notifications.discovered(number)
-                await supervised_thread(store.archive_large_observation)
-                if (loop.time() >= next_rsi_summary and not pending_replies and not dream_job and not maintenance_busy()):
-                    from ...rsi.weekly import prepare_week
-                    next_rsi_summary = loop.time() + 60
-                    try:
-                        if await supervised_thread(prepare_week, store):
-                            next_rsi_summary = loop.time() + interval
-                    except OperationalError:
-                        logger.info('本周反馈暂未整理，空闲后再试')
-            if loop.time() >= next_work_observation:
-                notify_main_work_observation()
-                next_work_observation = loop.time() + 300
-            if (proactive_clock_ready and runner is not None and chat_job is None
-                    and (proactive_defer_pending or proactive.ready(check_budget=True))):
-                # Main/Companion use independent foreground lanes. Worker、工作流
-                # 和等待用户处理的任务不再把自动 Companion 当成排队任务；
-                # 共享模型预算仍由正式 dispatch budget 统一限制。
-                if companion_reply_lock.locked():
-                    try:
-                        proactive.reserve(has_runnable_work=True)
-                    except OperationalError:
-                        proactive_defer_pending = True
-                        logger.warning('主动聊天延期暂未保存，将在下次轮询重试')
-                    else:
-                        proactive_defer_pending = False
+                    logger.warning('主动聊天延期暂未保存，将在下次轮询重试')
                 else:
                     proactive_defer_pending = False
-                    chat_job = asyncio.create_task(run_main_conversation())
-                    chat_job.add_done_callback(lambda _: wake.set())
+            else:
+                proactive_defer_pending = False
+                chat_job = asyncio.create_task(run_main_conversation())
+                chat_job.add_done_callback(lambda _: wake.set())
+
+    async def memory_tick():
+        nonlocal dream_job, dream_batch
+        if dream_job and dream_job.done():
+            if not dream_job.cancelled() and dream_job.exception():
+                logger.warning('后台工作摘要未更新')
+            dream_job = dream_batch = None
+        # 忙时不再发起整理。已派发的独立无工具调用自行收尾，不让前台等待或重复计费。
+        if runner and not dream_job and proactive and not dream_busy() and not evaluations.waiting():
+            batch = work_dreams.next_batch(proactive) or companion_dreams.next_batch(proactive)
+            if batch:
+                dream_batch = batch
+                companion = batch.get('scope') == 'companion'
+                resolve = partial(resolve_daily_model, session_id=batch['owner'], proactive_session=companion)
+                process = consolidate_companion if companion else consolidate
+                dream_job = asyncio.create_task(process(proactive, batch, resolve, dream_busy, context_budget))
+                dream_job.add_done_callback(lambda _: wake.set())
+
+    async def observer_tick():
+        if isinstance(runtime_service, RuntimeService):
+            notify_main_work_observation()
+
+    def scan_workflows():
+        failures = set()
+        store.purge_expired_observations()
+        for inbox in workflows:
+            if unified_inbox and inbox == inbox_root:
+                continue
             try:
-                if dream_job and dream_job.done():
-                    if not dream_job.cancelled() and dream_job.exception():
-                        logger.warning('后台工作摘要未更新')
-                    dream_job = dream_batch = None
-                # 忙时不再发起整理。已派发的独立无工具调用自行收尾，不让前台等待或重复计费。
-                if runner and not dream_job and not pending and proactive and not dream_busy():
-                    batch = work_dreams.next_batch(proactive) or companion_dreams.next_batch(proactive)
-                    if batch:
-                        dream_batch = batch
-                        companion = batch.get('scope') == 'companion'
-                        resolve = partial(resolve_daily_model, session_id=batch['owner'], proactive_session=companion)
-                        process = consolidate_companion if companion else consolidate
-                        dream_job = asyncio.create_task(process(proactive, batch, resolve, dream_busy, context_budget))
-                        dream_job.add_done_callback(lambda _: wake.set())
-            except OperationalError:
-                logger.warning('工作摘要队列暂不可用')
-            wake_task = asyncio.create_task(wake.wait())
-            delay = max(0, next_scan - loop.time())
-            scan_task = asyncio.create_task(asyncio.sleep(min(delay, 1) if calendar_tasks is not None else delay))
+                current_skill = skill_sets[inbox].current(str(inbox))
+                if current_skill is None:
+                    continue
+                scan(inbox, store, auto_model=scan_model, skill_version=current_skill,
+                     **workflows[inbox].intake_options())
+            except OSError:
+                logger.exception('Cannot scan configured inbox')
+                failures.add(inbox)
+        return failures
+
+    async def maintenance_tick():
+        nonlocal next_scan, next_rsi_summary, scanned_evaluation, failed_scans
+        loop = asyncio.get_running_loop()
+        pending = evaluations.waiting()
+        scan_due = loop.time() >= next_scan
+        if not scan_due and (not pending or scanned_evaluation == pending['id']):
+            return
+        if scan_due and material_inbox is not None:
             try:
-                await asyncio.wait((wake_task, scan_task), return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                for task in (wake_task, scan_task):
-                    if not task.done():
-                        task.cancel()
-                await asyncio.gather(wake_task, scan_task, return_exceptions=True)
-            wake.clear()
+                await supervised_thread(material_inbox.scan)
+            except (OSError, ValueError, OperationalError) as error:
+                logger.warning('Inbox 暂时无法归档（%s）', type(error).__name__)
+        failed_scans = await supervised_thread(scan_workflows)
+        scanned_evaluation = pending['id'] if pending else None
+        next_scan = loop.time() + interval
+        wake.set()
+        if scan_due and not pending and dispatch_free() and not runtime_runnable():
+            discovered = await supervised_thread(discover, discovery)
+            if desktop_notifications is not None and desktop_notifications.available:
+                for number in discovered:
+                    desktop_notifications.discovered(number)
+            await supervised_thread(store.archive_large_observation)
+            if (loop.time() >= next_rsi_summary and not pending_replies and not dream_job and not maintenance_busy()):
+                from ...rsi.weekly import prepare_week
+                next_rsi_summary = loop.time() + 60
+                try:
+                    if await supervised_thread(prepare_week, store):
+                        next_rsi_summary = loop.time() + interval
+                except OperationalError:
+                    logger.info('本周反馈暂未整理，空闲后再试')
 
     registered_model_limits = {}
     registered_model_connections = {}
@@ -2546,7 +2546,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 memory, lambda: dream_job is not None or dream_busy(), backup_stop,
                 heartbeat=lambda delay: background_supervisor.set_next_check('memory-maintenance', delay),
                 succeeded=lambda: background_supervisor.succeeded('memory-maintenance')), heartbeat_timeout=1000)
-            background_supervisor.register('scheduler', schedule, heartbeat_timeout=120)
+            # 保留 scheduler 的控制标识和历史；它只负责 Runtime，不再串行执行其他通道。
+            cadence = min(interval, 1) if calendar_tasks is not None else interval
+            wake.register(background_supervisor, 'scheduler', runtime_tick, interval=cadence)
+            wake.register(background_supervisor, 'calendar', calendar_tick, interval=cadence)
+            wake.register(background_supervisor, 'work-observer', observer_tick, interval=300, on_wake=False)
+            wake.register(background_supervisor, 'companion', companion_tick, interval=cadence)
+            wake.register(background_supervisor, 'memory', memory_tick, interval=cadence)
+            wake.register(background_supervisor, 'system-maintenance', maintenance_tick, interval=interval)
             try:
                 yield
             finally:
@@ -2698,7 +2705,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                      if row.get('status') in BackgroundSupervisor.ATTENTION]
         for worker in attention:
             items.append({'kind': '后台服务', 'status': worker.get('status', 'unknown'),
-                          'title': {'scheduler': '定时任务服务', 'wechat-poll': '微信接收',
+                          'title': {'scheduler': '任务派发', 'calendar': '定时任务服务', 'companion': '主动聊天',
+                                    'memory': '记忆整理', 'work-observer': '工作观察',
+                                    'system-maintenance': '系统维护', 'wechat-poll': '微信接收',
                                     'wechat-dispatch': '微信发送', 'wechat-documents': '微信文件处理'}.get(
                                         worker.get('name'), '后台服务'),
                           'message': worker.get('last_error') or '后台服务需要核对',

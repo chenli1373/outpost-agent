@@ -265,3 +265,34 @@ class BackgroundSupervisor:
             if state.status not in {'disabled', 'paused', 'isolated'}:
                 state.status = 'stopped'
         self._persist()
+
+
+class ChannelClock:
+    """一次唤醒广播给所有订阅者。通道忙时合并信号，不清除别人的待处理唤醒。"""
+
+    def __init__(self):
+        self._pulse = asyncio.Event()
+
+    def set(self):
+        pulse, self._pulse = self._pulse, asyncio.Event()
+        pulse.set()
+
+    def register(self, supervisor, name, tick, *, interval, timeout=120, on_wake=True):
+        async def monitor():
+            while True:
+                pulse = self._pulse
+                supervisor.heartbeat(name)
+                await tick()
+                supervisor.heartbeat(name)
+                if not on_wake:
+                    await asyncio.sleep(interval)
+                elif pulse.is_set():
+                    await asyncio.sleep(0)
+                else:
+                    try:
+                        async with asyncio.timeout(interval):
+                            await pulse.wait()
+                    except TimeoutError:
+                        pass
+
+        supervisor.register(name, monitor, heartbeat_timeout=max(timeout, interval + 10))
