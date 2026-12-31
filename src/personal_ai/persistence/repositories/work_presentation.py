@@ -3,6 +3,8 @@ import json
 from hashlib import sha256
 from pathlib import Path
 
+from ...domain.calls import CORRECTABLE_READ_ERRORS
+from ...domain.questions import model_question
 from ..database import StateConflict
 from .session_inputs import SessionInputs
 from . import work_identity
@@ -42,7 +44,16 @@ def attach_receipts(db, messages):
             WHERE e.task_id=r.task_id AND e.type='user_message' AND e.id>r.boundary
               AND json_extract(e.detail,'$.input_id')=r.input_id ORDER BY e.id LIMIT 1) AS revision
         FROM receipts r
-    ) SELECT b.*, a.id AS artifact_id, a.version FROM bindings b
+    ) SELECT b.*, a.id AS artifact_id, a.version,
+        (SELECT m.content FROM runtime_events u
+         JOIN runtime_model_calls c ON c.input_event_id=u.id AND c.task_id=b.task_id
+         JOIN runtime_events e ON e.task_id=c.task_id AND e.session_id=c.session_id AND e.type='model_turn'
+            AND json_extract(e.detail,'$.model_call_id')=c.id
+         JOIN runtime_messages m ON m.id=json_extract(e.detail,'$.question_id') AND m.session_id=c.session_id
+         WHERE u.task_id=b.task_id AND u.id>b.boundary AND u.type='user_message'
+           AND json_extract(u.detail,'$.input_id')=b.input_id AND c.stop_reason='user_input_required'
+           AND m.role='assistant' AND m.name='work_question' ORDER BY e.id DESC LIMIT 1) AS question
+      FROM bindings b
       LEFT JOIN runtime_artifacts a ON a.task_id=b.task_id AND a.kind='runtime_response' AND a.id=(
         SELECT json_extract(e.detail,'$.artifact_id') FROM runtime_events e
         WHERE e.task_id=b.task_id AND e.type='artifact_written' AND e.id>b.boundary
@@ -58,11 +69,27 @@ def attach_receipts(db, messages):
                    origin=row['origin'], position=row['position'], queue_status=row['queue_status'],
                    title=row['session_name'] or (None if row['boundary'] else row['display_title']),
                    summary=None if row['boundary'] else row['summary'])
+        # Preserve the question on its own receipt, even after the worker resumes.
+        if row['question']:
+            ref['question'] = question_view(row['question'])
         blocks = [ref]
         if row['artifact_id']:
             blocks.append(dict(type='artifact', task_id=row['task_id'], revision=revision,
                                artifact_id=row['artifact_id'], version=row['version']))
         ids[row['id']].update(blocks_version=1, space='main', session_id=row['session_id'], blocks=blocks)
+
+
+def question_view(text):
+    parsed = model_question(text, marked_only=True)
+    if not parsed:
+        return dict(text=text, choices=[])
+    return dict(text=text, title=parsed.title, choices=parsed.choices)
+
+
+def editable_status(status, reason):
+    return (status in ('running', 'completed', 'context_limit') or
+            (status == 'blocked' and reason in ('user_input_required', 'file_delivery_missing')) or
+            (status == 'failed' and reason in CORRECTABLE_READ_ERRORS))
 
 
 def requirement_history(db, owner, task_id):
@@ -123,13 +150,13 @@ def requirement_history(db, owner, task_id):
 def edit_base(db, owner, task_id):
     # 必须在当前会话有回执；水位同时覆盖其他已关联总会话的在途要求。
     links = json.dumps(work_identity.linked_receipts(db, owner, task_id))
-    row = db.execute(f"""SELECT t.status, {SessionInputs.DESIRED_SQL} AS revision,
+    row = db.execute(f"""SELECT t.status,
+            (SELECT reason FROM runtime_attempts WHERE task_id=t.id ORDER BY id DESC LIMIT 1) AS reason,
+            {SessionInputs.DESIRED_SQL} AS revision,
             max(m.id) AS receipt, g.updated_at AS permission_at
         FROM runtime_tasks t JOIN runtime_permissions g ON g.task_id=t.id
         JOIN main_work_tasks l ON l.task=t.id JOIN main_conversation_messages m ON m.id=l.receipt
         WHERE t.id=? AND m.session_id=? AND t.mode='interactive'
-          AND (t.status IN ('running','completed') OR (t.status='blocked' AND
-               (SELECT reason FROM runtime_attempts WHERE task_id=t.id ORDER BY id DESC LIMIT 1)='user_input_required'))
           AND ({work_identity.OWN_TASK_SQL} OR m.id IN (SELECT value FROM json_each(?)))
           AND NOT t.session_archived AND t.session_deleted_at IS NULL
           AND (g.state='declared' OR (g.state='authorized' AND julianday(g.expires_at)>julianday('now')))
@@ -144,7 +171,9 @@ def edit_base(db, owner, task_id):
             AND NOT EXISTS (SELECT 1 FROM work_receipt_queue w JOIN main_conversation_messages r ON r.id=w.receipt
                 WHERE w.queue_id=q.id AND (r.session_id=m.session_id OR r.id IN (SELECT value FROM json_each(?)))))
         GROUP BY t.id""", (task_id, owner, links, links, links)).fetchone()
-    return dict(row) if row else None
+    if row and editable_status(row['status'], row['reason']):
+        return {key:row[key] for key in row.keys() if key != 'reason'}
+    return None
 
 
 def validate_edit(db, owner, task_id, expected):

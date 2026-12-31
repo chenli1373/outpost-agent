@@ -4,11 +4,10 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
-from ...domain.questions import model_question
 from . import deliveries, work_notices, work_proactivity
 from .session_inputs import SessionInputs
 from .usage_view import task_usage
-from .work_presentation import WORK_TITLE_SQL
+from .work_presentation import WORK_TITLE_SQL, editable_status, question_view
 
 
 def _index(db, owner, *, statuses=(), query=None, before_updated_at=None, before_task_id=None, limit=4096):
@@ -144,10 +143,8 @@ def _card(db, row, owner):
     # 工作台是全局成果视图，但要求修改仍须在任务来源会话完成，避免把
     # 当前会话的补充误写入另一会话的任务上下文。这里返回展示层能力提示，
     # 最终提交仍由 requirements 接口用 edit_base 重新校验。
-    editable_status = row['status'] in ('running', 'completed') or (
-        row['status'] == 'blocked' and row['block_reason'] == 'user_input_required')
     item['can_edit_requirements'] = bool(
-        owner == row['source_session'] and editable_status and
+        owner == row['source_session'] and editable_status(row['status'], row['block_reason']) and
         row['permission_state'] in ('declared', 'authorized')
     )
     if row['permission_state'] not in ('declared', 'authorized'):
@@ -175,11 +172,19 @@ def _card(db, row, owner):
                 ORDER BY s.attempt DESC, m.id DESC LIMIT 1''', (task,)).fetchone()
             if question:
                 item['pending_question'] = question['content']
-                if parsed := model_question(question['content'], marked_only=True):
-                    item['question_title'] = parsed.title
+                item['question'] = question_view(question['content'])
+                if 'title' in item['question']:
+                    item['question_title'] = item['question']['title']
     tools = db.execute('''SELECT count(*) AS calls FROM runtime_tool_calls WHERE task_id=?
         AND status NOT IN ('proposed','denied')''', (task,)).fetchone()
     item['tool_calls'] = tools['calls']
+    # Never expose arguments or output in a background activity indicator.
+    if tools['calls']:
+        recent = db.execute("""SELECT c.tool,c.status FROM runtime_tool_calls c
+            JOIN runtime_sessions s ON s.id=c.session_id AND s.task_id=c.task_id
+            WHERE c.task_id=? AND s.attempt_id=? AND c.status NOT IN ('proposed','denied')
+            ORDER BY c.id DESC LIMIT 12""", (task, row['attempt_id'])).fetchall()
+        item['recent_tools'] = [dict(call) for call in reversed(recent)]
     usage = task_usage(db, task)
     item['usage'] = usage['total']
     if clock := usage['timeline']:
