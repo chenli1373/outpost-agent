@@ -4,6 +4,7 @@ import os
 import re
 import stat
 from contextlib import ExitStack
+from fnmatch import fnmatchcase
 from pathlib import Path
 
 from ..domain.session import protected_project_path
@@ -34,14 +35,27 @@ def requested_directory(root, path, text, references, *, recursive=False):
     return False
 
 
-def directory_page(scope, arguments, policy):
+def view_depth(root, path, request, depth):
+    """Intersect requested depth with the existing grant, never widen a sibling lookup."""
+    if not requested_directory(root, path, *request):
+        return 0
+    if depth > 1 and not requested_directory(root, path, *request, recursive=True):
+        return 1
+    return depth
+
+
+def directory_page(scope, arguments, policy, *, permitted_depth=None):
     root, path = Path(scope['root']), Path(scope['path'])
     flags = os.O_DIRECTORY | os.O_NOFOLLOW | os.O_RDONLY
     query = arguments.get('query', '').casefold()
     start = arguments.get('offset', 1) - 1
     limit = min(arguments.get('limit', 40), 64)
     rows = []
-    depth = arguments.get('depth', 1)
+    requested = arguments.get('depth', 1)
+    depth = requested if permitted_depth is None else min(requested, permitted_depth)
+    if depth < 1:
+        raise ValueError('directory_not_requested')
+    pattern = arguments.get('glob', '*')
     remaining = 2048 if depth > 1 else 1024
     incomplete = depth_limited = False
 
@@ -69,7 +83,7 @@ def directory_page(scope, arguments, policy):
                         children.append((name, meta))
                     elif directory and depth > 1:
                         depth_limited = True
-                    if query in name.casefold():
+                    if query in name.casefold() and fnmatchcase(name, pattern):
                         rows.append((str(candidate.relative_to(path)), None if directory else meta.st_size))
                 except (OSError, RuntimeError, ValueError):
                     incomplete = True
@@ -116,7 +130,10 @@ def directory_page(scope, arguments, policy):
     header = ['可见条目（名称、字节数；/ 表示目录；不含隐藏、链接和受限项）']
     if depth > 1:
         header.append(f'相对路径，最多 {depth} 层，按条目名称匹配，不检索正文。')
-    if depth_limited:
+    if depth < requested:
+        header.append('本次只获准核对同一目录的条目，未查看子目录。')
+        depth_limited = True
+    if depth_limited and depth == requested:
         header.append('有更深层的子目录未展开，需要时请按子目录继续查找。')
     if incomplete:
         header.append('达到扫描上限或存在不可读取的目录，请缩小范围，不能据此判断文件不存在。')

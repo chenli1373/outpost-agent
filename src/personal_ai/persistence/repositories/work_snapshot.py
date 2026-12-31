@@ -223,13 +223,15 @@ def _card(db, row, owner):
             WHERE c.task_id=? AND s.attempt_id=? AND c.status NOT IN ('proposed','denied')
             ORDER BY c.id DESC LIMIT 12""", (task, row['attempt_id'])).fetchall()
         item['recent_tools'] = [dict(call) for call in reversed(recent)]
-    recovery = db.execute("""SELECT e.type,json_extract(e.detail,'$.action') AS action,
+    recovery = db.execute("""SELECT e.type,json_extract(e.detail,'$.action') AS action,json_extract(e.detail,'$.verified') AS verified,
             json_extract(e.detail,'$.tool') AS tool FROM runtime_events e
         JOIN runtime_sessions s ON s.id=e.session_id AND s.task_id=e.task_id
         WHERE e.task_id=? AND s.attempt_id=? AND e.type IN ('tool_recovery','user_message')
         ORDER BY e.id DESC LIMIT 1""", (task, row['attempt_id'])).fetchone()
     if recovery and recovery['type'] == 'tool_recovery':
         action = recovery['action']
+        if action == 'resumed' and not recovery['verified']:
+            action = 'corrected'  # Legacy events described the read, not the delivery.
         # The existing short labels for correct/replan describe a read, not a write or remote operation.
         item['tool_recovery'] = ('tool_' + action if recovery['tool'] != 'read' and action in {'correct','replan'}
                                  else action)

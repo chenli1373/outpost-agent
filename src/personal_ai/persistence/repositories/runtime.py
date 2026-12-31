@@ -2841,6 +2841,37 @@ class RuntimeStore:
         return result
 
 
+    @staticmethod
+    def _handoff_recovery(db, task, session, call, checked):
+        """A corrected read is not a recovered delivery until the same input hands off."""
+        if checked.missing:
+            return None
+        row = db.execute("""SELECT e.id,e.detail,m.input_event_id,json_extract(u.detail,'$.requires_file') AS requires_file
+            FROM runtime_model_calls m JOIN runtime_events u ON u.id=m.input_event_id
+            JOIN runtime_events e ON e.task_id=m.task_id AND e.session_id=m.session_id AND e.id>u.id
+            WHERE m.id=? AND m.task_id=? AND m.session_id=? AND e.type='tool_recovery'
+            ORDER BY e.id DESC LIMIT 1""", (call, task, session)).fetchone()
+        if not row:
+            return None
+        recovery = json.loads(row['detail'])
+        if recovery.get('tool') != 'read' or recovery.get('action') not in {'corrected', 'sibling_read', 'read_progress'}:
+            return None
+        if not db.execute("""SELECT 1 FROM runtime_read_evidence r
+                JOIN runtime_tool_calls t ON t.id=r.tool_record_id
+                JOIN runtime_model_calls m ON m.id=t.model_call_id AND m.input_event_id=?
+                WHERE t.id=? AND t.task_id=? AND t.session_id=? AND t.tool='read' AND t.status='ok'""",
+                (row['input_event_id'], recovery.get('tool_record_id'), task, session)).fetchone():
+            return None
+        # Do not credit a file frozen before the correction, even if it is still valid.
+        if row['requires_file'] and not db.execute("""SELECT 1 FROM runtime_events
+                WHERE task_id=? AND session_id=? AND type='artifact_written' AND id>?
+                AND json_extract(detail,'$.artifact_id') IN (SELECT value FROM json_each(?))""",
+                (task, session, row['id'], json.dumps([aid for _, aid in checked.matched]))).fetchone():
+            return None
+        action = {'corrected': 'resumed', 'sibling_read': 'replanned', 'read_progress': 'partially_recovered'}
+        return dict(recovery, action=action[recovery['action']], verified=True,
+                    recovery_event_id=row['id'], model_call_id=call)
+
     def complete_reply(self, task_id, session_id, text, *, turn_detail, db=None):
         now = _now()
         with self.store.session() if db is None else nullcontext(db) as db:
@@ -2873,6 +2904,9 @@ class RuntimeStore:
                 if self.inputs.has_work_receipt(task_id, session_id, db=db):
                     from .work_snapshot import verified_delivery
                     checked = verified_delivery(db, task_id, revision[0])
+                    recovery = self._handoff_recovery(db, task_id, session_id, turn_detail['model_call_id'], checked)
+                    if recovery:
+                        self._event(db, task_id, session_id, 'tool_recovery', recovery)
                     self._event(db, task_id, session_id, 'worker_handoff', {
                         'artifact_id': artifact['id'], 'revision': revision[0], 'version': version,
                         'response_sha256': sha256(text.encode()).hexdigest(),

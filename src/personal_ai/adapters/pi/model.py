@@ -33,7 +33,7 @@ from ...persistence.repositories import edit_checkpoint
 from ...persistence.repositories.runtime import GLOBAL_WORK_RULES, PROJECT_WORK_RULES, GenerationReplaced, RuntimeStore
 from ...policy.approval_flow import current_review, reviewing
 from ...policy.permissions import WEB_FETCH_ONCE, WEB_SEARCH_ONCE, ToolDecision
-from ...policy.project_listing import directory_page, requested_directory
+from ...policy.project_listing import directory_page, view_depth
 from ...runtime.web_evidence import WebEvidence
 from ...runtime.report_search import indexed_view
 from ...runtime.context import ContextLimit
@@ -683,7 +683,7 @@ class PiModelAdapter:
         project_views = self.work_assignment and permission.project_root and not permission.unattended
         if project_views and 'read' in names:
             guidance += (f'用户给出的项目相对路径以 {permission.project_root} 为根目录，不是交付目录。'
-                         '仅当本项确需已有材料时，read 可分页查看用户明确给出的项目目录及条目大小；query 按名称过滤，明确给出的目录可用 depth=2 至 6 查找多层子目录，'
+                         '仅当本项确需已有材料时，read 可分页查看用户明确给出的项目目录及条目大小；query 按名称片段过滤，glob 按条目名匹配通配符（如 *.txt），同目录找替代文件只看当前层。明确给出的目录可用 depth=2 至 6 查找多层子目录，'
                          '对文本文件则按字面匹配行。优先定位再按 offset、limit 局部读取，多个独立文件可在同一轮分别调用 read 并行读取；有下一页按提示继续，检索不全时说明范围。'
                          '目录和检索结果仅是线索，不是文件全文。')
         if delivery:
@@ -1559,6 +1559,8 @@ class PiModelAdapter:
                 project_file = {'root': str(root), 'path': str(target), 'identity': expected}
                 if decision.edit_preview:
                     project_file.update({key: decision.edit_preview[key] for key in ('before_sha256', 'after_sha256')})
+        if name == 'read' and 'glob' in arguments and not permission.directory:
+            return self._invalid_call(call, 'glob_requires_directory')
         if name == 'read' and 'depth' in arguments and not permission.directory:
             return self._invalid_call(call, 'depth_requires_directory')
         if inverse:
@@ -1573,10 +1575,11 @@ class PiModelAdapter:
                 return self._deny(call, 'outside_project_view_scope')
             if permission.directory:
                 request = self._runtime.project_view_request(self._task_id, self._session_id)
-                if not requested_directory(root, path, *request, recursive=arguments.get('depth', 1) > 1):
+                depth = view_depth(root, path, request, arguments.get('depth', 1))
+                if not depth:
                     return self._deny(call, 'directory_not_requested')
                 try:
-                    listing, info = await asyncio.to_thread(directory_page, project_file, arguments, self._policy)
+                    listing, info = await asyncio.to_thread(directory_page, project_file, arguments, self._policy, permitted_depth=depth)
                     project_file.update(listing=listing, listingInfo=info)
                 except (ValueError, RuntimeError, OSError):
                     return self._deny(call, 'project_path_changed')
@@ -2069,9 +2072,9 @@ class PiModelAdapter:
                         verified = (self._runtime.verified_read_path(self._session_id, record_id)
                                     if native_read_path and was_dispatched and status == 'ok' else None)
                         exact = verified in self._corrections.rejected
-                        resumed = self._corrections.finished(call_id, verified)
+                        corrected = self._corrections.finished(call_id, verified)
                         if verified and (exact or self._corrections.sibling(verified)):
-                            action = 'resumed' if resumed else 'read_progress' if exact else 'sibling_read'
+                            action = 'corrected' if corrected else 'read_progress' if exact else 'sibling_read'
                             self._event('tool_recovery', {'tool': name, 'action': action,
                                                           'tool_record_id': record_id,
                                                           'unresolved': len(self._corrections.rejected)})

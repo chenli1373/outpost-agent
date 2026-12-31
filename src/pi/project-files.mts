@@ -51,6 +51,7 @@ export function registerProjectFiles(pi: ExtensionAPI, names: string[], files: M
     // The definitions have different input types. Keep their individual execute signatures.
     if (tool.name === 'read') pi.registerTool({ ...read,
       parameters: { ...read.parameters, properties: { ...read.parameters.properties,
+        glob: { type: 'string', maxLength: 128, description: '仅目录：按条目名匹配通配符，如 *.md，不含目录分隔符；用 depth 控制层数。' },
         depth: { type: 'integer', minimum: 1, maximum: 6, description: '仅限用户指定的项目目录，查找子目录的最大层数，默认 1。' },
         query: { type: 'string', description: '仅限授权项目。按目录条目名过滤或在文本文件内检索字面字符串。' } } },
       async execute(id, input, ...args) {
