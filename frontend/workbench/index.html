@@ -570,6 +570,12 @@
     .message-text {font-size:1rem;line-height:1.8}
     .message-text pre {overflow:auto;max-width:100%;white-space:pre}
     .message-text table {display:block;overflow:auto}
+    /* Only the viewport scrolls; short tables align with the reply text. */
+    .message.assistant .table-scroll {width:fit-content;border:0;border-radius:0}
+    .message.assistant .table-scroll table {display:table;width:auto;overflow:visible}
+    .message.assistant .table-scroll :is(th,td) {padding:8px 16px}
+    .message.assistant .table-scroll :is(th,td):first-child {padding-left:0}
+    .message.assistant .table-scroll th {background:transparent;font-weight:600;border-bottom:1px solid var(--edge)}
     .message-actions {display:flex;flex-wrap:wrap;gap:4px;margin-top:4px}
     .message.user .message-actions {justify-content:flex-end}
     .message-actions button {margin:0;min-height:28px;padding:4px 7px;font-size:12px;color:var(--muted);opacity:1}
