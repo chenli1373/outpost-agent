@@ -153,9 +153,14 @@ function workActivity(task) {
     group==='异常'&&key!=='rejected'
       ? task.failure_reason_text || '本轮执行未正常完成，请打开任务详情核对。'
       : null;
-  const recovery={correct:'正在核对读取位置',replan:'正在调整读取方式',ask:'正在核对缺失材料',
-    verify:'操作结果待核实',resumed:'读取已恢复',stop:'已停止重复尝试'}[task.tool_recovery];
-  return {group,label:group==='进行中'&&recovery&&task.tool_recovery!=='resumed'?recovery:label,reason,recovery};
+  const progress={correct:'正在核对读取位置',replan:'正在调整读取方式',ask:'正在核对缺失材料',
+    tool_correct:'正在修正工具参数',tool_replan:'正在调整执行方式',backoff:'暂时无法连接，等待重试'}[task.tool_recovery];
+  const outcome={verify:'操作结果待核实',stop:'已停止重复尝试',corrected:'已重新读取原文件',
+    read_progress:'已读到部分原文件',sibling_read:'已读取同目录的其他文件',
+    resumed:'已重新读取原文件并交付',replanned:'原文件未读到，已查阅同目录资料',
+    partially_recovered:'仅部分原文件恢复读取'}[task.tool_recovery];
+  const recovery=outcome||(group==='进行中'?progress:progress&&'本轮曾调整执行方式');
+  return {group,label:group==='进行中'&&progress?progress:label,reason,recovery,outcome};
 }
 function workGroups(tasks) {
   const buckets=new Map(['等你处理','异常','进行中','排队中','最近更新'].map(label=>[label,[]]));

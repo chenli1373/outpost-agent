@@ -1030,7 +1030,7 @@ function workDetail(task,tab='overview',previous=null,saved=null,back=null) {
   else if(task.timing)element(meta,'span',workClock(task)).dataset.workClock=task.id;
   if(task.desired_revision>1||waiting)element(host,'small',`要求第 ${task.desired_revision} 版 · ${task.applied_revision===task.desired_revision?'已采用':'尚未采用'}`);
   if(activity.reason)element(host,'p',activity.reason);
-  if(completed&&activity.recovery&&task.tool_recovery==='resumed')element(meta,'span',activity.recovery);
+  if(completed&&activity.outcome)element(meta,'span',activity.outcome);
   if(task.partial_files?.length){
     element(host,'small','本版已保留的文件 · 尚未完成全部交付');
     const partial=element(host,'div','','task-links');
