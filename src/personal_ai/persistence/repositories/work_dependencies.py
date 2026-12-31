@@ -61,23 +61,33 @@ class WorkDependencies:
 
     def status(self, task_id, *, db=None):
         with (self.runtime.store.session() if db is None else nullcontext(db)) as db:
-            row = db.execute("""SELECT type,detail FROM runtime_events WHERE task_id=?
-                AND type IN ('work_dependencies','work_dependencies_pinned','material_scope_reset')
-                ORDER BY id DESC LIMIT 1""", (task_id,)).fetchone()
-            if not row or row[0] == 'material_scope_reset':
-                return None
-            detail = json.loads(row[1])
-            refs = detail.get('input_artifact_refs', [])
-            stale = []
-            for ref in refs:
-                latest = db.execute("""SELECT id FROM runtime_artifacts WHERE task_id=? AND kind='runtime_response'
-                    ORDER BY id DESC LIMIT 1""", (ref['task_id'],)).fetchone()
-                if not latest or latest[0] != ref['artifact_id']:
-                    stale.append(ref['task_id'])
+            return self.statuses(db, [task_id]).get(task_id)
+
+    @staticmethod
+    def statuses(db, tasks):
+        """同一快照批量解析依赖，只查有固定引用的来源的最新版本。"""
+        if not tasks:
+            return {}
+        rows = db.execute("""SELECT t.id,t.status,e.detail FROM json_each(?) ids
+            JOIN runtime_tasks t ON t.id=ids.value
+            JOIN runtime_events e ON e.id=(SELECT max(x.id) FROM runtime_events x WHERE x.task_id=t.id
+                AND x.type IN ('work_dependencies','work_dependencies_pinned','material_scope_reset'))
+            WHERE e.type!='material_scope_reset'""", (json.dumps(list(tasks)),))
+        entries = [(task, status, json.loads(detail)) for task, status, detail in rows]
+        sources = {ref['task_id'] for _, _, detail in entries for ref in detail.get('input_artifact_refs', ())}
+        latest = dict(db.execute("""SELECT value,(SELECT max(id) FROM runtime_artifacts
+            WHERE task_id=ids.value AND kind='runtime_response') FROM json_each(?) ids""",
+            (json.dumps(list(sources)),))) if sources else {}
+        result = {}
+        for task, status, detail in entries:
+            refs = detail.get('input_artifact_refs')
             if refs:
-                return dict(detail, dependency_status='stale' if stale else 'pinned', stale=stale)
-            status = db.execute('SELECT status FROM runtime_tasks WHERE id=?', (task_id,)).fetchone()[0]
-            return dict(detail, dependency_status='waiting' if status in {'running', 'paused'} else 'blocked')
+                stale = [r['task_id'] for r in refs if latest.get(r['task_id']) != r['artifact_id']]
+                result[task] = dict(detail, dependency_status='stale' if stale else 'pinned', stale=stale)
+            else:
+                state = 'waiting' if status in {'running', 'paused'} else 'blocked'
+                result[task] = dict(detail, dependency_status=state)
+        return result
 
     @staticmethod
     def affected(db, task_id, input_id, artifact_id):

@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from ...domain.delivery import DeliveryCheck
-from . import deliveries, work_notices, work_proactivity
+from . import deliveries, work_notices, work_proactivity, work_sync
 from .session_inputs import SessionInputs
 from .usage_view import task_usage
 from .work_presentation import WORK_TITLE_SQL, editable_status, question_view
@@ -21,10 +21,12 @@ def _index(db, owner, *, statuses=(), query=None, before_updated_at=None, before
         conditions.append(f't.status IN ({placeholders})')
         params.extend(statuses)
     if query and query.strip():
-        needle = f'%{query.strip().lower()}%'
+        # 不允许通过搜索命中与否推断已撤权任务的标题、摘要或目录。
+        conditions.append("(g.state='declared' OR (g.state='authorized' AND julianday(g.expires_at)>julianday('now')))")
+        needle = query.strip().lower()
         # 标题是统一展示 SQL，项目名和摘要也必须进入搜索；搜索只过滤卡片，
         # 不会把任何匹配文本注入当前会话。
-        conditions.append(f"lower(coalesce(({WORK_TITLE_SQL}), '') || ' ' || coalesce(json_extract(o.proposal,'$.goal_summary'), '') || ' ' || coalesce(p.directory, '')) LIKE ?")
+        conditions.append(f"instr(lower(coalesce(({WORK_TITLE_SQL}), '') || ' ' || coalesce(json_extract(o.proposal,'$.goal_summary'), '') || ' ' || coalesce(p.directory, '')), ?) > 0")
         params.append(needle)
     if before_updated_at is not None:
         if before_task_id is None:
@@ -55,10 +57,10 @@ def _index(db, owner, *, statuses=(), query=None, before_updated_at=None, before
     ), dispatch AS (
         SELECT * FROM ranked_dispatches WHERE dispatch_rank=1
     )
-        SELECT t.id,t.status,t.created_at,t.updated_at,t.applied_revision,t.result_revision,t.input_revision,
+        SELECT t.id,v.sequence,t.status,t.created_at,t.updated_at,t.applied_revision,t.result_revision,t.input_revision,
             {SessionInputs.DESIRED_SQL} AS desired_revision,t.execution_priority,t.work_display,
             owned.latest_receipt,dispatch.first_receipt,dispatch.origin,
-            (SELECT x.notice||':'||x.state FROM work_notice_state n JOIN work_presentations x ON x.notice=n.message
+            (SELECT x.notice||':'||x.state||':'||coalesce(x.reply,'') FROM work_notice_state n JOIN work_presentations x ON x.notice=n.message
              WHERE n.task=t.id AND n.receipt=owned.latest_receipt AND n.outcome=(
                 SELECT max(e.id) FROM runtime_events e WHERE e.task_id=t.id AND e.type IN
                 ('session_finished','session_started','user_message','material_scope_reset'))) AS presentation,
@@ -78,6 +80,7 @@ def _index(db, owner, *, statuses=(), query=None, before_updated_at=None, before
             g.updated_at AS grant_at,CASE WHEN g.state='authorized' AND
                 coalesce(julianday(g.expires_at),0)<=julianday('now') THEN 'expired' ELSE g.state END AS permission_state
         FROM owned JOIN runtime_tasks t ON t.id=owned.task
+        LEFT JOIN work_sync_tasks v ON v.task=t.id
         LEFT JOIN runtime_permissions g ON g.task_id=t.id
         LEFT JOIN runtime_project_sessions p ON p.task_id=t.id
         LEFT JOIN dispatch ON dispatch.task=t.id
@@ -258,16 +261,23 @@ def _card(db, row, owner):
 
 
 def snapshot(db, owner, known, runtime, *, statuses=(), query=None,
-             before_updated_at=None, before_task_id=None, limit=4096):
+             before_updated_at=None, before_task_id=None, limit=4096, watermark=None):
+    current = work_sync.watermark(db, owner, statuses, query, limit)
+    if watermark is not None and before_updated_at is None and watermark == current:
+        return dict(version=1, session_id=owner, scope='global', unchanged=True, watermark=current)
+    if watermark is not None and before_updated_at is not None and watermark != current:
+        return dict(version=1, session_id=owner, scope='global', reset=True)
     rows, has_more = _index(db, owner, statuses=statuses, query=query,
                             before_updated_at=before_updated_at,
                             before_task_id=before_task_id, limit=limit)
     visible = {r['id'] for r in rows}
     changed = []
+    dependencies = runtime.dependencies.statuses(db, visible)
     for row in rows:
-        deps = runtime.dependencies.status(row['id'], db=db) or {}
+        deps = dependencies.get(row['id'], {})
         # 版本含权限、入队和上下游变化，不能只比较任务更新时间。
-        revision = sha256(json.dumps([tuple(row), deps], sort_keys=True).encode()).hexdigest()
+        links = [ref['task_id'] for ref in deps.get('depends_on', ()) if ref['task_id'] in visible]
+        revision = sha256(json.dumps([owner, tuple(row), deps, links], sort_keys=True).encode()).hexdigest()
         if known.get(str(row['id'])) == revision:
             continue
         item = _card(db, row, owner)
@@ -277,12 +287,12 @@ def snapshot(db, owner, known, runtime, *, statuses=(), query=None,
             item['initial_authorization'] = runtime.initial_authorization_binding(db, row['source_session'], row['id'])
         if deps and not item.get('restricted'):
             item['dependency_status'] = deps['dependency_status']
-            item['depends_on'] = [r['task_id'] for r in deps['depends_on'] if r['task_id'] in visible]
+            item['depends_on'] = links
         changed.append(dict(item, revision=revision))
     next_before = None
     if has_more and rows:
         next_before = dict(updated_at=rows[-1]['updated_at'], task_id=rows[-1]['id'])
-    return dict(version=1, session_id=owner, scope='global', as_of=datetime.now(timezone.utc).isoformat(),
+    return dict(version=1, session_id=owner, scope='global', watermark=current, as_of=datetime.now(timezone.utc).isoformat(),
                 order=[r['id'] for r in rows], changed=changed, has_more=has_more,
                 next_before=next_before, notices=work_notices.page(db),
                 suggestions=work_proactivity.evaluate(db, rows, limit=6, owner=owner))

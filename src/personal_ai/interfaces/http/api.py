@@ -258,6 +258,7 @@ class WeChatMemorySharing(BaseModel):
 
 
 class WorkSnapshotRequest(BaseModel, extra='forbid'):
+    watermark: str | None = Field(default=None, pattern=r'^[0-9]{1,19}:[0-9a-f]{64}$')
     known: dict[Annotated[str, Field(pattern=r'^[1-9][0-9]{0,18}$')],
                 Annotated[str, Field(pattern=r'^[0-9a-f]{64}$')]] = Field(default_factory=dict, max_length=4096)
     # 任务与成果是全局视图；筛选和游标只改变投影，不改变任务上下文或权限。
@@ -2957,7 +2958,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 result = work_snapshot.snapshot(db, session_id, request.known, runtime_service.runtime,
                                                 statuses=request.statuses, query=request.query,
                                                 before_updated_at=request.before_updated_at,
-                                                before_task_id=request.before_task_id, limit=request.limit)
+                                                before_task_id=request.before_task_id, limit=request.limit,
+                                                watermark=request.watermark)
+                if result.get('unchanged') or result.get('reset'):
+                    return result
                 present_notices(db, result['notices'])
                 # 快照供任务卡片直接展示。保留内部 block_reason 供状态判断，
                 # 同时提供统一的人类可读摘要，避免前端各自维护错误码映射。
@@ -4328,7 +4332,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     if not original_tasks or (selected is not None and selected not in original_tasks):
                         raise StateConflict('指定目录与来源任务不匹配，请核对目录和任务编号。未执行。')
                 if selected is None:
-                    selected = project.resolve_work(route, original_tasks, artifact_boundary)
+                    previous = None
+                    if action == 'resume' and not batch_item and wechat_generation is None:
+                        with store.session() as db:
+                            previous = proactive.previous_dispatch(db, receipt)
+                    selected = project.resolve_work(route, original_tasks, artifact_boundary, previous_task=previous)
                 live = {row['id']: row for row in proactive.direct_work_candidates(receipt)}
                 candidates = [row for row in original_tasks if live.get(row['id']) == row and
                               (wechat_generation is None or clawbot.connector.is_shared(row['id']))]

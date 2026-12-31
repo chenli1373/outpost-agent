@@ -51,8 +51,11 @@ _VISIBLE = '''FROM work_notice_state n JOIN main_conversation_messages m ON m.id
 _FILTER = '''    WHERE m.source='work_notice' AND NOT EXISTS (SELECT 1 FROM proactive_chat_sessions WHERE session_id=s.id)'''
 _DETAILS = '''    LEFT JOIN runtime_permissions p ON p.task_id=t.id
     LEFT JOIN runtime_artifacts a ON a.task_id=t.id AND a.id=n.artifact AND a.status IN ('ready','accepted')
-    LEFT JOIN runtime_delivery_attempts d ON d.task_id=t.id AND d.artifact_id=n.artifact
-        AND d.channel='desktop' AND d.idempotency_key='desktop:'||t.id||':'||e.id
+    LEFT JOIN runtime_delivery_attempts d ON d.id=(
+        SELECT max(a.id) FROM runtime_delivery_attempts a
+        WHERE a.task_id=t.id AND a.artifact_id=n.artifact AND a.channel='desktop'
+        AND (a.idempotency_key='desktop:'||t.id||':'||e.id
+             OR a.idempotency_key GLOB 'desktop:'||t.id||':'||e.id||':[0-9]*'))
     LEFT JOIN work_dispatch_sequences seq ON seq.owner=s.id AND seq.task=t.id
     LEFT JOIN work_dispatch_operations o ON o.receipt=seq.first_receipt AND o.status='accepted' AND json_valid(o.proposal)
         AND NOT EXISTS (SELECT 1 FROM runtime_events x WHERE x.task_id=t.id AND x.type='material_scope_reset')

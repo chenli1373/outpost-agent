@@ -164,7 +164,18 @@ class ProjectWork:
                 return matches[0]
         return None
 
-    def resolve_work(self, route, candidates, boundary):
+    @staticmethod
+    def abbreviated_title(subject, candidates):
+        """省略标题中间修饰语，首尾两段必须完整、同序，不能只按相似度选第一项。"""
+        if not 5 <= len(subject) <= 60:
+            return None
+        def matches(title):
+            return any(title.find(subject[i:], at + i) >= 0 for i in range(2, len(subject) - 1)
+                       if (at := title.find(subject[:i])) >= 0)
+        hits = [row for row in candidates if matches(row.get('display_title') or row['title'])]
+        return hits[0] if len(hits) == 1 else None
+
+    def resolve_work(self, route, candidates, boundary, *, previous_task=None):
         """Resolve against the submission snapshot, never the truncated choice list."""
         prompt, target = route['fragment'], route.get('target', '').strip()
         exact = self.continuation(prompt, target, candidates)
@@ -197,6 +208,12 @@ class ProjectWork:
                 return None
         if len(matches) == 1:
             return next(r for r in candidates if r['id'] in matches)
+        # 只在原文明确回指、上一轮唯一派发与完整候选集相互印证时接受简称。
+        if (not matches and previous_task and route.get('action') == 'resume' and target and not source
+                and not _file_topics(prompt) and re.search(r'刚才|刚刚|上一(?:份|个|项|条|轮)', prompt)):
+            hit = self.abbreviated_title(target, candidates)
+            if hit and hit['id'] == previous_task and hit.get('permission_state') in ('declared', 'authorized'):
+                return hit
         return None
 
     @staticmethod

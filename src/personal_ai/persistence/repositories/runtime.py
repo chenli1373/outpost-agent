@@ -17,7 +17,7 @@ from ...domain.delivery import DeliveryCheck, output_slots
 from ...domain.session import ImageAttachment, Message
 from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS, is_completed_read_error
 from .work_outcome import target_reference
-from . import edit_checkpoint, work_handoff, work_plan
+from . import edit_checkpoint, work_handoff, work_plan, work_sync
 from .deliveries import archive_states
 from .desktop_outbox import DesktopOutbox
 from .project_watch import current_plan, finish_watch, settings as watch_settings, update_block
@@ -587,6 +587,8 @@ class RuntimeStore:
             initialize_history_index(db)
         self.inputs = SessionInputs(store)
         self.dependencies = WorkDependencies(self)
+        with store.session() as db:
+            work_sync.install(db)
 
     def delivered_file_owners(self, candidates, text, boundary, *, paths=(), exact=False, history=False):
         """Match verified filenames without loading file bodies or worker transcripts."""

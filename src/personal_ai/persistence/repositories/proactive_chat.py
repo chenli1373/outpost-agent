@@ -15,6 +15,7 @@ from ...personalization.retirement import SourceFilter
 
 from ..database import StateConflict
 from .. import chat_schema
+from . import work_sync
 from . import companion_access, companion_dreams, opportunities, work_dreams, work_identity, work_items, work_outputs, work_notices, work_proactivity
 from .session_inputs import SessionInputs
 from .usage_view import conversation_calls, conversation_usage, summarize
@@ -219,7 +220,6 @@ class ProactiveChatRecords(WorkContext):
                     db.execute("""ALTER TABLE main_conversation_generations ADD COLUMN desktop_notice TEXT
                         CHECK(desktop_notice IN ('unknown','unavailable','suppressed','submitted','failed','withdrawn'))""")
             companion_dreams.install(db)
-            chat_schema.finish_upgrade(db, upgrade)
             # 该表是独立的幂等业务迁移；不能只依赖旧 schema 指纹，
             # 否则复用的桌面验收库会缺表。
             db.execute("""CREATE TABLE IF NOT EXISTS proactive_topic_blocks (
@@ -291,6 +291,8 @@ class ProactiveChatRecords(WorkContext):
             )""")
 
             work_identity.install(db)
+            work_sync.install(db, conversation=True)
+            chat_schema.finish_upgrade(db, upgrade)
 
     def lookups(self):
         with self.store.session() as db:
@@ -2057,6 +2059,18 @@ class ProactiveChatRecords(WorkContext):
                 WHERE id=? AND role='user' AND session_id=(SELECT session_id FROM proactive_chat_state WHERE id=1)""",
                 (origin,)).fetchone()
             return work_identity.requirement_context(conn, row[0], task) if row else None
+
+    @staticmethod
+    def previous_dispatch(db, receipt):
+        """上一个用户轮次实际受理的唯一工作，不以全局任务顺序或异步完工时间推断。"""
+        rows = db.execute("""SELECT l.task FROM work_dispatch_operations current
+            JOIN main_conversation_messages u ON u.id=current.origin AND u.role='user'
+            JOIN work_dispatch_operations prior ON prior.origin=(SELECT max(id) FROM main_conversation_messages
+                WHERE session_id=u.session_id AND role='user' AND id<u.id)
+            JOIN main_conversation_messages r ON r.id=prior.receipt AND r.session_id=u.session_id AND r.id<u.id
+            LEFT JOIN main_work_tasks l ON l.receipt=r.id AND prior.status='accepted'
+            WHERE current.receipt=? LIMIT 2""", (receipt,)).fetchall()
+        return rows[0][0] if len(rows) == 1 else None
 
     def direct_work_candidates(self, receipt, *, connection=None):
         """从受理入口重算候选，不使用模型提供的会话或权限范围。"""
