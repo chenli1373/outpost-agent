@@ -7,6 +7,7 @@ from pathlib import Path
 import shlex
 from stat import S_ISREG
 
+from ..artifacts.delivery_validation import OFFICE_PACKAGES
 from ..artifacts.file_evidence import FILE_EVIDENCE_LIMIT, capture_verified_file
 from ..capabilities.registry import PiToolBinding
 from ..capabilities.skill_shell import SkillShell, SkillShellError
@@ -301,7 +302,7 @@ class PolicyReview:
             return ToolDecision(False, 'protected_path')
         if self._other_task_delivery(path) or self._under(path, self.protected_roots + self.read_only_roots + self.private_roots):
             return ToolDecision(False, 'protected_path')
-        if path.suffix.lower() in {'.zip', '.gz', '.tgz', '.tar', '.bz2', '.xz', '.7z', '.rar'}:
+        if path.suffix.lower() in OFFICE_PACKAGES or path.suffix.lower() in {'.zip', '.gz', '.tgz', '.tar', '.bz2', '.xz', '.7z', '.rar'}:
             return ToolDecision(False, 'text_tool_cannot_create_archive')
         return ToolDecision(True)
 

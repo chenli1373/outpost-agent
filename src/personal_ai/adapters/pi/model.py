@@ -727,7 +727,7 @@ class PiModelAdapter:
             guidance += '请仅提议这些工具，每次执行仍需经过参数与权限审查。'
         if self.work_assignment and 'write' in self._active_tools:
             guidance += ('仅用户明确要求撤销本任务上一次文件编辑时，使用 edit(path, restorePrevious=true, edits=[])。用户指定本任务第N版时改用 edit(path, restoreTo=N, edits=[])，恢复任务首次编辑前用 restoreTo="start"。默认只恢复文件。用户明确要求一并恢复任务状态时，必须同时传 restoreTask，逐字引用当前用户关于恢复任务状态的原文。不要回滚外部操作。不能猜测旧内容或绕过检查点冲突。'
-                         '普通文件的读取、新建、修改分别使用 read、write、edit，不要用 bash 探测路径或代替文件工具。'
+                         '普通文件的读取、新建、修改分别使用 read、write、edit，不要用 bash 探测路径或代替文件工具。write、edit 只处理文本。压缩包和 Office 文档包必须用已授权的格式生成工具，不能改后缀、写占位文件或借项目检查生成；无法生成时明确说明限制。'
                          '有先后顺序的操作逐步执行，收到前一步成功回执后再提议下一步。')
         if self.work_assignment and capabilities and self._runtime is not None:
             scopes = []
@@ -1781,7 +1781,23 @@ class PiModelAdapter:
         call = ToolCall(call_id, name, arguments)
         binding = self._turn_registry.get(name)
 
+        blocked = None
+
+        def current_grant():
+            # 等待沙箱或执行期间，持久授权可能已与本轮内存中的授权不同。
+            nonlocal blocked
+            if not blocked and self.dispatch_permission_blocker:
+                blocked = self.dispatch_permission_blocker()
+            return not blocked
+
+        def blocked_result():
+            self._tool_stop_reason = blocked
+            self._event('sandbox_dispatch_blocked', {'tool_call_id': call_id, 'reason': blocked})
+            return {'allowed': True, 'status': 'failed', 'text': '执行条件或授权已变化，已停止后续操作，未交付本次结果。'}
+
         def authorized():
+            if not current_grant():
+                return False
             # 复核当前命令范围，避免每次排队和交付检查都消耗一个工具名额。
             decision = self._policy.review(call, binding, recheck=True)
             return ((not recheck or recheck()) and self._permission.review(call, binding).allowed and decision.allowed
@@ -1804,6 +1820,8 @@ class PiModelAdapter:
                 async with asyncio.timeout(180):
                     result = await self._run_project_check(call_id, check, arguments, authorized, snapshot)
             except (OSError, ValueError, TimeoutError, SandboxError) as error:
+                if blocked:
+                    return blocked_result()
                 self._tool_stop_reason = 'project_check_failed'
                 self._event('project_check_failed', {'tool_call_id': call_id, 'detail': str(error)})
                 return {'allowed': True, 'status': 'failed', 'text': '项目检查未完成，请核对输入、授权和沙箱状态。'}
@@ -1830,6 +1848,8 @@ class PiModelAdapter:
             self._event('docker_sandbox_timeout', {'tool_call_id': call_id})
             return {'allowed': True, 'status': 'failed', 'text': '沙箱命令等待或执行超时'}
         except (OSError, ValueError, SandboxError) as error:
+            if blocked:
+                return blocked_result()
             # 参数校验失败也必须停在沙箱边界，不能冒泡成未分类 WorkerError。
             self._tool_stop_reason = 'docker_sandbox_failed'
             self._event('docker_sandbox_failed', {'tool_call_id': call_id, 'detail': str(error)})
@@ -1837,6 +1857,9 @@ class PiModelAdapter:
             if office_argv:
                 message = '办公沙箱执行或交付校验失败，未交付本次结果。请检查镜像、输入权限及输出格式。'
             return {'allowed': True, 'status': 'failed', 'text': message}
+        if not current_grant():
+            self._script_output_roots.pop(call_id, None)
+            return blocked_result()
         return self._sandbox_result(result)
 
     async def _run_project_check(self, call_id, check, arguments, authorized, snapshot):
@@ -1971,7 +1994,7 @@ class PiModelAdapter:
         if reason == 'project_check_plan_invalid':
             reason += '：仅使用项目相对路径，inputs 为只读依赖，writes 仅列需要更新的已有数据文件，不含输出包名，不可重复。'
         if reason == 'text_tool_cannot_create_archive':
-            reason += '：文本写入不能生成压缩包，不要写占位文件。请使用获准的交付工具。'
+            reason += '：文本工具不能生成压缩包或 Office 文档包。请使用已授权的格式生成工具；不可用时说明限制，不要改后缀或写占位文件。'
         if reason == 'outside_smart_office_scope':
             reason += '：请直接调用 python scripts/outpost.py 加单个 JSON 对象，只用已映射的输入。无需 cd 或探测目录。'
         return {'allowed': False, 'reason': reason}
