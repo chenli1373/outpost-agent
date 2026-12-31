@@ -61,15 +61,18 @@ class WorkOutcome:
         invalid = dict(self.check.invalid)
         missing = self.check.missing
         if len(missing) == 1 and missing[0] == '*' and not invalid:
-            return '还缺一份能交付的文件。' if self.check.matched else '没有找到符合要求的文件，暂时无法交付。'
+            return '还有一份输出文件未通过交付核验。' if self.check.matched else '这次没有生成可交付的文件。'
         names = []
         for slot in missing[:3]:
-            name = f'「{slot}」' if _NAME.fullmatch(slot) else '所需文件'
+            if extension := re.fullmatch(r'\*\.([A-Za-z0-9]{1,16})', slot):
+                name = f'{extension[1].upper()} 文件'
+            else:
+                name = f'「{slot}」' if _NAME.fullmatch(slot) else '一份文件'
             if issue := labels.get(invalid.get(slot)):
                 name += f'（{issue}）'
             names.append(name)
         suffix = f'等 {len(missing)} 份文件' if len(missing) > 3 else ''
-        return '还不能交付：' + '、'.join(names) + suffix + '。'
+        return '这次未能交付的输出：' + '、'.join(names) + suffix + '。'
 
 
 def failure_detail(db, task, status, reason, *, outcome=None, fallback=None):

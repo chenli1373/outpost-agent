@@ -103,7 +103,8 @@ def prepare(db, snapshot, event):
     else:
         # No extra call on budget, provider, approval, cancellation or clarification paths.
         reason = event.get('reason')
-        if reason not in ('read_path_not_found', 'read_target_is_directory', 'file_delivery_missing', 'tool_recovery_exhausted'):
+        # 缺少合格输出不能证明输入缺失。直接展示交付核验记录，不让改写模型推测原因。
+        if reason not in ('read_path_not_found', 'read_target_is_directory', 'tool_recovery_exhausted'):
             return
         failure = work_outcome.failure_detail(db, snapshot['task_id'], snapshot['status'], reason, outcome=snapshot['outcome'])
         if not failure:

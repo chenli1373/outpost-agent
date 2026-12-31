@@ -741,11 +741,11 @@ class CalendarTasks:
             delay = 60
         self.next_poll[key] = now + delay
 
-    def _ready(self, parent, due):
+    @staticmethod
+    def _ready(db, parent, due):
         day = datetime.fromtimestamp(due, SHANGHAI).replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
-        with self.store.session() as db:
-            return db.execute("""SELECT 1 FROM calendar_runs WHERE plan_id=? AND due>=? AND due<?
-                AND status IN ('completed','reminded') LIMIT 1""", (parent, day, day + 86400)).fetchone() is not None
+        return db.execute("""SELECT 1 FROM calendar_runs WHERE plan_id=? AND due>=? AND due<?
+            AND status IN ('completed','reminded') LIMIT 1""", (parent, day, day + 86400)).fetchone() is not None
 
     def _start_job(self, key, coroutine):
         job = asyncio.create_task(coroutine)
@@ -822,22 +822,45 @@ class CalendarTasks:
         except (KeyError, OSError, sqlite3.Error, ValueError):
             pass
 
-    def _wait_for_previous(self, row):
-        # A global free slot is not a per-plan lock. Include retries in backoff
-        # and running occurrences recovered from a previous scheduler process.
+    def _admit_pending(self, row, spec, now, *, reminder):
+        """逐期短事务复查领取快照。纯提醒在同一事务结束，不占用前台事件循环。"""
         key = (row['plan_id'], row['due'])
         with self.store.session() as db:
-            blocked = db.execute("""SELECT 1 FROM calendar_runs WHERE plan_id=? AND
-                (status='running' OR (status='pending' AND due<?)) LIMIT 1""", key).fetchone()
-            if blocked:
-                if row['reason'] != 'waiting_for_previous_occurrence':
-                    db.execute("""UPDATE calendar_runs SET reason='waiting_for_previous_occurrence'
-                        WHERE plan_id=? AND due=? AND status='pending'""", key)
-                return True
-            if row['reason'] == 'waiting_for_previous_occurrence':
-                db.execute("""UPDATE calendar_runs SET reason=NULL WHERE plan_id=? AND due=?
-                    AND status='pending' AND reason='waiting_for_previous_occurrence'""", key)
-            return False
+            db.execute('BEGIN IMMEDIATE')
+            current = db.execute("""SELECT p.state, r.reason FROM calendar_runs r
+                JOIN calendar_plans p ON p.id=r.plan_id WHERE r.plan_id=? AND r.due=?
+                AND r.status='pending' AND r.spec=? AND r.attempt=? AND r.next_retry_at IS ?""",
+                (*key, row['spec'], row['attempt'], row['next_retry_at'])).fetchone()
+            if not current:
+                return False
+            if now >= spec['expires']:
+                self._finish(db, row, 'missed', 'authorization_expired', finished=now)
+                db.execute("UPDATE calendar_plans SET state='paused' WHERE id=? AND state='active'", (row['plan_id'],))
+                return False
+            elapsed = now - (row['queued_at'] or row['due'])
+            if elapsed >= spec['window']:
+                reason = 'window_elapsed_waiting_for_budget' if current['reason'] == 'waiting_for_budget' else 'window_elapsed'
+                self._finish(db, row, 'missed', reason, finished=now)
+                return False
+            if current['state'] != 'active':
+                return False
+            # 恢复中的旧轮次、退避中的重试也占用同一计划的执行资格。
+            waiting = None
+            if db.execute("""SELECT 1 FROM calendar_runs WHERE plan_id=? AND
+                    (status='running' OR (status='pending' AND due<?)) LIMIT 1""", key).fetchone():
+                waiting = 'waiting_for_previous_occurrence'
+            elif (parent := spec.get('after_plan')) and not self._ready(db, parent, row['due']):
+                waiting = 'waiting_for_parent'
+            if waiting != current['reason'] and (waiting or current['reason'] in (
+                    'waiting_for_previous_occurrence', 'waiting_for_parent')):
+                db.execute('UPDATE calendar_runs SET reason=? WHERE plan_id=? AND due=?', (waiting, *key))
+            if waiting:
+                return False
+            if reminder:
+                self._finish(db, row, 'reminded', 'delayed' if elapsed >= 60 else None,
+                             delivery='local', started=now, finished=now)
+                return False
+            return True
 
     async def tick(self, runtime, now, *, free, validate_model, notify=None):
         await self._execute_due(runtime, now, free=free, validate_model=validate_model)
@@ -953,25 +976,8 @@ class CalendarTasks:
                             db.execute("UPDATE calendar_runs SET delivery='unknown', reason='delivery_record_failed', delivery_error=?, failure_category='delivery_unknown' WHERE plan_id=? AND due=?",
                                        (str(error)[:240], row['plan_id'], row['due']))
                 continue
-            if now >= spec['expires']:
-                with self.store.session() as db:
-                    self._finish(db, row, 'missed', 'authorization_expired', finished=now)
-                    db.execute("UPDATE calendar_plans SET state='paused' WHERE id=? AND state='active'", (row['plan_id'],))
-                continue
-            if now >= (row['queued_at'] or row['due']) + spec['window']:
-                with self.store.session() as db:
-                    reason = 'window_elapsed_waiting_for_budget' if row['reason'] == 'waiting_for_budget' else 'window_elapsed'
-                    self._finish(db, row, 'missed', reason, finished=now)
-                continue
-            if row['state'] != 'active':
-                continue
-            if self._wait_for_previous(row):
-                continue
-            if (parent := spec.get('after_plan')) and not self._ready(parent, row['due']):
-                if row['reason'] != 'waiting_for_parent':
-                    with self.store.session() as db:
-                        db.execute("UPDATE calendar_runs SET reason='waiting_for_parent' WHERE plan_id=? AND due=? AND status='pending'",
-                                   (row['plan_id'], row['due']))
+            plain_reminder = manifest.mode == 'reminder' and not (spec.get('skill') or spec.get('transform'))
+            if not await supervised_thread(self._admit_pending, row, spec, now, reminder=plain_reminder):
                 continue
             binding = spec.get('skill')
             if (binding or spec.get('transform')) and self.skills is None:
@@ -992,9 +998,7 @@ class CalendarTasks:
                     self._start_job(row['plan_id'], self._script(row, spec, now))
                 continue
             if manifest.mode == 'reminder':
-                with self.store.session() as db:
-                    self._finish(db, row, 'reminded', 'delayed' if now - (row['queued_at'] or row['due']) >= 60 else None,
-                                         delivery='local', started=now, finished=now)
+                await supervised_thread(self._admit_pending, row, spec, now, reminder=True)
                 continue
             if source:
                 if row['plan_id'] in self.jobs:
