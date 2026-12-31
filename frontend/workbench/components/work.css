@@ -492,10 +492,36 @@ body[data-reduce-motion] *,body[data-reduce-motion] *::before,body[data-reduce-m
 .work-card[data-task] .receipt-footer{padding-top:9px;gap:6px 14px}
 .work-card.previous{padding:0;gap:4px 10px;color:var(--secondary)}
 .past-question{flex-basis:100%;padding-inline-start:14px;border-inline-start:2px solid var(--rule);color:var(--ink)}
-.task-question{display:grid;gap:9px;font-size:1rem;line-height:1.6}
-.task-question .work-option{padding:11px 14px;border:1px solid var(--rule);border-radius:12px;background:var(--surface-soft);font:inherit;color:var(--ink)}
-.task-question .work-option:hover{border-color:var(--action);background:var(--blue-soft)}
-.task-question small{margin:0;color:var(--secondary)}
+/* Keep the composer footprint stable; the question expands upward over the feed. */
+.composer.editing-task:has(.question-sheet){isolation:isolate;z-index:4}
+.question-slot{position:relative;height:80px}
+.composer:has(.question-slot) :is(#sendButton,.composer-footer .wide){display:none!important}
+.question-sheet{position:absolute;bottom:0;inset-inline:0;margin-inline:0;max-width:none;min-height:80px;max-height:min(64vh,42rem);overflow:auto;overscroll-behavior:contain;box-sizing:border-box;background:var(--surface-solid);border:1px solid var(--edge);box-shadow:var(--lift);border-radius:18px;padding:14px 18px 18px;color:var(--text);overflow-wrap:anywhere}
+.question-sheet .task-target{margin:0;padding:0;border:0;flex-wrap:nowrap}
+.question-sheet .task-target strong{font-size:.875rem;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.question-sheet .task-target button{font-size:.875rem;color:var(--quiet);padding:4px 10px}
+.question-sheet h3:focus{outline:none}
+.question-sheet h3{font:600 1.375rem/1.35 var(--font);margin:3px 0 12px;white-space:pre-wrap}
+.question-sheet .question-context.message-text{color:var(--muted);margin:0 0 12px;max-width:none;font-size:.9375rem;line-height:1.55}
+.question-options{--row-height:3rem;border-radius:12px;background:var(--surface);padding:0 6px}
+.question-options.described{--row-height:4.25rem}
+.question-options>:is(.question-pick,.question-answer){box-sizing:border-box;min-height:var(--row-height)}
+.question-pick{display:grid;grid-template-columns:26px minmax(0,1fr) auto;gap:12px;align-items:center;width:100%;border:0;background:none;color:var(--text);padding:9px 10px;text-align:left;font:500 1rem/1.4 var(--font);overflow-wrap:anywhere}
+.question-pick+.question-pick{box-shadow:inset 0 1px var(--line)}
+.question-answer{display:flex;align-items:center;gap:8px;padding:6px 8px;border-radius:10px;background:var(--surface-solid);box-shadow:inset 0 0 0 1px var(--edge)}
+.question-answer:focus-within{box-shadow:inset 0 0 0 2px var(--blue)}
+.composer.editing-task .question-sheet .question-answer textarea{flex:1;min-width:0;min-height:0;height:1.5em;padding:0 6px;border:0;outline:none;box-shadow:none;background:none;resize:none;overflow:auto;font:400 1rem/1.5 var(--font)}
+.question-options.described .question-answer textarea{height:3em}
+.question-send{border:0;border-radius:9px;padding:6px 12px;min-height:34px;font:500 .9375rem/1.4 var(--font);background:var(--blue-soft);color:var(--blue)}
+.question-send:focus-visible{outline:2px solid var(--blue)}
+.question-sheet .task-feedback:empty{display:none}
+.question-pick small{display:block;margin-top:2px;color:var(--muted);font:400 .875rem/1.45 var(--font)}
+.question-index{border-radius:8px;background:var(--surface-solid);color:var(--muted);text-align:center;font:550 .875rem/26px var(--font)}
+.question-pick:is(:hover,:focus-visible){background:var(--blue-soft);border-radius:10px;color:var(--blue)}
+.question-pick:focus-visible{outline:2px solid var(--blue);outline-offset:-2px}
+.question-arrow{color:var(--muted);font-size:1.25rem}
+.question-sheet .task-feedback{padding:9px 2px 0}
+.question-sheet [hidden]{display:none!important}
 .task-reference,.task-target{display:flex;align-items:center;gap:10px;flex-wrap:wrap;color:var(--quiet);font:500 .875rem/1.5 var(--font);overflow-wrap:anywhere}
 .task-reference{padding-left:10px;border-left:2px solid var(--accent);margin-bottom:7px}
 .task-reference span{font-size:.8125rem;margin-left:auto}

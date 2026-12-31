@@ -337,6 +337,7 @@ function updateTaskCards() {
   }
   for(const node of thread.querySelectorAll('.lookup-results'))paintLookup(node);
   for(const node of thread.querySelectorAll('.work-card[data-task]'))paintTaskCard(node);
+  syncQuestionSheet();
   annotateFollowups();
   observeReplies();
   taskGroups();
@@ -460,7 +461,7 @@ function paintTaskCard(card) {
     const failure=element(card.parentElement,'div','','task-failure message-text');
     card.after(failure);
     readReply(failure,cause);
-  } else if(needsInput)paintQuestion(card,task);
+  } else if(needsInput&&!task.can_edit_requirements)element(card,'p',task.question?.title||task.pending_question);
   else if(activity.reason&&activity.group!=='排队中')element(card,'p',activity.reason);
   if(task.depends_on?.length) {
     const sources=task.depends_on.map(id=>workStore.tasks.get(id)?.title).filter(Boolean);
@@ -648,20 +649,62 @@ function annotateFollowups(){
     if(note.note)element(quote,'span',note.note);
   }
 }
-function paintQuestion(card,task){
-  const question=task.question||{text:task.pending_question||'请补充任务信息'};
-  const box=element(card,'div','','task-question');
-  if(!question.choices?.length||!task.can_edit_requirements){
-    readReply(element(box,'div','','message-text'),question.text);return;
+// Offer only fresh questions from this conversation. Never take over a draft
+// or reopen a deferred question on the next snapshot refresh.
+const offeredQuestions=new Set();
+function questionKey(task){
+  if(!task?.can_edit_requirements||task.status!=='blocked'||task.block_reason!=='user_input_required'||
+     task.source_session_id!==current.id||!task.pending_question)return null;
+  return `${current.id}:${task.id}:${task.latest_receipt}:${task.desired_revision}`;
+}
+function syncQuestionSheet(){
+  if(area!=='daily'||current.id!==workStore.owner||workStore.error)return;
+  const active=requirementTarget;
+  if(active?.question&&!active.saving&&questionKey(workStore.tasks.get(active.id))!==active.question)closeRequirement(false);
+  if(requirementTarget||busyFor('daily')||editor.value||attachments.length||attachmentBusy||document.hidden)return;
+  const receipt=current.messages.findLast(m=>m.role==='user'||m.blocks?.[0]?.type==='task');
+  if(!receipt||receipt.role==='user')return;
+  const task=workStore.tasks.get(receipt.blocks[0].task_id);
+  const key=questionKey(task);
+  if(key&&task.latest_receipt===receipt.id&&!offeredQuestions.has(key))requirementEditor(task);
+}
+function questionSheet(node,task,input,submit){
+  const question=task.question||{text:task.pending_question};
+  const title=question.title||question.text;
+  node.setAttribute('role','region');node.setAttribute('aria-label',title);
+  const heading=element(node,'h3',title);input.before(heading);
+  const choices=question.choices||[];
+  // With choices, the choices already contain the actionable detail. Keep the
+  // sheet focused on the question instead of repeating the model's lead-in.
+  if(question.context&&!choices.length){
+    const context=element(node,'div','','question-context message-text');input.before(context);
+    readReply(context,question.context);
   }
-  const context=question.text.split(/\r?\n/);
-  const titleIndex=context.findLastIndex(line=>/^请确认[:：]/.test(line.replaceAll('**','').trim()));
-  if(titleIndex>0)readReply(element(box,'div','','message-text'),context.slice(0,titleIndex).join('\n'));
-  element(box,'strong',question.title);
-  question.choices.forEach(([name,description],index)=>{
-    const pick=button(box,'',()=>requirementEditor(task,`我选第${index+1}项`),'work-option');
-    element(pick,'span',name);if(description)element(pick,'small',description);
-  });
+  const options=element(node,'div','','question-options');input.before(options);
+  const described=choices.some(([,detail])=>detail);
+  options.classList.toggle('described',described);
+  function option(index,name,detail,action){
+    const pick=button(options,'',action,'question-pick');
+    element(pick,'span',index,'question-index').setAttribute('aria-hidden','true');
+    const label=element(pick,'span',name);if(detail)element(label,'small',detail);
+    element(pick,'span','›','question-arrow').setAttribute('aria-hidden','true');
+    return pick;
+  }
+  choices.forEach(([name,detail],i)=>option(String(i+1),name,detail,()=>submit(`我选第${i+1}项`)));
+  const custom=option('✎','自己输入',described?'用自己的话补充要求':'',()=>edit(true));
+  const row=element(options,'div','','question-answer');
+  row.append(input);input.rows=1;input.placeholder='输入你的回答…';input.setAttribute('aria-label','回答问题');
+  const send=button(row,'提交',()=>submit(),'question-send');send.setAttribute('aria-label','提交回答');
+  function edit(open){
+    custom.hidden=open;row.hidden=input.hidden=!open;
+    (open?input:custom).focus();
+  }
+  if(!choices.length){edit(true);return;}
+  row.hidden=true;
+  row.addEventListener('keydown',e=>{
+    if(e.key==='Escape'&&!e.isComposing&&!input.readOnly){e.preventDefault();e.stopPropagation();edit(false);}
+  },true);
+  heading.tabIndex=-1;heading.focus({preventScroll:true});
 }
 function requirementAction(host,task,style){
   if(task.can_edit_requirements){
@@ -684,14 +727,16 @@ function closeRequirement(focus=true){
   editor.closest('.composer').classList.remove('editing-task');
   if(focus)editor.focus({preventScroll:true});
 }
-async function requirementEditor(task,answer=''){
+async function requirementEditor(task){
   if(area!=='daily'||!task.can_edit_requirements)return;
-  const key=`${current.id}:${task.id}`;
+  const question=questionKey(task);
+  const key=question||`${current.id}:${task.id}`;
   if(requirementTarget?.saving)return;
   closeRequirement(false);clearPrediction();closeSuggestions();
   const epoch=workStore.epoch,url=`${workURL(task.id)}/requirements`;
   const composer=editor.closest('.composer');composer.classList.add('editing-task');
-  const node=element(composer,'section','','task-composer');editor.before(node);
+  const slot=element(composer,'div','',question?'question-slot':'task-slot');editor.before(slot);
+  const node=element(slot,'section','',question?'task-composer question-sheet':'task-composer');
   const bar=element(node,'div','','task-target');
   const title=element(bar,'strong',`补充要求 · ${task.title}`);
   const mode=element(bar,'select');mode.setAttribute('aria-label','修改方式');
@@ -700,10 +745,17 @@ async function requirementEditor(task,answer=''){
   const input=element(node,'textarea');input.rows=2;input.placeholder='输入补充内容…';input.setAttribute('aria-label','任务要求');
   const feedback=element(node,'div','正在核对当前要求…','task-feedback');feedback.setAttribute('role','status');
   const draft=editDrafts.get(key)||{append:'',replace:''};editDrafts.set(key,draft);
-  const target=requirementTarget={node,submit:()=>{},saving:false};
+  const target=requirementTarget={node:slot,id:task.id,question,submit:()=>{},saving:false};
   const valid=()=>epoch===workStore.epoch&&target===requirementTarget;
-  mode.value=answer?'append':draft.mode||'append';
-  input.value=draft[mode.value];input.focus();
+  mode.value=question?'append':draft.mode||'append';
+  input.value=draft[mode.value];
+  if(question){
+    offeredQuestions.add(question);input.hidden=true;
+    mode.hidden=true;title.textContent='需要你补充 · '+task.title;
+    cancel.textContent='稍后';cancel.setAttribute('aria-label','稍后回答');
+    node.onkeydown=e=>{if(!e.isComposing&&e.key==='Escape'&&!target.saving){e.preventDefault();closeRequirement();}};
+    cancel.focus({preventScroll:true});
+  }else input.focus();
   input.oninput=()=>{draft[mode.value]=input.value;draft.identity=null;};
   input.onkeydown=e=>{
     if(e.isComposing)return;
@@ -720,34 +772,34 @@ async function requirementEditor(task,answer=''){
     const base=data.edit_base;
     if(!base||base.receipt!==task.latest_receipt||base.revision!==task.desired_revision)
       throw Error('任务已更新，请核对最新要求后重新打开。');
-    const question=task.block_reason==='user_input_required';
-    mode.hidden=question;mode.disabled=false;
-    if(question){mode.value='append';input.value=draft.append;}
-    if(question)title.textContent=`回复 · ${task.question_title||task.title}`;
-    const hint=()=>{feedback.textContent=question?'只回复这项任务':mode.value==='replace'?'冲突处以本次修改为准，已执行的操作不会撤销。':'追加到原任务 · 仅支持文字';};
+    mode.disabled=false;
+    const hint=()=>{feedback.textContent=question?'':mode.value==='replace'?'冲突处以本次修改为准，已执行的操作不会撤销。':'追加到原任务 · 仅支持文字';};
     hint();
     mode.onchange=()=>{draft.mode=mode.value;draft.identity=null;input.value=draft[mode.value];hint();input.focus();};
-    target.submit=async()=>{
-      if(!valid()||target.saving||busyFor('daily')||!input.value.trim())return;
+    target.submit=async(answer=input.hidden?'':input.value)=>{
+      if(!valid()||target.saving||!answer.trim())return;
+      if(busyFor('daily')){feedback.textContent='当前消息正在发送，请稍后再试。';return;}
+      for(const pick of node.querySelectorAll('.question-pick,.question-send'))pick.disabled=true;
       target.saving=true;input.readOnly=mode.disabled=cancel.disabled=true;
       feedback.textContent='正在提交补充内容…';
-      const identity=JSON.stringify([base,mode.value,input.value]);
+      const identity=JSON.stringify([base,mode.value,answer]);
       if(draft.identity!==identity){draft.identity=identity;draft.request=crypto.randomUUID();}
       try{
-        const response=await desktopRequest(url,{request_id:draft.request,base,mode:mode.value,prompt:input.value},AbortSignal.timeout(30000));
+        const response=await desktopRequest(url,{request_id:draft.request,base,mode:mode.value,prompt:answer},AbortSignal.timeout(30000));
         if(response.work_task?.started===false)throw Error(response.work_task.message);
         if(editDrafts.get(key)===draft)editDrafts.delete(key);
         if(!valid())return;
         feedback.textContent='已收到，正在更新任务…';
         await Promise.all([workStore.refresh(),pollConversation()]);
-        if(valid()){closeRequirement();scrollToLatest();}
+        if(valid()){closeRequirement();scrollToLatest();syncQuestionSheet();}
       }catch(error){
         if(!valid())return;
         feedback.textContent=error.message||'提交状态待核对，请查看要求历史。';
         input.readOnly=mode.disabled=cancel.disabled=target.saving=false;
+        for(const pick of node.querySelectorAll('.question-pick,.question-send'))pick.disabled=false;
         workStore.refresh();pollConversation();
       }
     };
-    if(answer&&!input.value){input.value=answer;input.oninput();target.submit();}
+    if(question)questionSheet(node,task,input,target.submit);
   }catch(error){if(valid())feedback.textContent=error.message||'暂时无法读取要求';}
 }
