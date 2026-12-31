@@ -358,6 +358,18 @@ function scheduleLibrary(parent){
       const byId=new Map(counts.map(c=>[c.plan_id,c]));
       const visible=plans.filter(p=>scheduleTitle(p).toLowerCase().includes(query.value.trim().toLowerCase())&&(!onlyUnread||byId.get(p.id)?.unread));
       visible.sort((a,b)=>(byId.get(b.id)?.latest||0)-(byId.get(a.id)?.latest||0));
+      if (visible.length) {
+        const active=visible.filter(p=>p.state==='active').length;
+        const unread=visible.reduce((sum,p)=>sum+(byId.get(p.id)?.unread||0),0);
+        const hero=element(list,'section','','schedule-hero');
+        const copy=element(hero,'div','','schedule-hero-copy');
+        element(copy,'span','定时成果','memory-kicker');
+        element(copy,'strong',active?`${active} 个计划正在运行`:'计划已暂停');
+        element(copy,'small',unread?`${unread} 项新成果待查看 · 可按计划继续浏览`:'所有成果都已查看 · 可按计划浏览历史');
+        const count=element(hero,'div','','schedule-hero-count');
+        element(count,'strong',String(unread));
+        element(count,'small','未读成果');
+      }
       for(const [label,items] of [['我的计划',visible.filter(p=>p.state==='active')],['已暂停和已取消',visible.filter(p=>p.state!=='active')]]){
         if(!items.length)continue;
         const section=element(list,label==='我的计划'?'section':'details','','library-group');
@@ -657,7 +669,8 @@ function createWorkBoard(host,tab) {
       const section=boardSection(list,day,null,'queued');
       for(const {item,time} of items)render(section,item,time);
     }
-    if(!rows.length&&!choosing&&!(overview&&waiting)) {
+    if(workStore.paging)element(list,'small','正在核对更早的任务和成果…');
+    else if(!rows.length&&!choosing&&!(overview&&waiting)) {
       const empty=records.some(row=>row.tucked)?'可在「已收起」查看之前的提醒。':'暂无任务。';
       element(list,'p',overview?empty:inbox&&!state.query?'这里暂时没有任务。':'没有匹配的任务。');
     }

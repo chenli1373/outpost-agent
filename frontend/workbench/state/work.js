@@ -17,7 +17,7 @@ class WorkStore {
     this.key=key; this.space=space; this.owner=id;
     this.tasks.clear(); this.order=[]; this.notices=null; this.suggestions=[]; this.usage=null;
     this.error=null; this.loading=false; this.again=false; this.usageSeq=0;
-    this.ready=false;this.highlight=null;
+    this.watermark=null;this.paging=false;this.ready=false;this.highlight=null;
     this.observedReceipt=0;this.checkedReceipt=0;
     if(id !== null && id !== undefined && id !== '') {this.initial=this.refresh(); this.readUsage();}
     return true;
@@ -52,15 +52,58 @@ class WorkStore {
     const epoch=this.epoch, receipt=this.observedReceipt;
     this.loading=true;
     try {
-      const known=this.error?{}:Object.fromEntries(this.order.slice(0,4096).map(id=>[id,this.tasks.get(id).revision]));
-      const data=await this.request(`/main-conversation/${this.owner}/work-snapshot`,{known},this.controller.signal);
-      if(epoch!==this.epoch) return;
-      if(data.version!==1 || data.session_id!==this.owner) throw Error('任务归属待核对');
-      const next=new Map(this.tasks), visible=new Set(data.order);
-      for(const row of data.changed) next.set(row.id,{...row,received:performance.now()});
-      for(const id of next.keys()) if(!visible.has(id)) next.delete(id);
-      if(data.order.some(id=>!next.has(id))) {this.tasks.clear();this.order=[];throw Error('正在重新核对任务');}
-      const dirty=receipt!==this.checkedReceipt || !this.ready || this.error || data.changed.length || next.size!==this.tasks.size ||
+      const limit=256, path=`/main-conversation/${this.owner}/work-snapshot`;
+      const page=async(offset,cursor,watermark)=>{
+        // Hints are local to the expected page. Moved rows without a hint are returned in full.
+        const ids=this.error?[]:this.order.slice(Math.max(0,offset-16),offset+limit+16);
+        const known=Object.fromEntries(ids.map(id=>[id,this.tasks.get(id).revision]));
+        const body={limit,known};
+        if(watermark)body.watermark=watermark;
+        if(cursor)Object.assign(body,{before_updated_at:cursor.updated_at,before_task_id:cursor.task_id});
+        const result=await this.request(path,body,this.controller.signal);
+        if(epoch!==this.epoch)return null;
+        if(result.version!==1||result.session_id!==this.owner||result.scope&&result.scope!=='global')throw Error('任务归属待核对');
+        return result;
+      };
+      let data,next;
+      for(let attempt=0;attempt<2;attempt++) {
+        data=await page(0,null,!attempt&&!this.error&&this.watermark);
+        if(!data)return;
+        if(data.unchanged){
+          if(!this.watermark||data.watermark!==this.watermark||this.error||attempt)throw Error('任务版本待核对');
+          if(receipt!==this.checkedReceipt){this.checkedReceipt=receipt;this.changed('tasks');}
+          return;
+        }
+        next=new Map();
+        const order=[],cursors=new Set();
+        let part=data,modified=false;
+        while(!part.reset){
+          if(part.watermark!==data.watermark||part.unchanged)throw Error('任务版本待核对');
+          const delta=new Map(part.changed.map(row=>[row.id,{...row,received:performance.now()}]));
+          modified ||= delta.size>0;
+          for(const id of part.order){
+            const row=delta.get(id)||(!this.error&&this.tasks.get(id));
+            if(!row||next.has(id))throw Error('任务列表待核对');
+            next.set(id,row);order.push(id);
+          }
+          if(!part.has_more)break;
+          const cursor=part.next_before;
+          if(!data.watermark||!cursor||!part.order.length||cursor.task_id!==part.order.at(-1)||cursors.has(cursor.task_id))throw Error('任务分页待核对');
+          cursors.add(cursor.task_id);
+          // First paint can show recent work, but absence is not final until the last page.
+          if(!this.ready){
+            this.tasks=new Map(next);this.order=order.slice();this.notices=data.notices;
+            this.ready=true;this.paging=true;this.changed('tasks');
+            if(epoch!==this.epoch)return;
+          }
+          part=await page(order.length,cursor,data.watermark);
+          if(!part)return;
+        }
+        if(!part.reset){data={...data,order,modified};break;}
+        if(attempt)throw Error('任务列表有更新');
+      }
+      this.watermark=data.watermark||null;
+      const dirty=receipt!==this.checkedReceipt || !this.ready || this.error || this.paging || data.modified || next.size!==this.tasks.size ||
         data.order.some((id,i)=>this.order[i]!==id) ||
         JSON.stringify(data.notices)!==JSON.stringify(this.notices) ||
         JSON.stringify(data.suggestions)!==JSON.stringify(this.suggestions);
@@ -72,10 +115,11 @@ class WorkStore {
       if(this.error)this.readUsage();
       this.tasks=next; this.order=data.order; this.notices=data.notices; this.suggestions=Array.isArray(data.suggestions)?data.suggestions:[];
       this.checkedReceipt=receipt;
-      this.error=null; this.ready=true;
+      this.error=null; this.paging=false; this.ready=true;
       if(dirty) this.changed('tasks');
     } catch(error) {
       if(epoch!==this.epoch) return;
+      this.watermark=null;this.paging=false;
       this.error=error.name==='AbortError'?'读取工作超时，连接恢复后会自动核对。':'暂时无法读取工作状态，稍后自动重试。';
       this.changed('offline');
     } finally {

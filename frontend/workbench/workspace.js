@@ -126,6 +126,7 @@ let hub = newThread();
 hub.title = workProgressLabel;
 let current = sessions.find(session => !session.work) || sessions[0];
 let dailySession = current;
+let dailyPinnedId = current.id;
 // Keep startup and every foreground refresh bounded; older messages load on demand
 // when the user scrolls to the top.
 const historyHeaders = {'X-History-Limit':'20'};
@@ -179,6 +180,7 @@ let dailyTrace = null;
 theme();
 let proactiveSessions = [];
 let proactiveCurrent = null;
+let proactivePinnedId = null;
 let proactiveLoading = false;
 let activityFingerprint = null;
 let connectionState = live ? 'connecting' : 'connected';
@@ -691,6 +693,8 @@ function displaySession(next, session) {
   proactiveNavigationEpoch++;
   area = next;
   current = session;
+  if (next === 'daily') dailySession = session;
+  if (next === 'proactive' && session.proactive) proactiveCurrent = session;
   $('#connectionRetry').hidden = next === 'proactive' || !['offline','stale'].includes(connectionState);
   busy = busyFor();
   editor.value = session.draft || '';
@@ -1091,10 +1095,11 @@ function navigate() {
 
   const main = element(conversations, 'section', '', 'nav-primary-group nav-main-group');
   conversationHeading(main, '总会话', 'M4 5.5h11a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H8l-3 2.5V13H4a2 2 0 0 1-2-2V7.5a2 2 0 0 1 2-2ZM9 3.5h10a2 2 0 0 1 2 2v5', () => setArea('daily'), '新建总会话').add.onclick = () => createMainSession();
-  if (dailySession) {
-    mainSessionRow(main, dailySession, () => setArea('daily'), pageOverlay.hidden && area === 'daily' && current === dailySession);
+  const mainPinned = sessions.find(session => String(session.id) === String(dailyPinnedId)) || dailySession;
+  if (mainPinned) {
+    mainSessionRow(main, mainPinned, () => switchMainSession(mainPinned.id), pageOverlay.hidden && area === 'daily' && current === mainPinned);
   }
-  const mainHistory = sessions.filter(session => session.id !== dailySession?.id && sessionMatches(session));
+  const mainHistory = sessions.filter(session => String(session.id) !== String(mainPinned?.id) && sessionMatches(session));
   historyDisclosure(main, '历史会话', mainHistory, (parent, session) => {
     mainSessionRow(parent, session, () => switchMainSession(session.id), pageOverlay.hidden && area === 'daily' && current === session);
   }, {emptyText:'还没有其他总会话', stateKey:'mainHistory'});
@@ -1103,11 +1108,12 @@ function navigate() {
   const chatHeading = conversationHeading(chat, '主动聊天', 'M12 20a8 8 0 1 0 0-16 8 8 0 0 0 0 16ZM8 12h.01M12 12h.01M16 12h.01', () => setArea('proactive'), '新建聊天');
   chatHeading.add.onclick = () => createProactiveChat();
   if (proactiveUnread) element(chatHeading.heading, 'span', '新', 'badge');
-  if (proactiveCurrent) {
-    const active = pageOverlay.hidden && area === 'proactive' && current === proactiveCurrent;
-    sessionRow(chat, proactiveCurrent, proactiveCurrent.title || '当前聊天', () => setArea('proactive'), active, '当前主动聊天', sessionStatus(proactiveCurrent, active));
+  const proactivePinned = proactiveSessions.find(session => String(session.id) === String(proactivePinnedId)) || proactiveCurrent;
+  if (proactivePinned) {
+    const active = pageOverlay.hidden && area === 'proactive' && current === proactivePinned;
+    sessionRow(chat, proactivePinned, proactivePinned.title || '当前聊天', () => switchProactiveSession(proactivePinned.id), active, '当前主动聊天', sessionStatus(proactivePinned, active));
   }
-  const proactiveHistory = proactiveSessions.filter(session => session.id !== proactiveCurrent?.id && sessionMatches(session));
+  const proactiveHistory = proactiveSessions.filter(session => String(session.id) !== String(proactivePinned?.id) && sessionMatches(session));
   historyDisclosure(chat, '聊天历史', proactiveHistory, (parent, session) => {
     sessionRow(parent, session, session.title || '聊天 Session', () => switchProactiveSession(session.id), pageOverlay.hidden && area === 'proactive' && current === session, '独立聊天 Session', sessionStatus(session, current === session));
   }, {emptyText:'还没有其他聊天', stateKey:'proactiveHistory'});
@@ -1148,7 +1154,11 @@ function rememberVisibleSession() {
   current.draft = editor.value;
   current.scroll = feed.scrollTop;
   current.attachments = attachments;
-  if (area === 'daily') current.reading = readingPosition();
+  if (area === 'daily') {
+    dailySession = current;
+    current.reading = readingPosition();
+  }
+  if (area === 'proactive' && current.proactive) proactiveCurrent = current;
   if (area === 'work') hub = current;
 }
 async function mainSessionAction(session, kind) {
@@ -1209,14 +1219,18 @@ async function loadProactiveSessions(selectId=null, activate=false) {
     for (const key of archivedSessions.keys()) if (key.startsWith('proactive:')) archivedSessions.delete(key);
     for (const item of data.sessions || []) if (item.archived) archivedSessions.set(`proactive:${item.id}`,{...item,proactive:true});
     const previous = new Map(proactiveSessions.map(item => [item.id,item]));
+    const pinnedEntry = proactiveSessions.find(item => String(item.id) === String(proactivePinnedId));
     proactiveSessions = (data.sessions || []).filter(item=>!item.archived).map(item =>
       Object.assign(previous.get(item.id) || {messages:[]}, item, {work:false, proactive:true}));
+    if (pinnedEntry && !proactiveSessions.some(item => String(item.id) === String(pinnedEntry.id))) {
+      proactiveSessions.push(pinnedEntry);
+    }
     const selected = selectId || data.current_session_id || proactiveCurrent?.id || proactiveSessions[0]?.id;
     // The pinned companion entry is a navigation home, not the last session the
     // user merely opened. A historical session becomes pinned only after a
     // confirmed new message (or when a new chat is explicitly created).
-    if (!proactiveCurrent || !proactiveSessions.some(item => String(item.id) === String(proactiveCurrent.id))) {
-      proactiveCurrent = proactiveSessions.find(item => String(item.id) === String(selected)) || proactiveSessions[0] || null;
+    if (!proactivePinnedId || !proactiveSessions.some(item => String(item.id) === String(proactivePinnedId))) {
+      proactivePinnedId = proactiveSessions.find(item => String(item.id) === String(selected))?.id || proactiveSessions[0]?.id || null;
     }
     if (selected && !busyFor('proactive') && (current === emptyChat || (origin === current && (area === 'proactive' || activate)))) await switchProactiveSession(selected, activate);
     else { navigate(); render(); }
@@ -3156,7 +3170,7 @@ function saveDesktop(immediate=false) {
     messages:t.messages.map(({role,content,inline})=>({role,content,inline}))}));
   window.webkit.messageHandlers.sessionState.postMessage(JSON.stringify({schema:1,area,barPreferences,layoutPreferences,tuckedTasks:Object.fromEntries(tuckedTasks),
     skillDrafts:[...skillDrafts].filter(([id,row])=>daily.get(id)?.startsWith(`$${row.name} `)),
-    selected:hub.id, mainId:dailySession?.id, opened, threads,main:[...daily],theme:$('#theme').value, sidebarHidden:document.body.classList.contains('hide-nav')}));
+    selected:hub.id, mainId:dailyPinnedId, opened, threads,main:[...daily],theme:$('#theme').value, sidebarHidden:document.body.classList.contains('hide-nav')}));
 }
 function restoreDesktop(saved) {
   if (!desktop || !window.webkit?.messageHandlers?.sessionState || !stamp) return;
@@ -3360,11 +3374,7 @@ async function stopCurrentChat() {
 async function sync(text, target, sentImages=[], requestId=null, skillVersion=null) {
   const scope = 'daily';
   if (busyFor(scope)) return;
-  // `current` is the viewed session. `dailySession` is only the pinned
-  // navigation entry and must not move when history is opened.
-  const origin = area === scope ? current : dailySession;
-  const pinnedSession = dailySession;
-  const keepPinned = Boolean(target && target !== 'new' && pinnedSession && String(pinnedSession.id) !== String(target));
+  const origin = dailySession;
   dailyTrace = null;
   traceUnavailable=false;
   setBusy(scope, true);
@@ -3418,6 +3428,11 @@ async function sync(text, target, sentImages=[], requestId=null, skillVersion=nu
     const saved = drafts.get(data.owner);
     const owner = origin.id === data.owner ? origin : {id:data.owner, title:'主会话',
       draft:saved?.text, attachments:saved?.attachments, files:saved?.files,workView:saved?.workView, workbenchOpen:saved?.workbenchOpen, reading:dailyPositions.get(data.owner)};
+    // The first bootstrap uses a local placeholder (id 0), while later
+    // history reads must preserve the already pinned session even though the
+    // viewed owner changes. Capture that distinction before replacing rows.
+    const pinnedEntry = sessions.find(item => String(item.id) === String(dailyPinnedId));
+    const pinnedWasKnown = Number(dailyPinnedId) > 0 && Boolean(pinnedEntry);
     const existingSessions = new Map(sessions.map(item => [String(item.id), item]));
     sessions.length = 0;
     for (const item of data.sessions) {
@@ -3425,11 +3440,17 @@ async function sync(text, target, sentImages=[], requestId=null, skillVersion=nu
       sessions.push(Object.assign(retained, item, {work:false}));
     }
     if (!sessions.includes(owner)) sessions.unshift(owner);
+    // Keep the pinned row available even if a bounded server session list
+    // omits it while returning the newly opened history session.
+    if (pinnedWasKnown && pinnedEntry && !sessions.some(item => String(item.id) === String(pinnedEntry.id))) {
+      sessions.push(pinnedEntry);
+    }
     applyConversationPage(owner, data);
-    // A history read keeps the existing pinned entry. A successful message
-    // (the non-target path) promotes the session the user actually used.
-    const retainedPinned = keepPinned ? sessions.find(item => String(item.id) === String(pinnedSession.id)) : null;
-    dailySession = retainedPinned || owner;
+    dailySession = owner;
+    // Opening history changes the viewed session, but never the pinned entry.
+    // Bootstrap/new-session recovery and a confirmed new message are the only
+    // paths allowed to establish or promote the pinned entry.
+    if (text || target === 'new' || !pinnedWasKnown) dailyPinnedId = owner.id;
     stamp = `${owner.id}:${data.messages.at(-1)?.id || 0}`;
     owner.notice = !desktop && data.tokens ? `本轮 ${data.tokens.toLocaleString()} Token` : '';
     if (area === scope) {
@@ -3682,11 +3703,8 @@ async function submitMaterialTask(text, sentImages) {
   }
 }
 async function sendProactive(text) {
-  // A historical companion session can receive a message while remaining in
-  // history until the server confirms the new turn. Reading it must never
-  // change navigation classification.
-  if (!live || !current?.proactive || busyFor('proactive')) return;
-  const session = current;
+  if (!live || !proactiveCurrent || current !== proactiveCurrent || busyFor('proactive')) return;
+  const session = proactiveCurrent;
   const epoch = ++chatRevision;
   const requestStamp = stamp;
   const isVisible = () => area === 'proactive' && current === session && chatRevision === epoch;
@@ -3708,7 +3726,7 @@ async function sendProactive(text) {
     session.messages = data.messages || session.messages.filter(item => !item.pending);
     session.unread = false;
     // Promotion is tied to a confirmed conversation, never to opening a row.
-    proactiveCurrent = session;
+    proactivePinnedId = session.id;
     if (!isVisible()) session.scroll = null;
     navigate();
     if (isVisible()) $('#notice').textContent = data.tokens ? `本轮 ${data.tokens.toLocaleString()} Token` : '';
@@ -5211,8 +5229,12 @@ async function decisionAction(item, extra) {
 
 async function lifecycle(task,kind) {
   const text=kind==='recover'?'确认从已保存的进度恢复任务吗？':kind==='cancel'?'停止后任务不会继续执行。确定停止吗？':kind==='retry'?'将按当前任务记录重新执行。确定继续吗？':kind==='pause'?'暂停后会保留当前进度。确定暂停吗？':'继续执行这项任务吗？';
+  const owner=current;
   if (!confirm(text)) return;
-  try { const r=await fetch('/decision',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({kind,task_id:task.id})}); if(!r.ok) throw Error(); show('工作总览'); }
+  try { const r=await fetch('/decision',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({kind,task_id:task.id})}); if(!r.ok) throw Error();
+    if(current!==owner)return;
+    if(desktop&&area==='daily')await workStore.refresh();
+    else show('工作总览'); }
   catch { $('#notice').textContent='任务状态待核实，请重新打开任务详情。'; }
 }
 
