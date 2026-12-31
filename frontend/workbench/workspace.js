@@ -4523,7 +4523,8 @@ function scheduleCreatePrompt() {
   scheduleSettings();
 }
 function scheduleTitle(plan) { return plan.spec?.title || plan.spec?.text || '未命名定时任务'; }
-const runLabels = {...states, partial:'部分完成', reminded:'已提醒', missed:'已错过'};
+const noticeLabels={pending:'待通知',queued:'正在通知',shown:'已提交通知',suppressed:'未弹窗',failed:'桌面通知失败',unknown:'通知结果未知',unavailable:'桌面通知不可用'};
+const runLabels = {...states, partial:'部分完成', reminded:'已记录提醒', missed:'已错过'};
 const deliveryLabels = {pending:'待发送',sending:'发送中',sent:'已发送',failed:'发送失败',unknown:'发送结果未知，请先核对微信',revoked:'授权已失效'};
 function openReport(path,plan_id,due) {
   if (area === 'proactive') setArea('daily');
@@ -4627,8 +4628,9 @@ function renderScheduleHistory(parent, plans, selected) {
         const tone = ['failed','missed'].includes(run.status)?'failed':run.status==='completed'?'active':'';
         element(row,'span',runLabels[run.status] || '待核对',`schedule-row-status ${tone}`);
         const actions = element(row,'div','','schedule-actions');
-        if (run.delivery==='local') element(actions,'span',run.reminder || Object.keys(run.documents).length ? '本机已保存' : '原文件已移动或不可用','schedule-last');
-        if (run.reminder && ['failed','unavailable','unknown'].includes(run.notice)) element(actions,'span',run.notice==='unknown'?'桌面通知状态未知':'未能显示桌面通知');
+        const local=run.delivery==='local'?(run.reminder||Object.keys(run.documents).length?'本机已保存':'原文件已移动或不可用'):null;
+        const delivery=[local,noticeLabels[run.notice]].filter(Boolean).join(' · ');
+        if(delivery)element(actions,'span',delivery,'schedule-last');
         if (deliveryLabels[run.wechat_status]) element(actions,'span','微信 · '+deliveryLabels[run.wechat_status]);
         if (run.wechat_status==='failed') button(actions,'重新发送',async e=>{
           const item=e.currentTarget;item.disabled=true;
@@ -4978,7 +4980,7 @@ async function detail(task) {
 if (live) {
   loadWechatState();
   sync().finally(async()=>{ await loadProactiveSessions(); if (!window.webkit?.messageHandlers?.loadSession) await reconcileThreads(); window.webkit?.messageHandlers?.loadSession?.postMessage('ready'); await pollActivity(); if (initialTask) { const task = lastActivityTasks.find(item=>String(item.id)===initialTask); if (task) openTask(task); } });
-  setInterval(pollActivity, 12000);
+  setInterval(()=>{pollActivity();if(desktop&&!document.hidden)refreshHealth();}, 12000);
   if(desktop)setInterval(refreshLibraryBadge, 45000);
   setInterval(loadWechatSessionSnapshot, 12000);
   setInterval(pollConversation, 1500);
@@ -5423,6 +5425,87 @@ async function editAutomaticBudget(host,budget) {
     if(host.isConnected)show('设置');
   } catch {element(host,'p','未能确认额度，请刷新核对。');}
 }
+const channelNames={scheduler:'任务派发',calendar:'定时任务',companion:'主动聊天',memory:'记忆整理',
+  'memory-maintenance':'记忆维护',backup:'本机备份','work-observer':'工作观察','desktop-notices':'桌面通知',
+  'system-maintenance':'系统维护','wechat-typing':'微信输入状态','wechat-proactive':'微信主动消息',
+  'wechat-poll':'微信接收','wechat-dispatch':'微信发送','wechat-documents':'微信文件处理'};
+const channelStates={registered:'待启动',starting:'启动中',running:'运行中',waiting:'等待下次检查',paused:'已暂停',
+  recovering:'恢复中',circuit_open:'等待重试',probing:'核对中',isolated:'已隔离',cancelling:'停止中',
+  previously_interrupted:'上次中断',cancelled:'已取消',disabled:'未启用',stopped:'已停止'};
+const restartingChannels=new Set();
+let healthRequest;
+async function refreshHealth() {
+  const hosts=()=>[...document.querySelectorAll('[data-health]')].filter(node=>!node.closest('details:not([open])'));
+  if(healthRequest||!hosts().length)return;
+  healthRequest=desktopRequest('/runtime/background',null,AbortSignal.timeout(8000));
+  try {
+    const data=await healthRequest;
+    for(const host of hosts())renderHealth(host,data);
+  } catch {
+    for(const host of hosts())if(host.dataset.health==='summary'){
+      host.lastHealth=null;
+      host.textContent='后台状态暂时无法核对，稍后自动刷新。';
+    }
+  } finally {healthRequest=null;}
+}
+function renderHealth(host,data) {
+  const summary=host.dataset.health==='summary';
+  const issues=data.issues||[];
+  const signature=JSON.stringify([data.alive,data.summary,data.storage,issues]);
+  let details=host.querySelector('details');
+  if(host.lastHealth!==signature){
+    host.lastHealth=signature;
+    host.replaceChildren();
+    if(summary){
+      consoleLine(host,'后台服务',data.alive?data.summary:'待核对');
+      consoleLine(host,'本机存储',({normal:'正常',warning:'空间偏低',maintenance:'备份空间不足',danger:'空间不足'})[data.storage]);
+    }
+    renderHealthIssues(host,issues);
+    if(details)host.append(details);
+  }
+  if(!summary)return;
+  if(!data.workers?.length){details?.remove();return;}
+  if(!details){
+    details=element(host,'details');
+    element(details,'summary');
+    element(details,'div');
+  }
+  details.firstElementChild.textContent=`后台运行详情 · ${data.workers.length} 项`;
+  const rows=details.lastElementChild;
+  rows.replaceChildren();
+  for(const worker of data.workers){
+    const result=worker.business||{};
+    const info=[channelStates[worker.status]||'待核对'];
+    if(result.queued)info.push(`排队 ${result.queued}`);
+    if(result.overdue)info.push(`逾期 ${result.overdue}`);
+    if(result.success_at)info.push('最近成功 '+shortTime(result.success_at));
+    const failure=Math.max(result.failure_at||0,worker.last_failure_at||0);
+    if(failure)info.push('最近异常 '+shortTime(failure));
+    const delay=worker.retry_in??worker.next_check_in;
+    if(delay!=null)info.push(`约 ${Math.ceil(delay)} 秒后${worker.retry_in!=null?'重试':'检查'}`);
+    consoleLine(rows,channelNames[worker.name]||'后台服务',info.join(' · '));
+  }
+}
+function renderHealthIssues(host,issues) {
+  for(const issue of issues){
+    const text=element(host,'p',`${channelNames[issue.name]||issue.title} · ${issue.message}${issue.suggestion}`);
+    if(!issue.requires_action||!['paused','cancelled','previously_interrupted'].includes(issue.status)||!Object.hasOwn(channelNames,issue.name))continue;
+    const action=button(text,'恢复服务',async()=>{
+      if(restartingChannels.has(issue.name))return;
+      restartingChannels.add(issue.name);action.disabled=true;
+      try {
+        await desktopRequest(`/runtime/background/${issue.name}/restart`,{},AbortSignal.timeout(8000));
+      } catch {action.textContent='状态待核对';}
+      finally {
+        restartingChannels.delete(issue.name);
+        action.disabled=false;
+        if(healthRequest)await healthRequest.catch(()=>{});
+        await refreshHealth();
+      }
+    });
+    action.disabled=restartingChannels.has(issue.name);
+  }
+}
 async function consoleSection(host,section) {
   host.replaceChildren();
   const content=element(host,'div','读取中…','console-content');
@@ -5432,7 +5515,9 @@ async function consoleSection(host,section) {
     content.replaceChildren();
     const line=(label,value)=>consoleLine(content,label,value);
     if (section==='system') {
-      line('后台服务',data.workers);
+      const health=element(content,'section','核对后台服务…','health-summary');
+      health.dataset.health='summary';
+      refreshHealth();
       line('沙箱',sandboxStates[data.sandbox]?.[0]);
       line('数据库',data.database==='readable'?'可读取':'待核对');
       line('自动备份',data.automatic==null?null:data.automatic?'已开启':'已关闭');

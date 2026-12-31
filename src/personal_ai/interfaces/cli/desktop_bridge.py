@@ -851,6 +851,8 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 return self.reply((directory / self.path[1:]).read_bytes(), mime)
             if self.path not in ('/', '/workspace.js') and not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
+            if self.path == '/runtime/background':
+                return self.workbench_data()
             if re.fullmatch(r'/(?:main-conversation|proactive-chat/session|runtime/tasks)/[1-9][0-9]{0,18}/usage'
                             r'|/main-conversation/[1-9][0-9]{0,18}/tasks/[1-9][0-9]{0,18}/requirements'
                             r'|/runtime/(?:project-permissions(?:\?.*)?|smart-trust\?desktop_mode=(?:auto|full))'
@@ -1024,6 +1026,8 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
         def do_POST(self):
             if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
                 return self.send_error(403)
+            if re.fullmatch(r'/runtime/background/[a-z][a-z-]{0,47}/restart', self.path):
+                return self.workbench_data(write=True)
             if re.fullmatch(r'/main-conversation/[1-9][0-9]{0,18}/(?:work-snapshot|tasks/[1-9][0-9]{0,18}/'
                             r'(?:requirements|choice|initial-authorization))|/runtime/project-permissions|/runtime/work-notices/(?:read|preferences)|/runtime/work-observations/control|/runtime/schedules/library/(?:query|read)', self.path):
                 return self.workbench_data(write=True)
