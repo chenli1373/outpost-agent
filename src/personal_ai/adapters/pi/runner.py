@@ -161,6 +161,7 @@ class WorkRoute(BaseModel):
     quote: str | None = Field(default=None, min_length=1, max_length=2000, pattern=r'\S')
     topics: list[Annotated[str, Field(min_length=1, max_length=100, pattern=r'\S')]] | None = Field(default=None, min_length=2, max_length=8)
     scope: Literal['all', 'focused', 'previous', 'latest'] | None = None
+    recent_count: int | None = Field(default=None, ge=1, le=8, strict=True)
     state: Literal['active', 'attention', 'paused', 'completed', 'failed', 'blocked', 'running', 'cancelled'] | None = None
     days_ago: int | None = Field(default=None, ge=0, le=36500, strict=True)
     operation: Literal['inspect', 'summarize', 'pause', 'resume', 'retry',
@@ -169,6 +170,9 @@ class WorkRoute(BaseModel):
 
     @model_validator(mode='after')
     def validate_route(self):
+        if self.recent_count is not None and (self.operation not in {'inspect', 'summarize'} or self.topics
+                                              or self.scope not in {None, 'latest'}):
+            raise ValueError('最近数量只能用于只读查询，不与多主题、全部或焦点定位混用')
         if self.topics and (self.operation not in {'inspect', 'summarize'} or self.target.strip()
                             or self.scope not in {None, 'latest', 'all'}):
             raise ValueError('多个主题只能用于只读查询，不能同时指定单个目标或焦点')

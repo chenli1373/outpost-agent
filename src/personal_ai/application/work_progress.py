@@ -202,6 +202,7 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
     """Only resolve a model-supplied selector against the authorized task snapshot."""
     intent = suggestion
     topics = None
+    recent_count = None
     missing_topics = 0
     rows = [] if intent in {'create', 'approve'} else [dict(t) for t in tasks]
     if route and route.workspace:
@@ -222,6 +223,8 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
         references = _query_references(text) if query else text
         numbers = set(re.findall(r'[#＃]([1-9][0-9]*)', references))
         topics = route.topics if query else None
+        if query and not numbers and not topics:
+            recent_count = getattr(route, 'recent_count', None)
         if numbers and not topics:
             rows = [t for t in rows if str(t['id']) in numbers]
             if intent in {'inspect', 'summarize'}:
@@ -297,7 +300,7 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
         elif scope == 'previous':
             rows = sorted((t for t in rows if t.get('focus_order') and not t.get('focused')),
                           key=lambda t: t['focus_order'], reverse=True)[:1]
-        elif scope == 'latest':
+        elif scope == 'latest' and recent_count is None:
             rows = rows[:1]
         if route.state == 'active':
             rows = [t for t in rows if t['status'] not in TERMINAL]
@@ -305,9 +308,11 @@ def preview(text, tasks, runtime, *, suggestion, route=None, current_directory=N
             rows = [t for t in rows if t['status'] in ATTENTION or t.get('needs_decision')]
         elif route.state:
             rows = [t for t in rows if t['status'] == route.state]
+    if recent_count is not None:
+        # 最近 N 项是明确的查询集合，不能用更早的完成项替换集合内未完成的工作。
+        rows = rows[:recent_count]
     if intent == 'summarize':
-        # 汇总显式编号不能静默丢掉未完成项；保留用户指定的状态过滤和可见范围。
-        if route and numbers and any(t['status'] != 'completed' for t in rows):
+        if route and (numbers or recent_count) and any(t['status'] != 'completed' for t in rows):
             intent = 'inspect'
         else:
             rows = [t for t in rows if t['status'] == 'completed']
@@ -475,7 +480,9 @@ class WorkConfirmation:
             views = []
             for row in plan['candidates']:
                 view = dict(task_id=row['id'], revision=row.get('result_revision'), status=row['status'])
-                if row['status'] in ATTENTION and (reason := row.get('blocker_text') or work_failure_message(row.get('blocker'))):
+                if row['status'] == 'blocked' and row.get('blocker') == 'user_input_required':
+                    view['needs_input'] = True
+                elif row['status'] in ATTENTION and (reason := row.get('blocker_text') or work_failure_message(row.get('blocker'))):
                     view['failure_reason_text'] = reason
                 views.append(view)
             candidates['views'] = views
