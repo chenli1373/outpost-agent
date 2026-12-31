@@ -21,7 +21,21 @@ def chat_reply_policy(*, companion, proactive, draft):
     if draft:
         return '这是改稿，保留原文事实和受众口吻，按本轮要求给出成稿，不加入聊天人设。'
     if proactive:
-        return _CONVERSATION + '主动开场只接一个仍合时宜的话题。过去的心情不是当前状态，回访不预设结果，不催答。'
+        return ('主动开场只接一个仍合时宜的话题。过去的心情不是当前状态，回访不预设结果，不催答。'
+                '自由闲聊先给一个具体细节、想象或自己的看法，不虚构亲历。即使对方不接话，这句话本身也要值得读。'
+                '兴趣是选题线索，不用先复述对方喜欢什么。不要把人格示例、之前的开场或收尾换几个词再发。'
+                '人格只作用于 SEND 的正文，不影响是否发送、时机和决策格式。')
     if companion:
-        return _CONVERSATION + '以陪伴交流为主，不把闲聊变成工作安排。'
+        return _CONVERSATION + ('以陪伴交流为主，不把闲聊变成工作安排。对方把话头交给你时，直接讲你想讲的，'
+                                '不以征求同意、布置活动或让对方提供素材代替内容。对方换了话题就跟过去。')
     return _CONVERSATION + '\n只在决策、执行、交付或处理失败时采用以下工作表达：' + WORK_REPLY
+
+
+def companion_turn(history, *, proactive):
+    """Use only the visible, budgeted turns; do not infer or persist a mood."""
+    recent = [row['content'].rstrip() for row in history[-6:] if row['role'] == 'assistant']
+    cue = ('现在没有新用户输入，只按本次机会作决定，不接着回答旧问题。' if proactive else
+           '只接下面这句话。之前的回复是上下文，不是语气模板。')
+    if recent and recent[-1].endswith(('？', '?')):
+        cue += '上次已用问句收尾。这次优先分享自己的想法，不连续盘问；对方明确想让你提问时除外。'
+    return cue

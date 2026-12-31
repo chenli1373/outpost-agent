@@ -7,7 +7,7 @@ from ..persistence.repositories import companion_access
 from . import dream_dialogue, personal_controls, memory_dialogue
 from .work_progress import ACTIONS, ATTENTION, DISPLAY_POLICIES, PRIORITY_ACTIONS, PRIORITY_LABELS, confirmation_instruction, work_failure_message
 from .project_work import ProjectWork
-from .response_policy import chat_reply_policy
+from .response_policy import chat_reply_policy, companion_turn
 from ..personalization.persona import ChatPersona, PersonaStore
 
 
@@ -546,7 +546,15 @@ async def generate_proactive_chat(records, runner, *, model, persona='', chat_pe
         def render():
             # 当前输入与历史分开，不能把旧委托、工具结果或助手自述当成本轮执行证据。
             prior, current = history, ''
-            if workspace_chat and delegation_routes is not None and previous and previous['role'] == 'user':
+            if proactive_session:
+                if source == 'reply':
+                    if not history or history[-1]['id'] != previous['id']:
+                        raise StateConflict('本轮输入已变化，请重新提交。')
+                    prior = history[:-1]
+                current = '\n' + companion_turn(prior, proactive=source == 'proactive')
+                if source == 'reply':
+                    current += '\n本轮用户输入：' + json.dumps(history_item(history[-1]), ensure_ascii=False)
+            elif workspace_chat and delegation_routes is not None and previous and previous['role'] == 'user':
                 if not history or history[-1]['id'] != previous['id']:
                     raise StateConflict('本轮输入已变化，请重新提交。')
                 prior = history[:-1]
@@ -737,7 +745,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', chat_pe
                 records.settle_silently(generation, decision, check_memory)
                 return None
             text = decision.text
-            if network.executed and not network.verified:
+            if not decision.grounded(opportunity) or (network.executed and not network.verified):
                 records.settle_silently(generation, Decision(candidate=decision.candidate,
                                          action='SKIP', reason='weak'), check_memory)
                 return None
