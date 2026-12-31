@@ -584,8 +584,7 @@ class RuntimeStore:
         self.inputs = SessionInputs(store)
         self.dependencies = WorkDependencies(self)
 
-    @staticmethod
-    def _source_file_snapshot(db, task_id, reply, name):
+    def _source_file_snapshot(self, db, task_id, reply, name):
         """按回执对应的输入区间取已交付快照，不打开工作目录或同名文件。"""
         session, result = reply['session_id'], reply['artifact_id']
         # 以唯一的回复写入事件封闭区间，不能跨过上一轮结束事件查找输入。
@@ -604,14 +603,18 @@ class RuntimeStore:
         first, _, input_id, watermark = start
         if (input_id is None) != (watermark is None) or (input_id is not None and input_id >= reply['message_id']):
             raise StateConflict('无法核对该版本的文件范围。')
+        # A clarification may span multiple inputs. Reuse only the exact files
+        # validated for this reply, not every draft since the original request.
+        detail = json.loads(db.execute('SELECT detail FROM runtime_events WHERE id=?', (first,)).fetchone()[0])
+        carried = self.carried_deliveries(task_id, detail, db=db)
         # 历史输入未记水位时，仅承认同一 Worker 在该区间明确记录的文件写入。
         rows = db.execute("""SELECT a.id,a.status,f.path,f.sha256 FROM runtime_artifacts a
             JOIN runtime_file_snapshots f ON f.artifact_id=a.id
             WHERE a.task_id=? AND a.session_id=? AND a.kind='runtime_file' AND a.id<?
-            AND (a.id>? OR (? IS NULL AND a.id IN (
+            AND (a.id IN (SELECT value FROM json_each(?)) OR a.id>? OR (? IS NULL AND a.id IN (
                 SELECT json_extract(detail,'$.artifact_id') FROM runtime_events
                 WHERE task_id=? AND session_id=? AND type='artifact_written' AND id>? AND id<?)))
-            ORDER BY a.id""", (task_id, session, result, watermark, watermark, task_id, session, first, stop))
+            ORDER BY a.id""", (task_id, session, result, json.dumps(sorted(carried)), watermark, watermark, task_id, session, first, stop))
         # 同一轮多次修改同一路径时，只能引用最后一次写入，不能退回中间稿。
         files = {r['path']: r for r in rows if not name or Path(r['path']).name == name}
         if not files:
@@ -673,6 +676,16 @@ class RuntimeStore:
                     or self.permission_broker(task_id, db=db).effective_state not in {'authorized', 'declared'}):
                 raise StateConflict('来源成果不可用或已经变化，请核对任务与版本。')
             data = {'result': row['content']}
+            handoff = db.execute('''SELECT detail FROM runtime_events WHERE task_id=? AND session_id=?
+                AND type='worker_handoff' AND json_extract(detail,'$.artifact_id')=? ORDER BY id DESC LIMIT 1''',
+                (task_id, row['session_id'], row['artifact_id'])).fetchone()
+            if handoff:
+                packet = json.loads(handoff[0])
+                if sha256(row['content'].encode()).hexdigest() != packet['response_sha256']:
+                    raise StateConflict('来源回复校验失败，不能继续引用。')
+                # A text dependency is not permission to copy other files, paths or tool logs.
+                data['handoff'] = {'revision': packet['revision'], 'version': row['version'],
+                                   'verified_outputs': len(packet['outputs']), 'includes_file_content': False}
             binding = {}
             if source_file is not None:
                 file, number, digest = self._source_file_snapshot(db, task_id, row, source_file)
@@ -2835,6 +2848,13 @@ class RuntimeStore:
             if revision:
                 evidence['task_revision'] = revision[0]
                 db.execute('UPDATE runtime_tasks SET result_revision=? WHERE id=?', (revision[0], task_id))
+                if self.inputs.has_work_receipt(task_id, session_id, db=db):
+                    from .work_snapshot import verified_delivery
+                    checked = verified_delivery(db, task_id, revision[0])
+                    self._event(db, task_id, session_id, 'worker_handoff', {
+                        'artifact_id': artifact['id'], 'revision': revision[0], 'version': version,
+                        'response_sha256': sha256(text.encode()).hexdigest(),
+                        'outputs': [number for _, number in checked.matched]})
             self._event(db, task_id, session_id, 'artifact_written', evidence)
             self._finish(db, task_id, session_id, 'completed', 'model_stop', now)
             dispatch = db.execute('''SELECT id,detail FROM runtime_events WHERE task_id=? AND session_id=?

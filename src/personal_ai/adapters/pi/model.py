@@ -29,6 +29,7 @@ from ...domain.calls import (
 from ...domain.recovery import Corrections, Recovery, ToolFailure, ToolRecovery, recovery_for
 from ...domain.session import Message
 from ...domain.usage import TOKEN_FIELDS
+from ...persistence.repositories import edit_checkpoint
 from ...persistence.repositories.runtime import GLOBAL_WORK_RULES, PROJECT_WORK_RULES, GenerationReplaced, RuntimeStore
 from ...policy.approval_flow import current_review, reviewing
 from ...policy.permissions import WEB_FETCH_ONCE, WEB_SEARCH_ONCE, ToolDecision
@@ -692,7 +693,8 @@ class PiModelAdapter:
         else:
             guidance += '请仅提议这些工具，每次执行仍需经过参数与权限审查。'
         if self.work_assignment and 'write' in self._active_tools:
-            guidance += ('普通文件的读取、新建、修改分别使用 read、write、edit，不要用 bash 探测路径或代替文件工具。'
+            guidance += ('仅用户明确要求撤销本任务上一次文件编辑时，使用 edit(path, restorePrevious=true, edits=[])。不能猜测旧内容或绕过检查点冲突。'
+                         '普通文件的读取、新建、修改分别使用 read、write、edit，不要用 bash 探测路径或代替文件工具。'
                          '有先后顺序的操作逐步执行，收到前一步成功回执后再提议下一步。')
         if self.work_assignment and capabilities and self._runtime is not None:
             scopes = []
@@ -1311,12 +1313,26 @@ class PiModelAdapter:
                 and arguments.get('path') == approval['path'] and isinstance(arguments.get('content'), str)):
             arguments = {**arguments, 'content': approval['content']}
             call = ToolCall(call.id, name, arguments)
+        inverse = None
         if name == 'edit' and isinstance(arguments, dict):
             edits = arguments.get('edits')
+            if arguments.get('restorePrevious') is True:
+                path = arguments.get('path')
+                if (edits != [] or not isinstance(path, str) or not self.work_assignment or not self._permission
+                        or self._permission.unattended or not self._permission.project_root
+                        or not Path(path).is_relative_to(self._permission.project_root) or '..' in Path(path).parts
+                        or not self._permission.review(call, binding).allowed
+                        or self._policy.replay_read_digests is not None):
+                    return self._deny(call, 'edit_checkpoint_unavailable')
+                inverse = edit_checkpoint.previous(self._runtime, self._task_id, self._session_id, path)
+                if not inverse:
+                    self._tool_stop_reason = 'edit_checkpoint_unavailable'
+                    return self._deny(call, self._tool_stop_reason)
+                edits = [{'oldText': inverse.old_text, 'newText': inverse.new_text}]
             if not isinstance(edits, list) or len(edits) != 1 or not isinstance(edits[0], dict):
                 return self._invalid_call(call, 'edit_requires_single_replacement')
             edit = edits[0]
-            arguments = {**arguments, 'old_text': edit.get('oldText'), 'new_text': edit.get('newText')}
+            arguments = {**arguments, 'edits': edits, 'old_text': edit.get('oldText'), 'new_text': edit.get('newText')}
             call = ToolCall(call.id, name, arguments)
         schema_error = self._turn_registry.validate(call, binding)
         if schema_error:
@@ -1478,6 +1494,9 @@ class PiModelAdapter:
         decision = self._policy.review(call, binding, require_existing_read=name == 'read',
                                        verified_skill_resource=verified_skill_resource,
                                        **({'approved_overwrite': overwrite} if overwrite else {}))
+        if inverse and not inverse.matches(decision.edit_preview):
+            self._tool_stop_reason = 'edit_checkpoint_changed'
+            return self._deny(call, self._tool_stop_reason)
         if decision.project_check:
             review.reason = 'sandbox_check'
         if decision.office_argv:
@@ -1540,6 +1559,11 @@ class PiModelAdapter:
                     project_file.update({key: decision.edit_preview[key] for key in ('before_sha256', 'after_sha256')})
         if name == 'read' and 'depth' in arguments and not permission.directory:
             return self._invalid_call(call, 'depth_requires_directory')
+        if inverse:
+            if not project_file or root != self._permission.project_root:
+                return self._deny(call, 'edit_checkpoint_unavailable')
+            project_file['restoreText'] = inverse.new_text
+            decision = replace(decision, edit_preview={**decision.edit_preview, 'restores_call': inverse.source})
         projection = name == 'read' and (permission.directory or 'query' in arguments)
         if projection:
             if (not browse or project_file is None or root != self._permission.project_root

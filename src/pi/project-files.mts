@@ -7,7 +7,7 @@ import { createEditToolDefinition, createReadToolDefinition, createWriteToolDefi
 import { registerCreateOnlyWrite, type ApprovedOverwrite } from './create-only-write.mts';
 
 export type ProjectFile = { root: string; identity: string; path: string;
-  listing?: string; listingInfo?: Record<string, unknown>; before_sha256?: string | null; after_sha256?: string };
+  restoreText?: string; listing?: string; listingInfo?: Record<string, unknown>; before_sha256?: string | null; after_sha256?: string };
 const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const digest = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
 
@@ -67,13 +67,21 @@ export function registerProjectFiles(pi: ExtensionAPI, names: string[], files: M
           detectImageMimeType: () => detectSupportedImageMimeTypeFromFile(`/proc/self/fd/${file.fd}`) },
       }).execute(id, input, ...args));
     } });
-    if (tool.name === 'edit') pi.registerTool({ ...edit, async execute(id, input, ...args) {
+    if (tool.name === 'edit') pi.registerTool({ ...edit,
+      parameters: { ...edit.parameters, properties: { ...edit.parameters.properties,
+        restorePrevious: { type: 'boolean', description: '仅用户明确要求撤销本任务上次编辑时设 true，edits 传空数组。' } } },
+      async execute(id, input, ...args) {
       const scope = files.get(id);
       if (!scope) return edit.execute(id, input, ...args);
       files.delete(id);
       return withProjectFile(scope, false, true, async file => {
         const before = await file.readFile();
         if (digest(before) !== scope.before_sha256) throw new Error('编辑目标内容已变化');
+        // Only Python's reviewed inverse can supply text. The normal edit still
+        // verifies the live bytes and the approved result before writing.
+        if (scope.restoreText !== undefined) {
+          input = { path: input.path, edits: [{ oldText: before.toString('utf8').replace(/^\uFEFF/, ''), newText: scope.restoreText }] };
+        }
         return createEditToolDefinition(process.cwd(), { operations: {
           async access() {}, async readFile() { return before; },
           async writeFile(_path, content) {
