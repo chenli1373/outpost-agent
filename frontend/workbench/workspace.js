@@ -1801,16 +1801,38 @@ function render() {
   navigate();
 }
 const sandboxStates = {
-  standby:['已释放','released'], warming:['准备中','waiting'], warm:['空闲','ready'],
+  standby:['已释放','released'], warming:['准备中','waiting'], running:['执行中','active'], warm:['空闲','ready'],
   releasing:['释放中','waiting'], unavailable:['不可用','error'], disabled:['未启用','released']
 };
+let sandboxPollTimer = null;
+let sandboxPollTarget = null;
+let sandboxPollRequest = 0;
 async function updateSandbox(status) {
+  if (!status?.isConnected) return;
+  const request = ++sandboxPollRequest;
   let data;
-  try { data = await desktopRequest('/console/sandbox', null, AbortSignal.timeout(5000)); } catch {}
-  if (!status.isConnected) return;
+  try { data = await desktopRequest('/console/sandbox', null, AbortSignal.timeout(5000)); }
+  catch { data = {status:'unavailable'}; }
+  // 旧请求不能覆盖较新的状态；任务执行期间也要显示 warming/running/warm，
+  // 不能因为工作台的活动刷新被 busy 短路而一直停留在初始“已释放”。
+  if (!status.isConnected || request !== sandboxPollRequest) return;
   const [label,tone]=sandboxStates[data?.status] || ['待核对','waiting'];
   status.lastChild.textContent=label;
   status.className=`environment-header-status ${tone}`;
+}
+function watchSandbox(status) {
+  sandboxPollTarget = status;
+  if (sandboxPollTimer) clearInterval(sandboxPollTimer);
+  updateSandbox(status);
+  sandboxPollTimer = setInterval(() => {
+    if (!sandboxPollTarget?.isConnected) {
+      clearInterval(sandboxPollTimer);
+      sandboxPollTimer = null;
+      sandboxPollTarget = null;
+      return;
+    }
+    if (!document.hidden) updateSandbox(sandboxPollTarget);
+  }, 1500);
 }
 async function taskRecords(host,task) {
   host.replaceChildren();
