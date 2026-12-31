@@ -20,6 +20,9 @@ def _file_topics(text):
     return {match[1] for match in _FILE_PATH.finditer(text)}
 
 
+_RECENT = r'(?:刚才|刚刚|上一(?:份|个|项|条|轮))'
+
+
 class ProjectWork:
     def __init__(self, runtime: RuntimeStore, launch_directory: Path | None):
         self.runtime = runtime
@@ -175,6 +178,45 @@ class ProjectWork:
         hits = [row for row in candidates if matches(row.get('display_title') or row['title'])]
         return hits[0] if len(hits) == 1 else None
 
+    @staticmethod
+    def refers_back(prompt):
+        return bool(re.search(_RECENT, prompt) and not re.search(r'[#＃][0-9]', prompt) and not _file_topics(prompt))
+
+    @staticmethod
+    def recent_reference(prompt, target, candidates, previous, *, literal):
+        """上轮唯一任务是指代依据，而不是用来打破同名任务平局的排序信号。"""
+        if not previous or not ProjectWork.refers_back(prompt):
+            return None
+        prior = next((r for r in candidates if r['id'] == previous), None)
+        if not prior or prior.get('permission_state') not in ('declared', 'authorized'):
+            return None
+        # 纯指代没有独立标题，不要拿“文件”或“任务”在历史标题中做子串匹配。
+        reference = re.search(_RECENT + r'(?:生成|写好|完成|做|发|给我)?的?(?:那|这)?[一]?[份个项条]?(?:文件|文档|表格|成果|任务|工作|结果|清单)', prompt)
+        if reference and (not target or target in reference[0]):
+            return prior
+        if literal or len(target) < 5:
+            return None
+        subject = re.sub('^' + _RECENT + r'的?(?:那|这)?[份个项条]?', '', target)
+        if not 5 <= len(subject) <= 60:
+            return None
+        hit = ProjectWork.abbreviated_title(subject, candidates)
+        if hit:
+            return prior if hit['id'] == previous else None
+        # 改称交付物时只接受紧跟回指的主体。主体须同时出现在原始要求和展示标题，
+        # 在完整候选中唯一；其他任务也命中时不按相似度或更新时间替用户选。
+        if not re.search(_RECENT + r'的?(?:那|这)?[份个项条]?' + re.escape(subject), prompt):
+            return None
+        display = prior.get('display_title') or ''
+        for end in range(len(subject), len(subject) // 2, -1):
+            anchor = subject[:end]
+            if anchor not in display or anchor not in prior['title']:
+                continue
+            if any(anchor in (r.get('display_title') or '') or anchor in r['title']
+                   for r in candidates if r['id'] != previous):
+                return None
+            return prior
+        return None
+
     def resolve_work(self, route, candidates, boundary, *, previous_task=None):
         """Resolve against the submission snapshot, never the truncated choice list."""
         prompt, target = route['fragment'], route.get('target', '').strip()
@@ -206,14 +248,11 @@ class ProjectWork:
                 matches = (named & literal) or related or (named if source or not target else set())
             elif source or paths:
                 return None
+        if (route.get('action') == 'resume' and not source and not _file_topics(prompt)):
+            if recent := self.recent_reference(prompt, target, candidates, previous_task, literal=matches):
+                return recent
         if len(matches) == 1:
             return next(r for r in candidates if r['id'] in matches)
-        # 只在原文明确回指、上一轮唯一派发与完整候选集相互印证时接受简称。
-        if (not matches and previous_task and route.get('action') == 'resume' and target and not source
-                and not _file_topics(prompt) and re.search(r'刚才|刚刚|上一(?:份|个|项|条|轮)', prompt)):
-            hit = self.abbreviated_title(target, candidates)
-            if hit and hit['id'] == previous_task and hit.get('permission_state') in ('declared', 'authorized'):
-                return hit
         return None
 
     @staticmethod

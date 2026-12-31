@@ -190,6 +190,10 @@ class Store:
                 );
                 CREATE INDEX IF NOT EXISTS conversation_decision_status
                     ON conversation_decisions(status, created_at);
+                CREATE INDEX IF NOT EXISTS desktop_work_acknowledgement
+                    ON conversation_decisions(json_extract(response_json,'$.message_id'))
+                    WHERE entry='desktop' AND status='completed' AND json_valid(response_json)
+                    AND json_extract(response_json,'$.work_task.task_id') IS NOT NULL;
                 CREATE TABLE IF NOT EXISTS conversation_pending_context (
                     context_id TEXT PRIMARY KEY,
                     owner TEXT NOT NULL,

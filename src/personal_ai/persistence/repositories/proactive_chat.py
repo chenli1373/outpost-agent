@@ -2061,15 +2061,37 @@ class ProactiveChatRecords(WorkContext):
             return work_identity.requirement_context(conn, row[0], task) if row else None
 
     @staticmethod
-    def previous_dispatch(db, receipt):
+    def previous_dispatch(db, receipt=None, *, origin=None):
         """上一个用户轮次实际受理的唯一工作，不以全局任务顺序或异步完工时间推断。"""
-        rows = db.execute("""SELECT l.task FROM work_dispatch_operations current
-            JOIN main_conversation_messages u ON u.id=current.origin AND u.role='user'
+        if origin is None:
+            row = db.execute('SELECT origin FROM work_dispatch_operations WHERE receipt=?', (receipt,)).fetchone()
+            if not row:
+                return None
+            origin = row[0]
+        rows = db.execute("""SELECT l.task FROM main_conversation_messages u
             JOIN work_dispatch_operations prior ON prior.origin=(SELECT max(id) FROM main_conversation_messages
                 WHERE session_id=u.session_id AND role='user' AND id<u.id)
             JOIN main_conversation_messages r ON r.id=prior.receipt AND r.session_id=u.session_id AND r.id<u.id
             LEFT JOIN main_work_tasks l ON l.receipt=r.id AND prior.status='accepted'
-            WHERE current.receipt=? LIMIT 2""", (receipt,)).fetchall()
+            WHERE u.id=? AND u.role='user' LIMIT 2""", (origin,)).fetchall()
+        if rows:
+            return rows[0][0] if len(rows) == 1 else None
+        # 点选澄清卡时原派发才被受理，选择轮没有新的派发。只认紧邻的同会话
+        # 用户轮次和结构化确认，不能从提示文字、完成时间或全局最近任务推断。
+        rows = db.execute("""WITH turn AS (
+            SELECT u.session_id,u.id AS stop,(SELECT max(id) FROM main_conversation_messages
+                WHERE session_id=u.session_id AND role='user' AND id<u.id) AS start
+            FROM main_conversation_messages u WHERE u.id=? AND u.role='user')
+            SELECT l.task FROM turn JOIN main_conversation_messages ack ON ack.session_id=turn.session_id
+                AND ack.id>turn.start AND ack.id<turn.stop AND ack.role='assistant' AND ack.source='reply'
+            JOIN conversation_decisions d ON json_extract(d.response_json,'$.message_id')=ack.id
+            JOIN work_dispatch_operations prior ON prior.receipt=json_extract(d.response_json,'$.work_task.receipt')
+                AND prior.status='accepted' AND prior.receipt<turn.start
+            JOIN main_conversation_messages r ON r.id=prior.receipt AND r.session_id=turn.session_id
+            JOIN main_work_tasks l ON l.receipt=r.id AND l.task=json_extract(d.response_json,'$.work_task.task_id')
+            WHERE d.entry='desktop' AND d.status='completed' AND json_valid(d.response_json)
+                AND json_extract(d.response_json,'$.work_task.task_id') IS NOT NULL
+                AND json_extract(d.target_json,'$.conversation_id')=turn.session_id LIMIT 2""", (origin,)).fetchall()
         return rows[0][0] if len(rows) == 1 else None
 
     def direct_work_candidates(self, receipt, *, connection=None):
