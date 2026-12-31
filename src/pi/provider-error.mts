@@ -36,3 +36,17 @@ export function providerError(stopReason: string, errorMessage?: string): string
   }
   return 'provider_error';
 }
+
+// 只传递等待秒数，不把供应商响应头或错误正文写入运行记录。
+export function retryDelay(value?: string, now = Date.now()): number | undefined {
+  const text = value?.trim();
+  if (!text) return;
+  const seconds = /^\d+$/.test(text) ? Number(text)
+    : /^[A-Za-z]{3}, .* GMT$/.test(text) ? Math.ceil((Date.parse(text) - now) / 1000) : NaN;
+  if (Number.isSafeInteger(seconds) && seconds > 0) return seconds;
+}
+
+export function failureDetails(message: unknown) {
+  const delay = (message as { retryAfterSeconds?: number } | undefined)?.retryAfterSeconds;
+  return delay ? { retry_after: delay } : {};
+}

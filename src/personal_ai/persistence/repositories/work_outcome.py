@@ -4,6 +4,7 @@ import json
 from pathlib import PurePosixPath
 import re
 
+from ...domain.calls import TRANSIENT_PROVIDER_ERRORS
 from ...domain.delivery import DeliveryCheck
 
 
@@ -72,9 +73,11 @@ class WorkOutcome:
 
 
 def failure_detail(db, task, status, reason, *, outcome=None, fallback=None):
-    if reason not in {'file_delivery_missing', 'read_path_not_found', 'read_target_is_directory',
-                      'model_budget', 'model_timeout', 'tool_result_missing', 'output_limit', 'max_turns',
-                      'tool_recovery_exhausted', 'context_limit', 'tool_budget_exhausted'}:
+    if reason not in TRANSIENT_PROVIDER_ERRORS and reason not in {
+        'file_delivery_missing', 'read_path_not_found', 'read_target_is_directory',
+        'model_budget', 'model_timeout', 'tool_result_missing', 'output_limit', 'max_turns',
+        'tool_recovery_exhausted', 'context_limit', 'tool_budget_exhausted',
+    }:
         return None
     # 不能按要求版本找最近一次失败：同一版可重跑，通知也可能晚于重跑到达。
     end = db.execute('''SELECT id,session_id,detail,type FROM runtime_events WHERE task_id=?
@@ -95,12 +98,16 @@ def failure_detail(db, task, status, reason, *, outcome=None, fallback=None):
     if not start:
         return None
     records = db.execute('''SELECT type,detail FROM runtime_events WHERE task_id=? AND session_id=?
-        AND id>? AND id<? AND type IN ('tool_proposed','delivery_checked','artifact_written') ORDER BY id DESC''',
+        AND id>? AND id<? AND type IN ('tool_proposed','delivery_checked','artifact_written',
+            'model_provider_retry','model_provider_deferred') ORDER BY id DESC''',
         (task, session, start, event))
     writes = 0
+    retry = None
     check = call = None
     for kind, detail in records:
-        if kind == 'delivery_checked' and check is None:
+        if kind.startswith('model_provider_') and retry is None:
+            retry = (kind, json.loads(detail))
+        elif kind == 'delivery_checked' and check is None:
             check = json.loads(detail)
         elif kind == 'tool_proposed' and call is None:
             call = json.loads(detail)
@@ -124,6 +131,17 @@ def failure_detail(db, task, status, reason, *, outcome=None, fallback=None):
                     target = name
     result = WorkOutcome(reason, delivery, tool, denied, target, writes)
     explanation = result.explanation() or fallback
+    if reason in TRANSIENT_PROVIDER_ERRORS and explanation:
+        explanation = explanation.rstrip('。') + '。'
+        if retry and not db.execute('''SELECT 1 FROM runtime_model_calls WHERE task_id=? AND session_id=?
+                AND id=? AND status='failed' AND stop_reason=?''',
+                (task, session, retry[1].get('model_call_id'), reason)).fetchone():
+            retry = None
+        if retry and retry[0] == 'model_provider_deferred' and retry[1].get('reason') == reason:
+            explanation += '已暂缓请求，避免重复调用。'
+        elif retry and retry[0] == 'model_provider_retry':
+            explanation += '自动重试后仍未完成。'
+        explanation += '请先核对已有结果，再决定是否重试。' if writes else '请稍后在原任务中重试。'
     if explanation and result.writes and not result.check.matched:
         return explanation + f'这次有 {result.writes} 次文件写入记录，但还不能确认最终文件符合要求。'
     return explanation

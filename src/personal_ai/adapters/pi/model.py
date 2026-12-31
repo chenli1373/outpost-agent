@@ -45,6 +45,7 @@ from ...skills.model_invocation import SkillInvocation
 from ...runtime import hooks as runtime_hooks
 from ...runtime.hooks import emit_compaction_hook, emit_observation, observe_tool_batch, record_auto_compaction_block
 from ...domain.client_controls import CLIENT_CONTROLS
+from .provider_health import retry_delay
 from .runner import PI_FRAME_LIMIT, ROOT, PiRunner, TurnClock, WorkerError
 
 if TYPE_CHECKING:
@@ -443,6 +444,8 @@ class PiModelAdapter:
             await self._prepare_script_environment()
             dispatch = self._send_reused if self.reuse_session else self._send_once
             fresh_context = self._session is None
+            loop = asyncio.get_running_loop()
+            retry_until = loop.time() + self._clock.timeout()
             try:
                 try:
                     result = await dispatch(messages, on_dispatch)
@@ -474,16 +477,35 @@ class PiModelAdapter:
                 has_usage = error.tokens is not None or (
                     usage is not None and any(getattr(usage, field) is not None for field in TOKEN_FIELDS)
                 )
-                if (not self.retry_transient or recovery_for('provider', error.reason) != Recovery.BACKOFF or has_usage
+                wait = retry_delay(error, retry_until - loop.time())
+                if (not self.retry_transient or wait is None or has_usage or error.partial_text
                         or self._turn_started_output or self._approved_overwrite is not None):
+                    if error.deferred or error.retry_after:
+                        self._event('model_provider_deferred', {'reason': error.reason, 'model_call_id': self._model_call_id,
+                                                                'retry_after': error.retry_after})
                     raise
                 await self.close()
-                self._event('model_provider_retry', {'reason': error.reason, 'model_call_id': self._model_call_id})
+                if loop.time() + wait >= retry_until:
+                    raise
+                detail = {'reason': error.reason, 'model_call_id': self._model_call_id, 'delay': round(wait, 3)}
+                self._event('model_provider_backoff', detail)
                 if self.progress is not None:
-                    self.progress({'type': 'retry', 'reason': error.reason, 'model_call_id': self._model_call_id})
-                await asyncio.sleep(1)
+                    self.progress({'type': 'retry', **detail})
+                await asyncio.sleep(wait)
+                if loop.time() >= retry_until:
+                    raise
+
+                def authorize_retry():
+                    if on_dispatch is not None:
+                        on_dispatch()
+                    self._event('model_provider_retry', detail)
+
                 retried = True
-                result = await dispatch(messages, on_dispatch)
+                self._clock.retry_until = retry_until
+                try:
+                    result = await dispatch(messages, authorize_retry)
+                finally:
+                    self._clock.retry_until = None
         except WorkerError as error:
             if self._tool_stop_reason == 'context_limit' and not self._context_approved:
                 raise ContextLimit(
@@ -1958,6 +1980,9 @@ class PiModelAdapter:
         if not isinstance(event, dict):
             return
         event_type = event.get('type')
+        if event_type == 'output_started':
+            self._turn_started_output = True
+            return
         if event_type == 'tool_execution_start':
             self._tools_pending = True
         if event_type == 'steering_applied':

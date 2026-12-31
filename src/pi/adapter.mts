@@ -3,7 +3,7 @@ import { RpcClient } from '@earendil-works/pi-coding-agent';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { trackUsage } from './usage.mts';
-import { providerError } from './provider-error.mts';
+import { failureDetails, providerError } from './provider-error.mts';
 
 const cliPath = fileURLToPath(import.meta.resolve('@earendil-works/pi-coding-agent/rpc-entry'));
 const toolBridgePath = fileURLToPath(new URL('./tool-bridge.mts', import.meta.url));
@@ -92,10 +92,17 @@ try {
       const settled = Promise.withResolvers<void>();
       let budgetBlocked = false;
       const usage = trackUsage();
+      let outputStarted = false;
       const unsubscribe = client.onEvent(event => {
         if (event.type === 'extension_error' && event.extensionPath === budgetExtension
             && event.event === 'context_with_system' && event.error === 'model_budget') budgetBlocked = true;
         usage.onEvent(event);
+        // 非流式入口不展示增量正文，但断流时也不能把已有输出当作尚未开始。
+        if (!outputStarted && event.type === 'message_update' && event.assistantMessageEvent.type === 'text_delta'
+            && event.assistantMessageEvent.delta) {
+          outputStarted = true;
+          console.log(JSON.stringify({ event: { type: 'output_started' } }));
+        }
         if (event.type === 'turn_start') console.log(JSON.stringify({ model_turn_started: true }));
         if (event.type === 'tool_execution_start' || event.type === 'tool_execution_end') {
           console.log(JSON.stringify({ event }));
@@ -139,7 +146,7 @@ try {
         } else if ((proposals.length || batch !== 'allow') && !failure) {
           console.log(JSON.stringify({ text: '本轮提案与其他调用没有形成唯一的提交记录，未执行提案。请单独发送要办理的要求。', ...usage.result() }));
         } else if (failure) {
-          console.log(JSON.stringify({ error: failure, ...usage.result() }));
+          console.log(JSON.stringify({ error: failure, ...failureDetails(last), ...usage.result() }));
           process.exitCode = 1;
         } else if (last?.role === 'assistant' && last.stopReason === 'length') {
           console.log(JSON.stringify({ error: 'output_limit', partial_text: last.content.filter(part => part.type === 'text').map(part => part.text).join(''), ...usage.result() }));

@@ -16,6 +16,7 @@ from ...domain.usage import TokenUsage
 from ...runtime.context import ContextBudget, ContextLimit
 from ...persistence.database import StateConflict
 from ...config import settings
+from .provider_health import provider_request
 
 ROOT = Path(__file__).resolve().parents[4]
 # An edit can carry two 256 KiB strings, each expanded up to sixfold by JSON escaping.
@@ -28,9 +29,12 @@ PI_AUTH_ERROR = '模型服务鉴权失败（HTTP 401）；请检查当前供应�
 
 
 class WorkerError(RuntimeError):
-    def __init__(self, message, *, reason='failed', tokens=None, tokens_partial=False, token_usage=None, partial_text=None):
+    def __init__(self, message, *, reason='failed', tokens=None, tokens_partial=False, token_usage=None, partial_text=None,
+                 retry_after=None, deferred=False):
         super().__init__(message)
         self.reason = reason
+        self.deferred = deferred
+        self.retry_after = retry_after if type(retry_after) is int and 0 < retry_after < 2**53 else None
         self.partial_text = partial_text
         self.tokens = tokens
         self.tokens_partial = tokens_partial
@@ -41,7 +45,7 @@ def _provider_failure(record):
     code = record['error']
     usage = {key: record[key] for key in ('tokens', 'tokens_partial', 'token_usage') if key in record}
     if message := provider_failure_message(code):
-        return WorkerError(message, reason=code, **usage)
+        return WorkerError(message, reason=code, retry_after=record.get('retry_after'), **usage)
 
 
 def provider_failure_message(code):
@@ -290,6 +294,12 @@ class TurnClock:
         self.deadline = None
         self.remaining = None
         self.waiters = 0
+        self.retry_until = None
+
+    def timeout(self):
+        if self.retry_until is None:
+            return PI_CALL_TIMEOUT
+        return max(0, self.retry_until - asyncio.get_running_loop().time())
 
     @contextmanager
     def bind(self):
@@ -315,10 +325,13 @@ class TurnClock:
                 deadline.reschedule(asyncio.get_running_loop().time() + self.remaining)
 
     def start_turn(self):
+        # 重试的首次 turn_start 仍沿用原请求时限；之后的新工具轮次才重新计时。
+        timeout = self.timeout()
+        self.retry_until = None
         if self.waiters:
-            self.remaining = PI_CALL_TIMEOUT
+            self.remaining = timeout
         else:
-            self.deadline.reschedule(asyncio.get_running_loop().time() + PI_CALL_TIMEOUT)
+            self.deadline.reschedule(asyncio.get_running_loop().time() + timeout)
 
 
 _clock = ContextVar('pi_turn_clock', default=None)
@@ -357,11 +370,12 @@ class PiRunner:
 
     async def run(self, prompt, on_dispatch=None, *, images=(), extra_env=None, on_event=None):
         self.check_model_budget()
-        stdout = await self.exchange({'prompt': prompt, **({'images': list(images)} if images else {})}, on_dispatch, extra_env=extra_env, on_event=on_event)
-        records = [line for line in stdout.splitlines() if line.strip()]
-        if not records:
-            raise WorkerError('Pi returned no structured result')
-        return _worker_result(records[-1])
+        with provider_request(self, WorkerError):
+            stdout = await self.exchange({'prompt': prompt, **({'images': list(images)} if images else {})}, on_dispatch, extra_env=extra_env, on_event=on_event)
+            records = [line for line in stdout.splitlines() if line.strip()]
+            if not records:
+                raise WorkerError('Pi returned no structured result')
+            return _worker_result(records[-1])
 
     async def open_session(self, *, extra_env=None):
         return PiSession(self, self._prepare_environment(extra_env))
@@ -502,7 +516,7 @@ class PiRunner:
             return stdout
 
         clock = _clock.get() or TurnClock()
-        clock.deadline = deadline = asyncio.timeout(PI_CALL_TIMEOUT)
+        clock.deadline = deadline = asyncio.timeout(clock.timeout())
         exchange = asyncio.create_task(communicate())
         try:
             async with deadline:
@@ -587,11 +601,15 @@ class PiSession:
         self.runner.check_model_budget()
         if self.closed:
             raise WorkerError('Pi session is closed', reason='session_closed')
+        with provider_request(self.runner, WorkerError):
+            return await self._request(prompt, on_dispatch, images, on_event)
+
+    async def _request(self, prompt, on_dispatch, images, on_event):
         await self._start()
         process = self.process
         try:
             clock = _clock.get() or TurnClock()
-            async with asyncio.timeout(PI_CALL_TIMEOUT) as clock.deadline:
+            async with asyncio.timeout(clock.timeout()) as clock.deadline:
                 process.stdin.write(json.dumps({'prompt': prompt, **({'images': list(images)} if images else {})}).encode() + b'\n')
                 await process.stdin.drain()
                 while True:

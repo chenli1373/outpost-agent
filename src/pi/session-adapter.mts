@@ -2,7 +2,7 @@ import { RpcClient } from '@earendil-works/pi-coding-agent';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { trackUsage } from './usage.mts';
-import { providerError } from './provider-error.mts';
+import { failureDetails, providerError } from './provider-error.mts';
 
 const cliPath = fileURLToPath(import.meta.resolve('@earendil-works/pi-coding-agent/rpc-entry'));
 const toolBridgePath = fileURLToPath(new URL('./tool-bridge.mts', import.meta.url));
@@ -119,7 +119,7 @@ async function runPrompt(input, model) {
     const failure = budgetBlocked ? 'model_budget'
       : last?.role === 'assistant' ? providerError(last.stopReason, last.errorMessage) : undefined;
     if (failure) {
-      output({ error: failure, ...usage.result() });
+      output({ error: failure, ...failureDetails(last), ...usage.result() });
     } else if (last?.role === 'assistant' && last.stopReason === 'length') {
       output({ error: 'output_limit', partial_text: last.content.filter(part => part.type === 'text').map(part => part.text).join(''), ...usage.result() });
     } else if (last?.role !== 'assistant' || last.stopReason !== 'stop') {
