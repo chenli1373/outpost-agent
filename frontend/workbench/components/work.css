@@ -220,6 +220,12 @@
 .board-row strong,.board-pending strong{font-weight:550;overflow-wrap:anywhere}
 .board-row strong{display:-webkit-box;-webkit-line-clamp:2;-webkit-box-orient:vertical;overflow:hidden}
 .board-row time,.board-pending>span:last-child{color:var(--muted);font-size:.84rem;font-variant-numeric:tabular-nums}
+/* Keep the two live lines stable while the clock and tool description update. */
+.task-entry.is-running{--live-line:max(28px,1.55rem)}
+.is-running .board-row{grid-template-columns:20px minmax(0,1fr) 4.5rem;grid-template-rows:var(--live-line);height:var(--live-line)}
+.is-running .board-row strong,.is-running .board-row time{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;min-width:0}
+.is-running .board-row time{text-align:right}
+.is-running .task-result{height:var(--live-line)}
 .board-pending{grid-template-columns:20px minmax(0,1fr) auto auto;border-bottom:1px solid var(--line)}
 .board-pending:after{content:'›';color:var(--muted);font-size:1.25rem}
 .pending-choice{font-size:var(--label)}
