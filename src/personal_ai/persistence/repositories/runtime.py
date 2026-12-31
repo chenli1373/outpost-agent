@@ -4427,6 +4427,14 @@ class RuntimeStore:
                 WHERE t.task_id=? AND t.id=?""", (task_id, tool_record_id)).fetchone()
             return json.loads(row['environment']) if row is not None else None
 
+    def verified_read_path(self, session_id, record_id):
+        with self.store.session() as db:
+            row = db.execute("""SELECT r.path FROM runtime_read_evidence r
+                JOIN runtime_tool_calls c ON c.id=r.tool_record_id
+                WHERE c.session_id=? AND c.id=? AND c.tool='read' AND c.status='ok'""",
+                             (session_id, record_id)).fetchone()
+        return row[0] if row else None
+
     def tool_call_record(self, session_id, call_id):
         with self.store.session() as db:
             row = db.execute('SELECT id,status FROM runtime_tool_calls WHERE session_id=? AND call_id=?',

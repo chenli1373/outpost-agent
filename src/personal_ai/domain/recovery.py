@@ -1,6 +1,7 @@
 """Bounded advice for the current Pi turn; never grants or executes a tool."""
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import PurePosixPath
 
 from .calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS
 
@@ -47,17 +48,24 @@ class Corrections:
         if self.failures and self.last_round != round_id:
             self.pending.add(call_id)
 
-    def finished(self, call_id, success):
+    def finished(self, call_id, verified_path):
         if call_id not in self.pending:
             return False
         self.pending.remove(call_id)
-        if not success:
+        if not verified_path or verified_path not in self.rejected:
+            return False
+        self.rejected.remove(verified_path)
+        if self.rejected:
             return False
         self.pending.clear()
         self.failures = 0
         self.last_round = None
-        self.rejected.clear()
         return True
+
+    def sibling(self, verified_path):
+        # A different file may be a fallback, but is not proof that the original was read.
+        return any(PurePosixPath(path).parent == PurePosixPath(verified_path).parent
+                   for path in self.rejected)
 
 
 @dataclass(frozen=True)

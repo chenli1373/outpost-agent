@@ -2024,8 +2024,16 @@ class PiModelAdapter:
                         content=json.dumps(content, ensure_ascii=False))
                     if dispatched:
                         self._recover_outcome(ToolCall(call_id, name, tool_input), status, reason, side_effect)
-                    if name == 'read' and self._corrections.finished(call_id, status == 'ok' and was_dispatched):
-                        self._event('tool_recovery', {'tool': name, 'action': 'resumed'})
+                    if name == 'read' and call_id in self._corrections.pending:
+                        verified = (self._runtime.verified_read_path(self._session_id, record_id)
+                                    if native_read_path and was_dispatched and status == 'ok' else None)
+                        exact = verified in self._corrections.rejected
+                        resumed = self._corrections.finished(call_id, verified)
+                        if verified and (exact or self._corrections.sibling(verified)):
+                            action = 'resumed' if resumed else 'read_progress' if exact else 'sibling_read'
+                            self._event('tool_recovery', {'tool': name, 'action': action,
+                                                          'tool_record_id': record_id,
+                                                          'unresolved': len(self._corrections.rejected)})
                     if replay_write_output is not None:
                         self._policy.replay_write_results[Path(tool_input['path'])] = replay_write_output
                     if dispatched:
