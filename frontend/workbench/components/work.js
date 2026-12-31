@@ -230,6 +230,8 @@ function workMessage(host,message) {
   }
   if(block?.type==='task_lookup'&&Array.isArray(block.items)&&block.items.length) {
     const group=element(host,'section','','lookup-results');group.items=block.items;
+    group.receiptId=message.id;
+    if(block.items.some(item=>!workStore.tasks.has(item.task_id)))workStore.observeReceipt(message.id);
     paintLookup(group);
     const original=element(host,'details','','lookup-source');element(original,'summary','查看原始查询记录');
     readReply(element(original,'div','','message-text'),message.content);
@@ -258,18 +260,21 @@ function workMessage(host,message) {
   if(block?.type!=='task')return false;
   const card=element(host,'section','','work-card');
   card.dataset.task=block.task_id;card.receipt=message;
+  const known=workStore.tasks.get(block.task_id);
+  if(!known||known.latest_receipt<message.id)workStore.observeReceipt(message.id);
   paintTaskCard(card);
   return true;
 }
 function paintLookup(group) {
-  const mark=JSON.stringify([workStore.ready,workStore.error,...group.items.map(i=>workStore.tasks.get(i.task_id)?.revision)]);
+  const pending=workStore.pendingReceipt(group.receiptId);
+  const mark=JSON.stringify([pending,workStore.ready,workStore.error,...group.items.map(i=>workStore.tasks.get(i.task_id)?.revision)]);
   if(group.dataset.mark===mark)return;
   group.dataset.mark=mark;group.replaceChildren();
   for(const item of group.items) {
     const task=workStore.tasks.get(item.task_id);
     const row=element(group,'div','','lookup-result');
     if(!task||task.restricted||workStore.error) {
-      element(row,'strong',workStore.error?'工作状态待核对':!workStore.ready?'正在核对工作…':task?.permission_state==='expired'?'授权已到期，无法查看成果':'原工作暂不可用');continue;
+      element(row,'strong',workStore.error?'工作状态待核对':!workStore.ready||(!task&&pending)?'正在核对工作…':task?.permission_state==='expired'?'授权已到期，无法查看成果':'原工作暂不可用');continue;
     }
     const changed=item.revision!==task.result_revision;
     element(row,'strong',`${task.title} · ${states[item.status]||'状态待核对'}`);
@@ -405,7 +410,8 @@ function receiptDeliveries(card,task,assets) {
 function paintTaskCard(card) {
   const message=card.receipt,[ref]=message.blocks;
   const task=workStore.tasks.get(ref.task_id);
-  const mark=[task?.revision,workStore.ready,workStore.error].join(':');
+  const syncing=workStore.pendingReceipt(message.id)&&(!task||(!task.restricted&&task.latest_receipt<message.id));
+  const mark=[syncing,task?.revision,workStore.ready,workStore.error].join(':');
   if(card.dataset.mark===mark)return;
   const priorRun=card.parentElement.querySelector('.turn-run');
   const expanded=priorRun?.open;
@@ -417,9 +423,10 @@ function paintTaskCard(card) {
   card.classList.remove('settled','previous','just-delivered');
   delete card.dataset.phase;delete card.dataset.tone;card.removeAttribute('aria-label');
   card.dataset.mark=mark;
+  if(syncing){element(card,'strong','正在同步任务进度…');return;}
   renderReceiptReplies(card,task);
   if(!task||task.restricted){
-    element(card,'strong',task?.permission_state==='expired'?'授权已到期，无法查看成果':workStore.ready?'原工作暂不可用':ref.title||'正在读取工作');
+    element(card,'strong',workStore.error?'工作状态待核对':task?.permission_state==='expired'?'授权已到期，无法查看成果':workStore.ready?'原工作暂不可用':'正在读取工作');
     if(workStore.error) button(card,'重新连接',()=>workStore.refresh());
     return;
   }
