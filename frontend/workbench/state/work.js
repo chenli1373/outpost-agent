@@ -141,7 +141,9 @@ function workActivity(task) {
     group==='异常'&&key!=='rejected'
       ? task.failure_reason_text || '本轮执行未正常完成，请打开任务详情核对。'
       : null;
-  return {group,label,reason};
+  const recovery={correct:'正在核对读取位置',replan:'正在调整读取方式',ask:'正在核对缺失材料',
+    verify:'操作结果待核实',resumed:'读取已恢复',stop:'已停止重复尝试'}[task.tool_recovery];
+  return {group,label:group==='进行中'&&recovery&&task.tool_recovery!=='resumed'?recovery:label,reason,recovery};
 }
 function workGroups(tasks) {
   const buckets=new Map(['等你处理','异常','进行中','排队中','最近更新'].map(label=>[label,[]]));

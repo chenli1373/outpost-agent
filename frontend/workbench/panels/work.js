@@ -776,6 +776,7 @@ function boardTask(host,row,tuck,time) {
   if(time==null&&task.timing)stamp.dataset.workClock=task.id;
   if(done&&time&&Number.isFinite(task.timing?.elapsed_seconds))element(meta,'span',`用时 ${workDuration(task.timing.elapsed_seconds)}`);
   if(done&&task.result_revision>1)element(meta,'span',`第 ${task.result_revision} 版`);
+  if(task.partial_files?.length)element(meta,'span',`已保留 ${task.partial_files.length} 份文件`);
   if(reply)return;
   const line=element(entry,'div','','task-links');
   for(const asset of artifacts)boardAsset(line,task,asset);
@@ -793,7 +794,7 @@ function boardAsset(entry,task,asset) {
   open.dataset.boardKey=`asset-${asset.id}`;
   open.title=`${name} · ${shortTime(asset.created_at)} · 第 ${asset.revision} 版要求`;
   element(open,'span',name);
-  const version=asset.revision!==task.desired_revision?'旧版':asset.version>1?`v${asset.version}`:'';
+  const version=asset.before_question?'补充前':asset.revision!==task.desired_revision?'旧版':asset.version>1?`v${asset.version}`:'';
   element(open,'small',`${version} ↗`);
 }
 function boardUtilities(host) {
@@ -1029,6 +1030,12 @@ function workDetail(task,tab='overview',previous=null,saved=null,back=null) {
   else if(task.timing)element(meta,'span',workClock(task)).dataset.workClock=task.id;
   if(task.desired_revision>1||waiting)element(host,'small',`要求第 ${task.desired_revision} 版 · ${task.applied_revision===task.desired_revision?'已采用':'尚未采用'}`);
   if(activity.reason)element(host,'p',activity.reason);
+  if(completed&&activity.recovery&&task.tool_recovery==='resumed')element(meta,'span',activity.recovery);
+  if(task.partial_files?.length){
+    element(host,'small','本版已保留的文件 · 尚未完成全部交付');
+    const partial=element(host,'div','','task-links');
+    for(const asset of task.partial_files)boardAsset(partial,task,asset);
+  }
   if(needsInput&&task.pending_question)readReply(element(host,'div','','work-question message-text'),task.pending_question);
   initialDecision(host,task);
   if(!hasInitialAuthorization){
@@ -1071,10 +1078,16 @@ function workDetail(task,tab='overview',previous=null,saved=null,back=null) {
     const {files,replies,older}=splitDeliveries(task);
     if(files.length)pending.push(deliveryBrowser(host,task,files,saved));
     for(const asset of replies)pending.push(deliveryReply(host,task,asset,files.length>0,saved));
-    if(older.length){
+    if(older.some(asset=>asset.before_question)){
+      const savedFiles=element(host,'section','','task-results');
+      element(savedFiles,'strong','补充前已保存');
+      for(const asset of older.filter(a=>a.before_question))boardAsset(savedFiles,task,asset);
+    }
+    const history=older.filter(a=>!a.before_question);
+    if(history.length){
       const old=element(host,'details','','delivery-old');old.dataset.section='older';
-      element(old,'summary',`历史成果 · ${older.length} 项`);
-      for(const asset of older)boardAsset(old,task,asset);
+      element(old,'summary',`历史成果 · ${history.length} 项`);
+      for(const asset of history)boardAsset(old,task,asset);
       old.open=saved?.open.has('older')||false;
     }
     if(!task.artifacts.length)element(host,'p','没有可预览的交付记录。');

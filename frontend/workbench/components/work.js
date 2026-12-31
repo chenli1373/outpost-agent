@@ -390,7 +390,7 @@ function receiptDeliveries(card,task,assets) {
     row.hidden=index>=3;
     deliveryIcon(row,icon,color);
     const copy=element(row,'span','','receipt-name');element(copy,'strong',name);
-    const version=asset.revision!==task.desired_revision?`旧结果 · 第 ${asset.revision} 版要求`:asset.version>1?`v${asset.version}`:'';
+    const version=asset.before_question?'补充前已保存':asset.revision!==task.desired_revision?`旧结果 · 第 ${asset.revision} 版要求`:asset.version>1?`v${asset.version}`:'';
     element(copy,'span',[type,version].filter(Boolean).join(' · '));
     element(row,'span',preview?'预览':'交付记录','receipt-link');
   }
@@ -474,6 +474,10 @@ function paintTaskCard(card) {
   if(steps.length>1&&task.status==='running')element(status,'span',`已完成 ${done} / ${steps.length} 步`);
   if(ref.queue_status==='draft')element(status,'span','补充未采用，已保留为草稿');
   if(hasInitialAuthorization)button(card,'核对授权',()=>workDetail(task,'approval'),'primary');
+  if(task.partial_files?.length){
+    element(card,'small','已保留部分文件 · 任务尚未完成');
+    receiptDeliveries(card,task,task.partial_files);
+  }
   if(assets.length)receiptDeliveries(card,task,assets);
   const footer=element(card,'div','','receipt-footer');
   const metrics=button(footer,'',()=>workDetail(task,'usage'),'work-metrics');
@@ -571,9 +575,12 @@ function taskRun(card,task,activity,step){
   const tools=task.recent_tools||[];
   const active=tools.findLast(t=>t.status==='dispatched');
   const latest=tools.at(-1);
-  const action=active?`正在${toolLabel(active.tool)}`:latest?`最近调用：${toolLabel(latest.tool)}`:step?.title||'正在处理任务';
+  const lastAction=latest?`最近调用：${toolLabel(latest.tool)}`:step?.title||'正在处理任务';
+  const action=active?`正在${toolLabel(active.tool)}`:activity.recovery||lastAction;
   const labels={dispatched:'执行中',ok:'完成',failed:'失败',cancelled:'已取消'};
   const rows=tools.map(t=>`${toolLabel(t.tool)} (${t.tool}) · ${labels[t.status]||t.status}`);
+  if(activity.recovery)rows.push(running||['resumed','verify','stop'].includes(task.tool_recovery)
+    ?activity.recovery:'本轮曾遇到读取问题');
   const status=activity.label||states[task.status]||'已停止';
   const summary=queued?activity.reason:status;
   showOperations(run,running?'Working':queued?'等待执行':'已执行',running?action:summary,rows,running);
