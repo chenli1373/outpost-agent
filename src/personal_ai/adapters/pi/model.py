@@ -1066,6 +1066,8 @@ class PiModelAdapter:
                         else:
                             notice = (f'当前任务工具剩余额度：执行 {remaining[0]}，提议 {remaining[1]}。'
                                       '跨请求累计，失败计执行，拒绝计提议。任一为零即停止调用，按已有证据作答并说明缺口。额度不授予权限。')
+                        if self.work_assignment:
+                            notice += self._runtime.work_plan_notice(self._task_id, self._session_id)
                         notice += self._recovery.take_notice()
                         result = {'allowed': True, 'context_chars_limit': task['context_chars_limit'],
                                   'budget_notice': notice + '优先使用已有证据，除非明确要求复查或内容可能变化，避免重复读取。不得编造结果。'}

@@ -1041,16 +1041,25 @@ class RuntimeService:
 
     def _update_execution_step(self, task_id, session_id, status, *, failure=None):
         try:
-            attempt_id = self.runtime.latest_session(task_id)['attempt_id']
+            session = self.runtime.latest_session(task_id)
+            if session['id'] != session_id:
+                return
+            attempt_id = session['attempt_id']
             if status == 'running':
+                if self.runtime.start_work_plan(task_id, session_id):
+                    return
                 self.runtime.complete_task_step(task_id, 'prepare', attempt_id=attempt_id)
                 return self.runtime.start_task_step(task_id, 'execute', attempt_id=attempt_id)
+            active = self.runtime.resume_plan(task_id, attempt_id)['next_step'] or {}
+            key = active.get('step_key', 'execute') if active.get('input_version') else 'execute'
             if status in {'blocked', 'awaiting_user'}:
+                action = {'user_input_required': 'wait_for_user', 'dependency_unavailable': 'review_dependencies',
+                          'file_delivery_missing': 'review_outputs'}.get(failure)
                 return self.runtime.block_task_step(
-                    task_id, 'execute', attempt_id=attempt_id,
+                    task_id, key, attempt_id=attempt_id, title=active.get('title') if key == active.get('step_key') else '执行任务',
                     failure_category=failure or status,
                     failure_detail=failure or status,
-                    next_action='wait_for_authorization' if status == 'blocked' else 'wait_for_user')
+                    next_action=action or ('wait_for_user' if status == 'awaiting_user' else 'wait_for_authorization'))
             if status == 'completed':
                 self.runtime.complete_task_step(task_id, 'execute', attempt_id=attempt_id)
                 self.runtime.start_task_step(task_id, 'persist', attempt_id=attempt_id)
@@ -1068,7 +1077,7 @@ class RuntimeService:
                     self.runtime.start_task_step(task_id, 'deliver', attempt_id=attempt_id)
                     self.runtime.complete_task_step(task_id, 'deliver', attempt_id=attempt_id)
                 return
-            return self.runtime.fail_task_step(task_id, 'execute', attempt_id=attempt_id,
+            return self.runtime.fail_task_step(task_id, key, attempt_id=attempt_id,
                                                failure_category=failure or status,
                                                failure_detail=failure or status,
                                                next_action='resume_step')
@@ -1520,6 +1529,7 @@ class RuntimeService:
             except StateConflict:
                 reason = 'dependency_unavailable'
                 self.runtime.finish(task_id, session_id, 'blocked', reason=reason)
+                self._update_execution_step(task_id, session_id, 'blocked', failure=reason)
                 await emit_observation(self.hooks, self.runtime, task_id, session_id, 'task_finished',
                                        input_id=input_detail.get('input_id'), status='blocked', reason=reason)
                 return RunResult('blocked', None, 0, reason)

@@ -253,8 +253,8 @@ class SessionInputs:
               AND m.role='assistant' AND m.source='reply')""", (current, task_id, task_id, previous))
         SessionInputs.show_input_state(db, task_id, current, None, applied=False)
 
-    def has_work_receipt(self, task_id, session_id):
-        with self.store.session() as db:
+    def has_work_receipt(self, task_id, session_id, *, db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
             if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='work_receipt_queue'").fetchone():
                 return False
             return bool(db.execute("""SELECT 1 FROM main_work_tasks l

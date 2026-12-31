@@ -16,6 +16,7 @@ from ...artifacts.delivery_validation import content_issue
 from ...domain.delivery import DeliveryCheck, output_slots
 from ...domain.session import ImageAttachment, Message
 from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS, is_completed_read_error
+from . import work_plan
 from .deliveries import archive_states
 from .project_watch import current_plan, finish_watch, settings as watch_settings, update_block
 from .session_inputs import SessionInputs
@@ -1379,7 +1380,7 @@ class RuntimeStore:
                     previous = self.latest_input_detail(session_id, db=db)
                     requires_file = previous.get('requires_file', False)
                     slots = previous.get('outputs')
-                    if slots and (answer or reason == 'file_delivery_missing'):
+                    if slots and not fresh_context and (answer or reason == 'file_delivery_missing'):
                         delivery_boundary = previous.get('delivery_boundary', previous['through_artifact'])
             if web_declined or resume_stopped:
                 if db.execute("""SELECT 1 FROM runtime_tool_calls WHERE task_id=? AND
@@ -2074,6 +2075,17 @@ class RuntimeStore:
         if any(preview is not None for _, preview in reference_entries):
             detail['reference_entries'] = reference_entries
         self._event(db, task_id, session_id, 'user_message', detail)
+        if self.inputs.has_work_receipt(task_id, session_id, db=db):
+            work_plan.bind(self, db, task_id, session_id, detail, _now())
+
+    def start_work_plan(self, task_id, session_id):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            return work_plan.advance(db, task_id, session_id, _now(), starting=True)
+
+    def work_plan_notice(self, task_id, session_id):
+        with self.store.session() as db:
+            return work_plan.notice(db, task_id, session_id)
 
     def turn_detail(self, model_call_id, turn, stop_reason, tokens, *, db=None):
         if db is None:
@@ -2103,6 +2115,7 @@ class RuntimeStore:
             if stop_reason == 'file_delivery_missing' or final_text is not None:
                 check = self.delivery_check(call['task_id'], call['session_id'], db=db)
                 if check.matched or check.missing:
+                    work_plan.refresh(self, db, call['task_id'], call['session_id'], _now(), check=check)
                     if final_text is not None and check.missing:
                         raise StaleModelResult('交付证据已变化，未提交完成状态。')
                     self._event(db, call['task_id'], call['session_id'], 'delivery_checked',
@@ -2531,6 +2544,8 @@ class RuntimeStore:
                 self._event(db, call['task_id'], call['session_id'], 'tool_finished', {
                     'tool': call['tool'], 'call_id': call['call_id'], 'status': status, 'side_effect': side_effect,
                 })
+            if status == 'ok' and (call['tool'] in {'write', 'edit'} or script_output_root is not None):
+                work_plan.refresh(self, db, call['task_id'], call['session_id'], now)
         return replay_write_output
 
     def _record_skill_directories(self, db, call, path, tool_record_id):
@@ -5156,7 +5171,7 @@ class RuntimeStore:
                                       'runtime_script_workspaces', 'runtime_script_environments')),
             ('message_id', messages, ('runtime_hook_context_files',)),
             ('session_id', sessions, ('runtime_output_continuations', 'runtime_context_views')),
-            ('task_id', tasks, ('runtime_delivery_attempts', 'runtime_context_checkpoints', 'runtime_events', 'runtime_artifacts',
+            ('task_id', tasks, ('runtime_task_steps', 'runtime_delivery_attempts', 'runtime_context_checkpoints', 'runtime_events', 'runtime_artifacts',
                                'runtime_tool_calls', 'runtime_model_calls', 'runtime_task_classifications',
                                'runtime_permissions', 'runtime_script_runtime_bindings', 'runtime_history_index',
                                'runtime_project_read_roots', 'runtime_project_schedules', 'runtime_project_sessions')),
