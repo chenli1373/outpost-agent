@@ -7,13 +7,13 @@ import { createEditToolDefinition, createReadToolDefinition, createWriteToolDefi
 import { registerCreateOnlyWrite, type ApprovedOverwrite } from './create-only-write.mts';
 
 export type ProjectFile = { root: string; identity: string; path: string;
-  listing?: string; before_sha256?: string | null; after_sha256?: string };
+  listing?: string; listingInfo?: Record<string, unknown>; before_sha256?: string | null; after_sha256?: string };
 const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const digest = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
 
 // Views are intentionally not native full-file evidence or reusable text reads.
-function view(text: string) {
-  return { content: [{ type: 'text' as const, text }], details: { projectView: true } };
+function view(text: string, coverage?: Record<string, unknown>) {
+  return { content: [{ type: 'text' as const, text }], details: { projectView: true, coverage } };
 }
 
 async function searchLines(file: Awaited<ReturnType<typeof open>>, query: string, offset = 1, limit = 20) {
@@ -24,18 +24,21 @@ async function searchLines(file: Awaited<ReturnType<typeof open>>, query: string
   if (text.includes('\0')) throw new Error('仅支持检索 UTF-8 文本文件');
   const lines = text.split('\n');
   const matches: string[] = [];
+  let next: number | undefined;
   for (let n = offset - 1; n < lines.length; n++) {
     const index = lines[n].indexOf(query);
     if (index < 0) continue;
     if (matches.length >= Math.min(20, limit)) {
-      matches.push(`继续检索用相同 query 和 offset=${n + 1}`);
+      next = n + 1;
       break;
     }
     const start = Math.max(0, index - 48);
     matches.push(`${n + 1}: ${start ? '…' : ''}${lines[n].slice(start, start + 192)}${lines[n].length > start + 192 ? '…' : ''}`);
   }
   return view([truncated ? '仅检索文件开头 512 KiB，不能据此判断全文。' : '匹配行号及片段：',
-    ...matches.length ? matches : ['此范围无匹配']].join('\n'));
+    ...matches.length ? matches : ['此范围无匹配'],
+    ...next ? [`继续检索用相同 query 和 offset=${next}`] : []].join('\n'),
+    { kind: 'search', count: matches.length, next_offset: next ?? null, scan_incomplete: truncated, truncated: truncated || !!next });
 }
 
 export function registerProjectFiles(pi: ExtensionAPI, names: string[], files: Map<string, ProjectFile>,
@@ -48,12 +51,13 @@ export function registerProjectFiles(pi: ExtensionAPI, names: string[], files: M
     // The definitions have different input types. Keep their individual execute signatures.
     if (tool.name === 'read') pi.registerTool({ ...read,
       parameters: { ...read.parameters, properties: { ...read.parameters.properties,
-        query: { type: 'string', description: '仅限授权项目。按当前目录条目名过滤或在文本文件内检索字面字符串。' } } },
+        depth: { type: 'integer', minimum: 1, maximum: 6, description: '仅限用户指定的项目目录，查找子目录的最大层数，默认 1。' },
+        query: { type: 'string', description: '仅限授权项目。按目录条目名过滤或在文本文件内检索字面字符串。' } } },
       async execute(id, input, ...args) {
       const scope = files.get(id);
       if (!scope) return read.execute(id, input, ...args);
       files.delete(id);
-      if (scope.listing !== undefined) return view(scope.listing);
+      if (scope.listing !== undefined) return view(scope.listing, scope.listingInfo);
       if ('query' in input && typeof input.query === 'string') {
         const query = input.query;
         return withProjectFile(scope, false, false, file => searchLines(file, query, input.offset, input.limit));

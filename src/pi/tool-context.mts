@@ -94,8 +94,8 @@ function projectRepeatedReads(source: ContextEvent['messages'], visible: Context
     if (message.role === 'assistant') {
       for (const part of message.content) {
         if (part.type !== 'toolCall' || part.name !== 'read') continue;
-        const { path, offset, limit, query } = part.arguments;
-        if (typeof path === 'string' && path) calls.set(part.id, JSON.stringify([path, offset, limit, query]));
+        const { path, offset, limit, query, depth } = part.arguments;
+        if (typeof path === 'string' && path) calls.set(part.id, JSON.stringify([path, offset, limit, query, depth]));
       }
     }
     if (message.role !== 'toolResult' || message.toolName !== 'read') continue;

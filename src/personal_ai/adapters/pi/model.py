@@ -677,9 +677,11 @@ class PiModelAdapter:
             names.extend(name for name in ('read', 'write', 'edit') if name in self._active_tools and name not in names)
         granted = '、'.join(names) if names else '无'
         guidance = f'当前任务已获能力授权的工具为 {granted}。'
-        if self.work_assignment and permission.project_root and 'read' in names:
-            guidance += ('仅当本项确需已有材料时，read 可分页查看用户明确给出的项目目录及条目大小；query 按名称过滤当前层，'
-                         '对文本文件则按字面匹配行。优先定位再按 offset、limit 局部读取，独立文件可并行读。'
+        project_views = self.work_assignment and permission.project_root and not permission.unattended
+        if project_views and 'read' in names:
+            guidance += (f'用户给出的项目相对路径以 {permission.project_root} 为根目录，不是交付目录。'
+                         '仅当本项确需已有材料时，read 可分页查看用户明确给出的项目目录及条目大小；query 按名称过滤，明确给出的目录可用 depth=2 至 6 查找多层子目录，'
+                         '对文本文件则按字面匹配行。优先定位再按 offset、limit 局部读取，多个独立文件可在同一轮分别调用 read 并行读取；有下一页按提示继续，检索不全时说明范围。'
                          '目录和检索结果仅是线索，不是文件全文。')
         if delivery:
             guidance += f'文件授权仅限本任务产物目录 {permission.project_delivery}，不包含项目原件。'
@@ -739,7 +741,9 @@ class PiModelAdapter:
                     guidance += '路径限定的 Skill 在读取对应文件后才出现。先单独读取材料，下一轮按工具目录中的确切名称加载，不填空名或猜测名称。'
                 guidance += ('需要 Skill 配套文件时，先调用 skill 加载该 Skill，再按回包给出的配套目录和文件路径读取。'
                              '项目材料和 Skill 配套文件分别使用各自的已授权路径。')
-            guidance += ('read 只能读取普通文件，不能列目录。根据目录条目选择相关文件，不能猜文件名。找不到材料时直接询问文件名。'
+            if not project_views:
+                guidance += 'read 只能读取普通文件，不能列目录。'
+            guidance += ('根据目录条目选择相关文件，不能猜文件名。找不到材料时直接询问文件名。'
                          '任务明确指定读取行段或分段过程时，首次读取就按要求填写 offset（从第 1 行起）和 limit（行数），'
                          '按指定顺序读取各段。没有指定行段且需要通读文件时，首次调用 read 使用默认读取范围。'
                          '遇到分页提示，按提示中的 offset 继续。通读时，读取成功且没有分页或截断提示时，直接使用已返回的内容完成任务。')
@@ -1534,6 +1538,8 @@ class PiModelAdapter:
                 project_file = {'root': str(root), 'path': str(target), 'identity': expected}
                 if decision.edit_preview:
                     project_file.update({key: decision.edit_preview[key] for key in ('before_sha256', 'after_sha256')})
+        if name == 'read' and 'depth' in arguments and not permission.directory:
+            return self._invalid_call(call, 'depth_requires_directory')
         projection = name == 'read' and (permission.directory or 'query' in arguments)
         if projection:
             if (not browse or project_file is None or root != self._permission.project_root
@@ -1541,10 +1547,11 @@ class PiModelAdapter:
                 return self._deny(call, 'outside_project_view_scope')
             if permission.directory:
                 request = self._runtime.project_view_request(self._task_id, self._session_id)
-                if not requested_directory(root, path, *request):
+                if not requested_directory(root, path, *request, recursive=arguments.get('depth', 1) > 1):
                     return self._deny(call, 'directory_not_requested')
                 try:
-                    project_file['listing'] = await asyncio.to_thread(directory_page, project_file, arguments, self._policy)
+                    listing, info = await asyncio.to_thread(directory_page, project_file, arguments, self._policy)
+                    project_file.update(listing=listing, listingInfo=info)
                 except (ValueError, RuntimeError, OSError):
                     return self._deny(call, 'project_path_changed')
                 await self._await_dispatch(reader)
@@ -2014,6 +2021,12 @@ class PiModelAdapter:
                             'offset': tool_input.get('offset', 1), 'limit': tool_input.get('limit'),
                             'truncated': bool(isinstance(truncation, dict) and truncation.get('truncated')),
                         }
+                        if isinstance(details, dict) and details.get('projectView') is True:
+                            view = details.get('coverage')
+                            content['evidence']['kind'] = 'projection'
+                            if isinstance(view, dict):
+                                content['evidence'].update({k: view[k] for k in (
+                                    'kind', 'depth', 'count', 'next_offset', 'scan_incomplete', 'truncated') if k in view})
                     replay_write_output = self._runtime.finish_tool_call(
                         record_id, status=status, reason=reason,
                         side_effect=side_effect,

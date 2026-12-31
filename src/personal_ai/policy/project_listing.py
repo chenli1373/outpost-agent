@@ -9,7 +9,7 @@ from pathlib import Path
 from ..domain.session import protected_project_path
 
 
-def requested_directory(root, path, text, references):
+def requested_directory(root, path, text, references, *, recursive=False):
     """Narrow an existing project grant. Never derive a permission from prose."""
     if not path.is_relative_to(root):
         return False
@@ -29,7 +29,7 @@ def requested_directory(root, path, text, references):
         start = r'(?<![a-zA-Z0-9_./-])(?:\./)?' + re.escape(str(parent))
         if re.search(start + r'(?:/(?=\s|$|[，。；、])|)' + end, text):
             return True
-        if parent == relative and re.search(start + r'/[^/\s，。；、]+\.[a-zA-Z0-9]+' + end, text):
+        if not recursive and parent == relative and re.search(start + r'/[^/\s，。；、]+\.[a-zA-Z0-9]+' + end, text):
             return True
     return False
 
@@ -41,7 +41,54 @@ def directory_page(scope, arguments, policy):
     start = arguments.get('offset', 1) - 1
     limit = min(arguments.get('limit', 40), 64)
     rows = []
-    scanned = 0
+    depth = arguments.get('depth', 1)
+    remaining = 2048 if depth > 1 else 1024
+    incomplete = depth_limited = False
+
+    def visit(fd, folder, levels):
+        nonlocal remaining, incomplete, depth_limited
+        children = []
+        with os.scandir(fd) as entries:
+            for entry in entries:
+                if remaining == 0:
+                    incomplete = True
+                    break
+                remaining -= 1
+                name = entry.name
+                candidate = folder / name
+                if name.startswith('.') or not name.isprintable() or protected_project_path(candidate):
+                    continue
+                try:
+                    meta = entry.stat(follow_symlinks=False)
+                    directory = stat.S_ISDIR(meta.st_mode)
+                    if not directory and not (stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1):
+                        continue
+                    if not policy.visible_project_entry(candidate):
+                        continue
+                    if directory and levels > 1:
+                        children.append((name, meta))
+                    elif directory and depth > 1:
+                        depth_limited = True
+                    if query in name.casefold():
+                        rows.append((str(candidate.relative_to(path)), None if directory else meta.st_size))
+                except (OSError, RuntimeError, ValueError):
+                    incomplete = True
+        # Descend through checked descriptors only. Limit open handles to the active branch.
+        for name, meta in sorted(children):
+            if not remaining:
+                incomplete = True
+                break
+            try:
+                child = os.open(name, flags, dir_fd=fd)
+                try:
+                    if not os.path.samestat(os.fstat(child), meta):
+                        raise ValueError('project_path_changed')
+                    visit(child, folder / name, levels - 1)
+                finally:
+                    os.close(child)
+            except OSError:
+                incomplete = True
+
     with ExitStack() as stack:
         def enter(part, parent=None):
             fd = os.open(part, flags, dir_fd=parent)
@@ -56,24 +103,7 @@ def directory_page(scope, arguments, policy):
             raise ValueError('project_identity_changed')
         for part in path.relative_to(root).parts:
             fd = enter(part, fd)
-        entries = stack.enter_context(os.scandir(fd))
-        for scanned, entry in enumerate(entries, 1):
-            if scanned > 1024:
-                break
-            name = entry.name
-            if (name.startswith('.') or not name.isprintable() or query not in name.casefold()
-                    or protected_project_path(path / name)):
-                continue
-            try:
-                meta = entry.stat(follow_symlinks=False)
-                directory = stat.S_ISDIR(meta.st_mode)
-                if not directory and not (stat.S_ISREG(meta.st_mode) and meta.st_nlink == 1):
-                    continue
-                if not policy.visible_project_entry(path / name):
-                    continue
-            except (OSError, RuntimeError, ValueError):
-                continue
-            rows.append((name, None if directory else meta.st_size))
+        visit(fd, path, depth)
     rows.sort()
     page = []
     chars = 0
@@ -84,8 +114,17 @@ def directory_page(scope, arguments, policy):
         page.append(line)
         chars += len(line)
     header = ['可见条目（名称、字节数；/ 表示目录；不含隐藏、链接和受限项）']
-    if scanned > 1024:
-        header.append('仅扫描前 1024 项，不能据此判断文件不存在。')
-    if start + len(page) < len(rows):
-        header.append(f'下一页 offset={start + len(page) + 1}')
-    return '\n'.join(header + (page or ['本页无匹配项']))
+    if depth > 1:
+        header.append(f'相对路径，最多 {depth} 层，按条目名称匹配，不检索正文。')
+    if depth_limited:
+        header.append('有更深层的子目录未展开，需要时请按子目录继续查找。')
+    if incomplete:
+        header.append('达到扫描上限或存在不可读取的目录，请缩小范围，不能据此判断文件不存在。')
+    more = start + len(page) < len(rows)
+    next_offset = start + len(page) + 1 if more else None
+    if more:
+        header.append(f'下一页 offset={next_offset}')
+    return '\n'.join(header + (page or ['本页无匹配项'])), {
+        'kind': 'directory', 'depth': depth, 'count': len(page), 'next_offset': next_offset,
+        'scan_incomplete': incomplete or depth_limited, 'truncated': incomplete or depth_limited or more,
+    }
