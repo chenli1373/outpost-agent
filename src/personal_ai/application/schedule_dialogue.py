@@ -104,6 +104,28 @@ def schedule_order(text):
     return None
 
 
+def execution_summary(rows, *, titles=True, desktop=True):
+    """Present actual occurrences, not the current plan state or inferred receipt."""
+    labels = {'completed': '已完成', 'failed': '失败', 'partial': '部分完成', 'missed': '错过',
+              'reminded': '已记录提醒', 'pending': '等待', 'running': '执行中', 'cancelled': '已取消'}
+    notices = {'pending': '待通知', 'queued': '正在通知', 'suppressed': '未弹窗',
+               'failed': '桌面通知失败', 'unknown': '通知结果未知', 'unavailable': '桌面通知不可用',
+               'shown': '已提交通知', 'not_requested': '未请求桌面通知'}
+    lines = []
+    for row in rows:
+        status = labels.get(row['status'], '待核对')
+        if row['status'] == 'pending' and row['reason'] == 'waiting_for_previous_occurrence':
+            status = '已排队，等待同一计划的前一期结束'
+        parts = [datetime.fromtimestamp(row['due'], SHANGHAI).strftime('%m-%d %H:%M')]
+        if titles:
+            parts.append(' '.join((row.get('title') or '未命名计划').split()))
+        parts.append(status)
+        if desktop and (row['status'] == 'reminded' or row.get('notice') not in (None, 'not_requested')):
+            parts.append(notices.get(row.get('notice'), '通知结果待核对'))
+        lines.append(' · '.join(parts))
+    return ('执行记录 · 北京时间\n' + '\n'.join(lines)) if lines else '暂无执行记录。'
+
+
 def schedule_request(control, prompt):
     action = control['target'].partition('.')[2]
     if action == 'create':
@@ -113,7 +135,7 @@ def schedule_request(control, prompt):
         return request
     if action == 'list':
         return ''
-    if action in ('recovery', 'budget'):
+    if action in ('recovery', 'budget', 'recent'):
         return action
     command = 'budget' if action == 'limit' else action
     return f"{command} {control['reference']}" + (' ' + control['quote'] if control.get('quote') else '')

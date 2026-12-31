@@ -6,7 +6,7 @@ from uuid import uuid4
 from urllib.parse import urlencode
 
 from ...skills.scheduled.catalog import SOURCES, report_options, preview_options
-from ...application.schedule_dialogue import (HELP, _NUMBER, _number, _DAILY, _due, _ORDER, _normalize,
+from ...application.schedule_dialogue import (HELP, execution_summary, _NUMBER, _number, _DAILY, _due, _ORDER, _normalize,
     _normalize_order, _RELATIVE, _fixed_rule, schedule_order, schedule_request, repeated_order)
 from ...application.calendar_tasks import SHANGHAI
 
@@ -127,6 +127,9 @@ def show_calendar(call_api, request, *, display, confirm):
             if confirm():
                 call_api('/model-budget', method='PUT', body={'daily_model_limit': int(match[1])})
                 _budget(call_api, display)
+        return
+    if request == 'recent':
+        display(execution_summary(call_api(path + '/history')['runs'][:5]))
         return
     if request in ('', 'recovery'):
         _show_plans(call_api(path), display, recovery=request == 'recovery')

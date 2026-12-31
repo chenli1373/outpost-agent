@@ -371,6 +371,7 @@ class RuntimeStore:
                     artifact_id INTEGER PRIMARY KEY REFERENCES runtime_artifacts(id),
                     original BLOB NOT NULL
                 );
+                CREATE INDEX IF NOT EXISTS runtime_session_task_role ON runtime_sessions(task_id, role, id);
                 CREATE INDEX IF NOT EXISTS runtime_message_session ON runtime_messages(session_id, id);
                 CREATE INDEX IF NOT EXISTS runtime_attempt_task ON runtime_attempts(task_id, number);
                 CREATE INDEX IF NOT EXISTS runtime_event_task ON runtime_events(task_id, id);

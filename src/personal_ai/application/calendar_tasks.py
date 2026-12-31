@@ -241,6 +241,18 @@ class CalendarTasks:
             return {'id': plan_id, 'hidden': True}
 
     def occurrences(self, plan_id=None, before=None, cursor_id=None, status=None, days=0, limit=30):
+        # Keep the plan and timeline indexes seekable, including on deep pages.
+        conditions = ['p.hidden_at IS NULL', 'r.due>=?']
+        args = [time.time()-days*86400 if days else 0]
+        if plan_id is not None:
+            conditions.append('r.plan_id=?')
+            args.append(plan_id)
+        if status is not None:
+            conditions.append('r.status=?')
+            args.append(status)
+        if before is not None:
+            conditions.append('(r.due,r.plan_id)<(?,?)')
+            args.extend((before, cursor_id))
         with self.store.session() as db:
             rows = db.execute("""SELECT r.plan_id,r.due,r.status,r.started,r.finished,r.reason,r.delivery,r.notice,
                        r.task_id, r.files, r.wechat_status, r.excerpt, r.stage, r.attempt, r.retry_count,
@@ -248,11 +260,8 @@ class CalendarTasks:
                        CASE WHEN r.status='reminded' THEN json_extract(r.spec,'$.objective') END AS reminder,
                        (SELECT MAX(id) FROM runtime_sessions WHERE task_id=r.task_id AND role='executor') AS session_id
                 FROM calendar_runs r JOIN calendar_plans p ON p.id=r.plan_id
-                WHERE p.hidden_at IS NULL AND (? IS NULL OR r.plan_id=?)
-                AND (? IS NULL OR r.status=?) AND r.due>=?
-                AND (? IS NULL OR (r.due,r.plan_id)<(?,?))
-                ORDER BY r.due DESC,r.plan_id DESC LIMIT ?""",
-                (plan_id, plan_id, status, status, time.time()-days*86400 if days else 0, before, before, cursor_id, limit+1)).fetchall()
+                WHERE """ + ' AND '.join(conditions) +
+                ' ORDER BY r.due DESC,r.plan_id DESC LIMIT ?', (*args, limit+1)).fetchall()
         runs = []
         for row in rows[:limit]:
             run = dict(row)

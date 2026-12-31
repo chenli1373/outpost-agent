@@ -351,7 +351,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', chat_pe
         if client_controls_enabled:
             schedules = tuple('schedule.' + name for name in SCHEDULE_ACTIONS if name not in {'budget','limit','recovery'})
             if hints.get('channel') == 'wechat':
-                controls = (*INBOX_CONTROLS, *WECHAT_READ, *schedules)
+                controls = (*INBOX_CONTROLS, *WECHAT_READ, *(key for key in schedules if key != 'schedule.recent'))
             elif hints.get('channel') == 'desktop':
                 controls = schedules
                 if not proactive_session and session_id is None and shared_binding is None and not images and not draft_base:

@@ -48,7 +48,7 @@ from ...skills.artifact_rules import artifact_rules
 from ...skills.scheduled.declarations import declaration
 from ...application.scheduled_reports import bind_source
 from ...application.calendar_tasks import CalendarTasks, SHANGHAI
-from ...application.schedule_dialogue import calendar_order, conversation_order, schedule_order
+from ...application.schedule_dialogue import calendar_order, conversation_order, execution_summary, schedule_order
 from ...application.runtime_service import normalize_session_name
 from ...application.runtime_replay import check_replay_budget, check_replay_constraints, paused_replay
 from ...application.task_lifecycle import TaskLifecycle
@@ -6954,6 +6954,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
     async def calendar_offer(control, prompt, generation, owner):
         action = control['target'].split('.')[1]
+        if action == 'recent':
+            if generation is not None:
+                raise StateConflict('请在本机查看跨计划执行记录。')
+            page = await asyncio.to_thread(require_calendar().occurrences, limit=5)
+            return execution_summary(page['runs']), None
         plans = visible_schedules(generation, owner)
         now = datetime.now(SHANGHAI)
         if action == 'list':
@@ -7013,16 +7018,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             raise StateConflict('没有可管理的对应计划，请先查看定时任务。')
         number = plan['id']
         if action == 'history':
-            rows = require_calendar().occurrences(plan_id=number,limit=5)['runs']
-            labels = {'completed':'完成','failed':'失败','partial':'部分完成','missed':'错过','reminded':'已提醒',
-                      'pending':'等待','running':'执行中','cancelled':'已取消'}
-            lines = []
-            for row in rows:
-                status = labels.get(row['status'], '待核对')
-                if row['status'] == 'pending' and row['reason'] == 'waiting_for_previous_occurrence':
-                    status = '已排队，等待同一计划的前一期结束'
-                lines.append(f"{datetime.fromtimestamp(row['due'], SHANGHAI):%m-%d %H:%M} · {status}")
-            return '\n'.join(lines) or '暂无执行记录。', None
+            page = await asyncio.to_thread(require_calendar().occurrences, plan_id=number, limit=5)
+            return execution_summary(page['runs'], titles=False, desktop=generation is None), None
         if action in {'edit','skip','redo','text','cancel','run'}:
             # 模型选择动作，程序核实范围。不能把一次性的要求提升为永久改动。
             scope = prompt.replace(control['quote'], '', 1) if control.get('quote') else prompt
