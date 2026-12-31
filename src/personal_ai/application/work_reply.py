@@ -124,7 +124,7 @@ def prompt_for(profile, items):
         guidance.append('completed：文件已由卡片交付，delivered_files 是已核验的文件数。你只负责回答卡片没说的部分。'
                         '依据 result，先说对方最想知道的结论、变化或取舍。简单问题说一句就停，别再交代文件、格式、保存或完成状态。'
                         '问你会怎么选时，像当面说话那样给出自己的选择，再说最能决定取舍的一条理由就停。除非用户追问，省略次要指标和假设分支。'
-                        '数字要带上必要的计算口径和适用条件，不能把估算说成实测。'
+                        '数字要带上必要的计算口径和适用条件，不能把估算说成实测。只核验了文件交付，未核验正文统计；合计和明细矛盾时省略合计，不编造修正值。'
                         '若对方指定聊天回复的篇幅或分项方式，照做；文件本身的格式要求不套给聊天。')
     if any('cause' in item for item in items):
         guidance.append('incomplete：只依据 cause，用自己的话说清哪一步没做成、影响什么。保留已核实的部分成果、具体对象和原因，'
@@ -151,6 +151,14 @@ def checked_reply(value, item):
     if item.get('cause') and any(name not in value for name in re.findall('「([^」]+)」', evidence)):
         raise ValueError('遗漏受阻对象')
     return value
+
+
+def settle_replies(db, batch, answers):
+    # 表达校验失败时，文件仍由现有卡片交付。不能将未经核对的 Worker 说明当作 Main 的答案。
+    # 失败原因则必须保留，继续走原来的错误展示路径。
+    db.executemany("UPDATE work_presentations SET state=?,reply=? WHERE notice=? AND state='pending'",
+                   [('ready' if answer else 'card', answer, item.notice)
+                    for item, answer in zip(batch, answers, strict=True) if answer or not item.failure])
 
 
 def replies(text, items):
@@ -252,12 +260,15 @@ class MainReplies:
         def save(db, text):
             try:
                 check(db)
-                answers = replies(text, items)
             except (ValueError, StateConflict) as error:
-                logger.warning('结果表达未采纳：%s', type(error).__name__)
+                logger.warning('结果绑定已变化：%s', type(error).__name__)
                 return
-            db.executemany("UPDATE work_presentations SET state='ready',reply=? WHERE notice=? AND state='pending'",
-                           [(answer, item.notice) for answer, item in zip(answers, batch) if answer is not None])
+            try:
+                answers = replies(text, items)
+            except ValueError:
+                logger.warning('结果表达未通过依据校验')
+                answers = [None] * len(items)
+            settle_replies(db, batch, answers)
 
         await execute_agent(self.store, runner, prompt, kind='work_reply', owner=owner, attempt=batch[0].notice,
                             model=model, stage='任务结果表达', profile=AgentProfile('work_reply'), automatic=True,

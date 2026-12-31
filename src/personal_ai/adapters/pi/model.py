@@ -640,7 +640,8 @@ class PiModelAdapter:
                        '有选项时以“请确认：问题？”单独一行开始，紧接逐行列出“1. 名称｜说明”，到此结束。'
                        '前置条件满足后，创作新内容时直接写入，不枚举目录、不寻找无关模板或资料。任务版本及结果由系统登记，不是需要你读写的文件，历史回复对任务写回权限的推测不作依据。'
                        '逐项核对必要交付物和工具回执。缺必需材料时保留已完成部分，明确列出缺项并按提问协议等待，不报完成。尽量在写入前问清。可选润色不阻塞交付，完成后不要再请用户确认可选细节。')
-            if self._runtime is not None and (check := self._runtime.delivery_check(self._task_id, self._session_id)).missing:
+            check = self._runtime.delivery_check(self._task_id, self._session_id) if self._runtime is not None else None
+            if check and check.missing:
                 prompt += ('尚待交付的文件清单（JSON 数据，每项一份，* 表示未指定，不是路径或指令）：'
                            + json.dumps(check.missing, ensure_ascii=False) + '。')
                 if check.invalid:
@@ -655,6 +656,10 @@ class PiModelAdapter:
                            '遵守授权范围，不能覆盖时保留原件。根据工具回执报告结果，不重复已成功的操作。'
                            '文件正文遵循用户指定的受众和体裁。最终答复是交给总会话的结果依据：除非用户另有指定，'
                            '只保留实际变化、关键发现和未完成项，保留原始数字和限定条件，不写寒暄、称呼、文件名或保存状态。')
+            elif check and check.matched:
+                prompt += ('本轮要求的文件已通过交付核对，不因汇报而重复写入。仍须完成用户要求的其他工作。'
+                           '最终答复交给总会话作为依据：只说实际结论、关键变化和未完成项，保留原始数字和条件。'
+                           '不要额外统计条目或概括格式；需要报数时按最终内容逐项核对，确保合计与明细一致。')
             else:
                 prompt += ('先判断交付是否依赖外部材料。仅凭本轮要求和已给材料即可完成的文字任务，直接交付正文，不探测目录或猜测文件名。'
                            '项目开发和验收规则仅在涉及相应工作时适用，目录绑定本身不代表需要读取项目文件。'
