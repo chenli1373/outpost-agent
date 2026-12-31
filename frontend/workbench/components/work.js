@@ -587,8 +587,7 @@ function taskRun(card,task,activity,step){
   const action=active?`正在${toolLabel(active.tool)}`:activity.recovery||lastAction;
   const labels={dispatched:'执行中',ok:'完成',failed:'失败',cancelled:'已取消'};
   const rows=tools.map(t=>`${toolLabel(t.tool)} (${t.tool}) · ${labels[t.status]||t.status}`);
-  if(activity.recovery)rows.push(running||['resumed','verify','stop'].includes(task.tool_recovery)
-    ?activity.recovery:'本轮曾遇到读取问题');
+  if(activity.recovery)rows.push(activity.recovery);
   const status=activity.label||states[task.status]||'已停止';
   const summary=queued?activity.reason:status;
   showOperations(run,running?'Working':queued?'等待执行':'已执行',running?action:summary,rows,running);
