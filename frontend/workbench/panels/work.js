@@ -669,7 +669,8 @@ function createWorkBoard(host,tab) {
       const section=boardSection(list,day,null,'queued');
       for(const {item,time} of items)render(section,item,time);
     }
-    if(!rows.length&&!choosing&&!(overview&&waiting)) {
+    if(workStore.paging)element(list,'small','正在核对更早的任务和成果…');
+    else if(!rows.length&&!choosing&&!(overview&&waiting)) {
       const empty=records.some(row=>row.tucked)?'可在「已收起」查看之前的提醒。':'暂无任务。';
       element(list,'p',overview?empty:inbox&&!state.query?'这里暂时没有任务。':'没有匹配的任务。');
     }

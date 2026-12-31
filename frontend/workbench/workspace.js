@@ -5229,8 +5229,12 @@ async function decisionAction(item, extra) {
 
 async function lifecycle(task,kind) {
   const text=kind==='recover'?'确认从已保存的进度恢复任务吗？':kind==='cancel'?'停止后任务不会继续执行。确定停止吗？':kind==='retry'?'将按当前任务记录重新执行。确定继续吗？':kind==='pause'?'暂停后会保留当前进度。确定暂停吗？':'继续执行这项任务吗？';
+  const owner=current;
   if (!confirm(text)) return;
-  try { const r=await fetch('/decision',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({kind,task_id:task.id})}); if(!r.ok) throw Error(); show('工作总览'); }
+  try { const r=await fetch('/decision',{method:'POST',headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin},body:JSON.stringify({kind,task_id:task.id})}); if(!r.ok) throw Error();
+    if(current!==owner)return;
+    if(desktop&&area==='daily')await workStore.refresh();
+    else show('工作总览'); }
   catch { $('#notice').textContent='任务状态待核实，请重新打开任务详情。'; }
 }
 
