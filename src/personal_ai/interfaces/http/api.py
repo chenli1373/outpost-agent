@@ -4301,7 +4301,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     if not original_tasks or (selected is not None and selected not in original_tasks):
                         raise StateConflict('指定目录与来源任务不匹配，请核对目录和任务编号。未执行。')
                 if selected is None:
-                    selected = project.continuation(route['fragment'], target, original_tasks)
+                    selected = project.resolve_work(route, original_tasks, artifact_boundary)
                 live = {row['id']: row for row in proactive.direct_work_candidates(receipt)}
                 candidates = [row for row in original_tasks if live.get(row['id']) == row and
                               (wechat_generation is None or clawbot.connector.is_shared(row['id']))]
@@ -7142,7 +7142,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         receipt=receipt, entry='wechat' if wechat_generation is not None else request.entry,
                         request_id=operation, original_tasks=[selected], artifact_boundary=boundary, aliases=snapshot[2],
                         wechat_generation=wechat_generation, choice=pending, selected=selected)
-                    text = result.get('message') or ('已选择，要求已交给原任务。' if card else
+                    acknowledgement = ('已选定来源，已单独创建新任务。' if result.get('source') else '已选择，要求已交给原任务。')
+                    text = result.get('message') or (acknowledgement if card else
                         f'回执 #{receipt} 已绑定任务 #{result["task_id"]}。')
                 except (StateConflict, HTTPException) as error:
                     text = str(error.detail if isinstance(error, HTTPException) else error)

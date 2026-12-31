@@ -158,6 +158,41 @@ class ProjectWork:
                 return matches[0]
         return None
 
+    def resolve_work(self, route, candidates, boundary):
+        """Resolve against the submission snapshot, never the truncated choice list."""
+        prompt, target = route['fragment'], route.get('target', '').strip()
+        exact = self.continuation(prompt, target, candidates)
+        if exact or re.search(r'[#＃][0-9]', prompt) or (target and target not in prompt):
+            return exact
+        # The route identifies the subject in the user's own words. The rest of
+        # the sentence can name new deliverables, not necessarily the old work.
+        subject = target or prompt
+        titles = {r['id']: (r['title'], r.get('display_title') or '') for r in candidates}
+        literal = {key for key, names in titles.items() if any(
+            len(name) >= 3 and (name in subject or (len(subject) >= 3 and subject in name))
+            for name in names)}
+        # A shared suffix (e.g. two different cities' travel plans) is
+        # insufficient on its own, even if only one candidate was returned.
+        matches = literal
+        source = route.get('source_file')
+        if source and source not in prompt:
+            return None
+        if source or '.' in prompt:
+            paths = _file_topics(prompt)
+            named = self.runtime.delivered_file_owners(candidates, source or prompt, boundary, paths=paths,
+                                                       exact=bool(source))
+            if named:
+                # A derivative can mention the source in its title without owning
+                # it. Check ownership before narrowing by the user's topic.
+                terms = RuntimeStore.reference_terms(subject)
+                related = {key for key in named if terms & RuntimeStore.reference_terms(' '.join(titles[key]))}
+                matches = (named & literal) or related or (named if source or not target else set())
+            elif source or paths:
+                return None
+        if len(matches) == 1:
+            return next(r for r in candidates if r['id'] in matches)
+        return None
+
     @staticmethod
     def choice_candidates(prompt, target, candidates):
         numbers = set(re.findall(r'[#＃]([1-9][0-9]*)', prompt))
@@ -165,7 +200,7 @@ class ProjectWork:
             candidates = [row for row in candidates if str(row['id']) in numbers]
         elif target and target in prompt and any(target in row['title'] or target in (row.get('display_title') or '')
                                                   for row in candidates):
-            # 展示名只能用于候选消歧，不能当作模型授权的精确目标。
+            # 这里仅生成未能自动定位的展示项，不在截断后决定目标。
             candidates = [row for row in candidates if target in row['title'] or target in (row.get('display_title') or '')]
         else:
             # 模型可能把话题改写成历史编号。只用本轮原文与可见标题生成澄清项，

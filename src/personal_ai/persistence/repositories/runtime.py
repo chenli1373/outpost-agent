@@ -584,6 +584,28 @@ class RuntimeStore:
         self.inputs = SessionInputs(store)
         self.dependencies = WorkDependencies(self)
 
+    def delivered_file_owners(self, candidates, text, boundary, *, paths=(), exact=False):
+        """Match verified filenames without loading file bodies or worker transcripts."""
+        from .work_snapshot import verified_delivery
+        revisions = {r['id']: r['dispatch_revision'] for r in candidates}
+        directories = {r['id']: Path(r['directory']) for r in candidates}
+        with self.store.session() as db:
+            db.execute('BEGIN')
+            rows = db.execute("""SELECT a.task_id,f.path,f.artifact_id FROM json_each(?) r
+                JOIN runtime_tasks t ON t.id=CAST(r.key AS INTEGER) AND t.result_revision=r.value
+                JOIN runtime_artifacts a ON a.task_id=t.id AND a.kind='runtime_file'
+                    AND a.status IN ('ready','accepted') AND a.id<=?
+                JOIN runtime_file_snapshots f ON f.artifact_id=a.id""", (json.dumps(revisions), boundary))
+            possible = defaultdict(set)
+            for row in rows:
+                task, path = row['task_id'], Path(row['path'])
+                if paths and not any(path == directories[task] / p for p in paths):
+                    continue
+                if path.name == text or (not exact and path.name in text):
+                    possible[task].add(row['artifact_id'])
+            return {task for task, ids in possible.items() if any(number in ids for _, number in
+                    verified_delivery(db, task, revisions[task]).matched)}
+
     def _source_file_snapshot(self, db, task_id, reply, name):
         """按回执对应的输入区间取已交付快照，不打开工作目录或同名文件。"""
         session, result = reply['session_id'], reply['artifact_id']

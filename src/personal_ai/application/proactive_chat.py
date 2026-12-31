@@ -540,7 +540,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                 prior = history[:-1]
                 pending = any(item.get('kind') == '等待用户补充的任务引用' for item in work)
                 related = ('本机有主题相关的任务，尚未选定。若本轮要修改先前成果，直接调用 delegate_work(action=resume)，'
-                           'target 摘录本轮主题，由系统核对并列出候选。原文保存在工作会话，不能因当前摘录缺失而要求重贴或搜索目录。'
+                           'target 摘录本轮能区分原任务的具体主题，系统会核对并自动定位，只有无法确定时才请用户选择。原文保存在工作会话，不能因当前摘录缺失而要求重贴或搜索目录。'
                            '仅有主题重合不代表用户要求续办，普通聊天和明确新任务不受影响。\n'
                            if not proactive_session and (hints or {}).get('related_work') and not draft_base else '')
                 current = ('\n以上仅为历史资料。以下是本轮唯一的用户输入。若用户明确交办后台工作，'
@@ -554,7 +554,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                            '要求排版、更新数据或引用输入材料不等于要求输出文件。历史产物仅有聊天回复时，修改原内容仍按聊天回复交付，除非用户明确改为文件。无文件交付依据时省略 requires_file。'
                            '用户明确改为只在聊天中交付、不保存文件时必须设置 requires_file=false；只回答补充问题而未变更交付方式时省略，沿用原要求。'
                            '已有文件不等于已有任务。直接指定当前项目的文件做修改，未指向先前任务或其成果时，用 action=current、target 为空；不要用文件路径或编辑内容续办。本轮目的是让已有任务改变交付内容或继续产出时，单项直接调用 delegate_work(action=resume)，'
-                           '无论在做还是已完成。只说主题、没给编号也一样：target 逐字摘录本轮主题，不能从历史补编号，系统负责澄清。'
+                           '无论在做还是已完成。只说主题、没给编号也一样：target 逐字摘录本轮主题，不能从历史补编号，不要为核对任务身份而要求用户重述。'
                            '不要先用 manage_work 查询或定位，它会结束本轮，无法交办修改。用户明确改变当前要求、不再需要原版本时设 replace_current=true；要求先完成再追加时设为 false。排除旧依据时设置 fresh_context=true，重建后原任务历史完全不可见。若指定保留部分旧材料，必须同时'
                            '用 context_quotes 逐字摘录该任务用户原话中仍适用的资料和要求，找不到指定原话就先澄清，不要清空原任务材料。普通补充、修改参数或格式不重建，省略 context_quotes，系统会自动传递本轮原文。'
                            '普通回答不会派发任务，不能声称已派发。历史助手自述不代表实际执行。\n'
