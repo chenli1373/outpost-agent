@@ -177,7 +177,7 @@ def backup_dispatch_upgrade(path, *, upgrade_runtime=True):
         # 派发回执、序号回填与 Runtime 输入版本在不同版本引入。不能仅凭有回执表
         # 就跳过后续升级；未启用 Runtime 的服务本次不迁移任务和队列。
         dispatch_tables = {'work_dispatch_operations', 'work_dispatch_sequences', 'work_dispatch_counters',
-                           'work_receipt_queue', 'work_notice_outcomes', 'work_notice_state'}
+                           'work_receipt_queue', 'work_notice_outcomes', 'work_notice_state', 'work_presentations'}
         required_columns = {
             'runtime_tasks': {'input_revision', 'applied_revision', 'result_revision', 'execution_priority'},
             'runtime_input_queue': {'task_revision', 'runtime_message_id'},

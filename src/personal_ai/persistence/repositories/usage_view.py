@@ -22,7 +22,7 @@ def summarize(rows):
 
 def conversation_calls(db, owner, *, main):
     column, other = ('main_session_id', 'proactive_session_id') if main else ('proactive_session_id', 'main_session_id')
-    return [dict(row) for row in db.execute(f'''SELECT 'dispatch:'||c.id AS call_id,
+    calls = [dict(row) for row in db.execute(f'''SELECT 'dispatch:'||c.id AS call_id,
             g.id AS generation_id,g.message_id,g.source,c.stage,c.model,c.tokens,c.tokens_partial,
             c.token_usage,c.elapsed_seconds,c.stop_reason='pending' AS pending,
             (SELECT strftime('%Y-%m-%dT%H:%M:%SZ',min(o.created_at)) FROM trace_operations o
@@ -30,10 +30,19 @@ def conversation_calls(db, owner, *, main):
         FROM main_conversation_generations g JOIN model_calls c ON c.owner=g.id AND c.kind='main_conversation'
         WHERE g.{column}=? AND g.{other} IS NULL ORDER BY c.id''', (owner,))]
 
+    if main:
+        calls.extend(dict(r) for r in db.execute("""SELECT 'dispatch:'||c.id AS call_id,
+            NULL AS generation_id,n.receipt AS message_id,'work_reply' AS source,c.stage,c.model,c.tokens,
+            c.tokens_partial,c.token_usage,c.elapsed_seconds,c.stop_reason='pending' AS pending,m.created_at AS started_at
+            FROM model_calls c JOIN work_notice_state n ON n.message=c.attempt
+            JOIN main_conversation_messages m ON m.id=n.message AND m.session_id=c.owner
+            WHERE c.kind='work_reply' AND c.owner=? ORDER BY c.id""", (owner,)))
+    return calls
+
 
 def daily_usage(db, day):
     """跨空间只返回数字，不暴露其他会话、任务、模型或 Trace 标识。"""
-    sources = ["""SELECT CASE WHEN g.main_session_id IS NOT NULL THEN 'main'
+    sources = ["""SELECT CASE WHEN c.kind='work_reply' OR g.main_session_id IS NOT NULL THEN 'main'
             WHEN g.proactive_session_id IS NOT NULL THEN 'companion' ELSE 'system' END AS role,
             c.tokens,c.tokens_partial,c.stop_reason='pending' AS pending,
             (SELECT min(o.created_at) FROM trace_operations o

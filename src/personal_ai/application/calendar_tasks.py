@@ -590,10 +590,15 @@ class CalendarTasks:
             owner = db.execute('SELECT owner FROM calendar_conversations WHERE plan_id=?', (row['plan_id'],)).fetchone()
             if owner:
                 when = datetime.fromtimestamp(row['due'], SHANGHAI)
-                label = {'reminded':'提醒','completed':'已完成','partial':'部分完成','missed':'已错过',
-                         'cancelled':'已取消','failed':'执行失败'}.get(status,'执行记录已更新')
-                body = spec['objective'] if status == 'reminded' else '请在定时任务的执行记录中查看。'
-                text = f"计划 #{row['plan_id']} · {when:%m-%d %H:%M} 北京时间 · {label}：{body}"
+                # 定时执行不另调模型，不把产物或运行细节带入总会话。提醒保留原话。
+                title = spec.get('title') or '定时任务'
+                outcome = {'completed':'这期已完成。', 'partial':'这期只完成了一部分，请核对执行记录。',
+                           'missed':'这期错过了执行时间。', 'cancelled':'这期已取消。',
+                           'failed':'这期没能完成，请查看执行记录。', 'insufficient':'这期的证据不足。',
+                           'collection_failed':'这期没有取到所需资料。', 'waiting':'还在等可供比较的基线。',
+                           'empty':'这期没有可交付的内容。'}.get(status, '这期有新记录。')
+                body = spec['objective'] if status == 'reminded' else f'{title}：{outcome}'
+                text = f'{when:%m-%d %H:%M} 北京时间 · {body}'
                 self.conversations.record_calendar_notice(db, owner['owner'], text)
         return saved
 

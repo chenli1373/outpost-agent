@@ -58,6 +58,10 @@ def _index(db, owner, *, statuses=(), query=None, before_updated_at=None, before
         SELECT t.id,t.status,t.created_at,t.updated_at,t.applied_revision,t.result_revision,t.input_revision,
             {SessionInputs.DESIRED_SQL} AS desired_revision,t.execution_priority,t.work_display,
             owned.latest_receipt,dispatch.first_receipt,dispatch.origin,
+            (SELECT x.notice||':'||x.state FROM work_notice_state n JOIN work_presentations x ON x.notice=n.message
+             WHERE n.task=t.id AND n.receipt=owned.latest_receipt AND n.outcome=(
+                SELECT max(e.id) FROM runtime_events e WHERE e.task_id=t.id AND e.type IN
+                ('session_finished','session_started','user_message','material_scope_reset'))) AS presentation,
             coalesce(dispatch.owner,owned.source_session) AS source_session, p.directory,
             {WORK_TITLE_SQL} AS title,
             json_extract(o.proposal,'$.goal_summary') AS summary,
@@ -184,6 +188,13 @@ def _card(db, row, owner):
     if row['permission_state'] not in ('declared', 'authorized'):
         return dict(item, restricted=True)
     task = row['id']
+    if row['presentation'] and row['desired_revision'] == row['applied_revision']:
+        notice = int(row['presentation'].split(':')[0])
+        view = db.execute('''SELECT x.state,x.reply,n.artifact,n.receipt FROM work_presentations x
+            JOIN work_notice_state n ON n.message=x.notice JOIN main_conversation_messages m ON m.id=n.receipt
+            WHERE x.notice=? AND m.session_id=? AND x.state!='fallback' ''', (notice, owner)).fetchone()
+        if view:
+            item['presentation'] = dict(view)
     item.update(title=row['title'], summary=row['summary'], project=Path(row['directory']).name if row['directory'] else None)
     steps = db.execute('''SELECT step_key,title,status FROM runtime_task_steps
         WHERE task_id=? AND attempt_id=? AND status!='superseded' ORDER BY step_order,id''',

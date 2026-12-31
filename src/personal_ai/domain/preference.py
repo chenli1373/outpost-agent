@@ -37,6 +37,13 @@ def chat_preference(text):
     return slot, value
 
 
+def address_preference(row):
+    """仅识别独立称呼或聊天投影，保留有条件的交付要求。"""
+    if row.get('key') == '称呼' and row['value'].startswith('称呼：'):
+        return True
+    return preference_slot(row['value'].strip().rstrip('。！!')) == '称呼'
+
+
 def preference_slot(text):
     pair = _single_preference(text)
     return pair[0] if pair else None

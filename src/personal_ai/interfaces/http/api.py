@@ -87,6 +87,7 @@ from ...application.observation_service import (
 from ...application.intake import scan
 from ...application.discovery import discover, discovery_source, suggestion_detail, snapshot_material, task_prompt, TEMPLATES
 from ...application.work_dreams import consolidate
+from ...application.work_reply import MainReplies
 from ...application.companion_dreams import consolidate as consolidate_companion
 from ...application import dream_dialogue, personal_controls
 from ...application.conversation_hardening import (ConversationLedger, ExecutionAdmission, ForegroundExecutionRegistry, make_request,
@@ -2137,6 +2138,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     except WorkerError as error:
                         raise StateConflict('无法读取当前 Pi 模型的上下文窗口配置') from error
 
+                def resolve_reply(owner):
+                    choice = daily_model_choice(session_id=owner) if model_catalog else native_selection()
+                    selected, model = frozen_runner(choice)
+                    return selected, model, choice
+
+                replies = MainReplies(store, runtime_store, persona, resolve_reply, context_budget,
+                                      memory, main_conversation_memory_identity)
+
                 def format_work_receipt(snapshot, event, db):
                     """Write a short, user-facing result receipt back to the originating main session.
 
@@ -2264,6 +2273,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
                 def remind_runtime_outcome(event):
                     snapshot = deliver_work_receipt(event)
+                    if snapshot:
+                        replies.submit(snapshot, event)
                     if not work_banners_enabled():
                         return
                     task = runtime_store.task(event['task_id'])
@@ -2447,7 +2458,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 else:
                     set_persona = getattr(runtime_service, 'set_persona', None)
                     if set_persona is not None:
-                        set_persona(persona.prompt())
+                        set_persona(persona.prompt_for(worker=True))
             store.recover()
             if managed_runtime:
                 proactive.recover_dispatches()
@@ -2457,6 +2468,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 await lifecycle().startup(discovery)
             if managed_runtime:
                 for pending_result in proactive.pending_work_results():
+                    # 恢复已有回执不追补模型调用。
                     deliver_work_receipt(pending_result)
             wechat_jobs = []
             if managed_runtime or wechat_client is not None and isinstance(runtime_service, RuntimeService):
@@ -2556,6 +2568,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         try:
                             if managed_runtime:
                                 await runtime_service.shutdown()
+                                await replies.close()
                         finally:
                             monitors = list(replay_monitors)
                             for monitor in monitors:
@@ -5948,7 +5961,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         item = persona.save(change)
         set_persona = getattr(runtime_service, 'set_persona', None) if runtime_service else None
         if set_persona is not None:
-            set_persona(persona.prompt())
+            set_persona(persona.prompt_for(worker=True))
         item['profile'] = PersonaStore.dump(item['profile'])
         return item
 
@@ -5957,7 +5970,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         item = persona.rollback(version)
         set_persona = getattr(runtime_service, 'set_persona', None) if runtime_service else None
         if set_persona is not None:
-            set_persona(persona.prompt())
+            set_persona(persona.prompt_for(worker=True))
         item['profile'] = PersonaStore.dump(item['profile'])
         return item
 
@@ -6342,15 +6355,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         # 用户回复和自动 Companion 都是独立的聊天 lane，不与 Worker
         # 争抢执行槽；只有有副作用的工作流沿用 auxiliary。
         async with nullcontext() if source in {'reply', 'proactive'} else auxiliary:
-            profile = persona.current()['profile']
+            chat_persona = persona.chat_persona()
             message_id = await generate_proactive_chat(
-                proactive, selected, model=identity, persona=PersonaStore.render_prompt(profile), busy=occupied,
+                proactive, selected, model=identity, chat_persona=chat_persona, busy=occupied,
                 budget=context_budget, source=source, memory=memory if validate_share is None or shared_binding else None,
                 memory_model=memory_identity, validate_model=validate_chat_model,
                 observe_tick=observe_proactive_tick, delegation_routes=delegation_routes, proactive_session=proactive_session,
                 notify=notify_proactive if source == 'proactive' else None, images=images, session_id=session_id, draft_base=draft_base, hints=hints, shared_binding=shared_binding,
                 network_gateway=NetworkGateway.from_environment() if source == 'reply' else None, workspace_chat=workspace_chat)
-            return message_id, profile.name, selection
+            return message_id, chat_persona.profile.name, selection
 
     @app.get('/main-conversation/memories/last-recall')
     async def last_memory_recall(before: int | None = Query(default=None, gt=0, le=2**63-1)):
@@ -8628,7 +8641,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                  'output_digest': observations_by_id[number]['output_digest']}
                 for number in trial.regression_observation_ids
             ]
-            plan['runtime_persona'] = persona.prompt_for([('project', project_key)])
+            plan['runtime_persona'] = persona.prompt_for([('project', project_key)], worker=True)
             preferences = authorized_project_preferences(inbox, project)
             if preferences:
                 plan['runtime_preference_ids'] = [row['id'] for row in preferences]

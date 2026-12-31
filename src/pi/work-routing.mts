@@ -15,6 +15,7 @@ const workspaceSelector = { type: 'string', minLength: 1, maxLength: 4096,
   description: '查询、控制、续办、引用或派生已有任务时，用户限定了来源目录就必须填写，即使同时给了任务编号。逐字摘录目录简称、绝对路径或“当前目录”，不含“目录下”等连接词；不用于指定新任务的目录。' };
 
 const workFields = {
+  reply_mode: {type: 'string', enum: ['card', 'direct', 'brief'], description: '交付后的呈现。用户明确不要回复、只交文件或纯文件操作没有新信息时用 card；要求原样回复或只在聊天交付成稿用 direct；文件含有值得说的变化、发现或需要总结时用 brief。只限制文件正文不代表不要回复。'},
   display_title: {type: 'string', maxLength: 40, description: '新建、派生任务时概括本项对象和动作，作为简短标题。不截断原话，不含编号、路径、状态或其他任务内容。用户明确命名则用 title。'},
   goal_summary: {type: 'string', maxLength: 160, description: '新建、派生时用一句话概述本项目标和预期交付，不补写条件、权限或完成情况。'},
   replace_current: { type: 'boolean', description: '仅 resume 或 task_append。用户明确改掉当前正在做的要求、不要原版本时填 true；要求等原结果再继续、追加另一份内容、意思不明确时填 false。不得与 fresh_context 同用。' },

@@ -45,6 +45,11 @@ def attach_receipts(db, messages):
               AND json_extract(e.detail,'$.input_id')=r.input_id ORDER BY e.id LIMIT 1) AS revision
         FROM receipts r
     ) SELECT b.*, a.id AS artifact_id, a.version,
+        (SELECT json_object('receipt',n.receipt,'artifact',n.artifact,'reply',x.reply,'state',x.state)
+         FROM work_notice_state n JOIN work_presentations x ON x.notice=n.message
+         WHERE n.task=b.task_id AND n.receipt=b.id AND n.outcome>b.boundary AND n.artifact=a.id
+           AND a.status IN ('ready','accepted') AND x.state IN ('ready','card')
+         ORDER BY n.outcome DESC LIMIT 1) AS presentation,
         (SELECT m.content FROM runtime_events u
          JOIN runtime_model_calls c ON c.input_event_id=u.id AND c.task_id=b.task_id
          JOIN runtime_events e ON e.task_id=c.task_id AND e.session_id=c.session_id AND e.type='model_turn'
@@ -72,6 +77,8 @@ def attach_receipts(db, messages):
         # Preserve the question on its own receipt, even after the worker resumes.
         if row['question']:
             ref['question'] = question_view(row['question'])
+        if row['presentation']:
+            ref['presentation'] = json.loads(row['presentation'])
         blocks = [ref]
         if row['artifact_id']:
             blocks.append(dict(type='artifact', task_id=row['task_id'], revision=revision,

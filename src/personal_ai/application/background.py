@@ -119,7 +119,7 @@ async def execute_ticket(ticket, pause_generations, *, store, runner, model_id, 
             raise WorkerError('恢复审查时批准的修复或授权已变化')
         await run_ticket(store, ticket, authorized_runner, skill=skill['markdown'], selected=selected,
                          budget=budget, checks=checks,
-                         persona=persona.prompt(), review_format=review_format, recovery=recovery,
+                         persona=persona.prompt_for(worker=True), review_format=review_format, recovery=recovery,
                          observation=(inbox, workflows[inbox].name),
                          evidence_packet=(ticket['input'] if workflows[inbox].review_evidence == 'input' else None),
                          artifact_checks=check_artifact)

@@ -150,6 +150,18 @@ class Memory:
                 FROM memory_evidence WHERE memory_id=? AND kind='user_confirmation'""", (memory_id,)).fetchone()
             return dict(row)
 
+    def preference_priority(self, memory_id):
+        """仅比较已获准的偏好，不把原文或来源带入共享投影。"""
+        with self.store.session() as db:
+            row = db.execute("""SELECT key,scope,recorded_at,
+                (SELECT MAX(recorded_at) FROM memory_evidence
+                 WHERE memory_id=memories.id AND kind='user_confirmation') AS confirmed
+                FROM memories WHERE id=? AND status='confirmed'""", (memory_id,)).fetchone()
+            if not row:
+                return False, 0
+            local = row['scope'] != 'global' or overridden_id(row['key']) is not None
+            return local, max(row['confirmed'] or 0, row['recorded_at'] or 0)
+
     def sharing(self, source, model):
         with self.store.session() as db:
             row = db.execute('SELECT value FROM settings WHERE key=?', ('memory_sharing:' + str(source),)).fetchone()

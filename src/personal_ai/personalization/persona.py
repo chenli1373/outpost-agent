@@ -1,12 +1,15 @@
 """Persistent, user-controlled presentation preferences for Personal AI."""
 
+from dataclasses import dataclass
 import json
+import time
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 from typing import Iterable, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
 
+from ..domain.preference import address_preference
 from ..persistence.database import StateConflict, Store
 
 
@@ -37,6 +40,25 @@ class PersonaChange(BaseModel):
 
 
 PersonaScope = tuple[Literal['project', 'task'], str]
+
+
+@dataclass(frozen=True)
+class ChatPersona:
+    profile: PersonaProfile
+    address_since: int
+
+    def resolve_address(self, rows, priority):
+        # 只缩小候选集，胜出的记忆仍须经过召回、预算和撤权检查。
+        names = {r['id']: priority(r['id']) for r in rows if address_preference(r)}
+        if not names:
+            return self.profile, rows
+        winner = max(names, key=lambda mid: (names[mid], mid))
+        profile = self.profile
+        if profile.address_user and names[winner] <= (False, self.address_since):
+            winner = None
+        else:
+            profile = profile.model_copy(update={'address_user': ''})
+        return profile, [r for r in rows if r['id'] not in names or r['id'] == winner]
 
 
 class PersonaStore:
@@ -109,8 +131,11 @@ class PersonaStore:
         self._mark_current(db, version)
         return self._row(db, version) | {'active': True}
 
-    @staticmethod
-    def _mark_current(db, version):
+    def _mark_current(self, db, version):
+        previous = self._row(db, self._active_version(db))['profile']
+        if previous.address_user != self._row(db, version)['profile'].address_user:
+            db.execute('INSERT OR REPLACE INTO persona_settings VALUES (?,?)',
+                       ('address_since', str(int(time.time()))))
         db.execute('INSERT OR REPLACE INTO persona_settings VALUES (?,?)', ('active_version', str(version)))
 
     def _archive(self, db, change, previous):
@@ -132,6 +157,23 @@ class PersonaStore:
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             return self._current(db)
+
+    def chat_persona(self):
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            current = self._current(db)
+            since = db.execute("SELECT value FROM persona_settings WHERE key='address_since'").fetchone()
+            if since is not None:
+                return ChatPersona(current['profile'], int(since['value']))
+            # 升级已有库时回溯同一称呼的连续版本，不以最近一次修改语气的时间为准。
+            start = 0
+            for row in db.execute("""SELECT profile,strftime('%s',created_at) AS stamp
+                                     FROM persona_versions WHERE id<=? ORDER BY id DESC""", (current['id'],)):
+                if json.loads(row['profile']).get('address_user', '') != current['profile'].address_user:
+                    break
+                start = int(row['stamp'])
+            db.execute('INSERT INTO persona_settings VALUES (?,?)', ('address_since', str(start)))
+            return ChatPersona(current['profile'], start)
 
     def versions(self):
         with self.store.session() as db:
@@ -213,31 +255,36 @@ class PersonaStore:
             selected['active'] = selected['scope_type'] == 'global'
             return selected
 
-    def prompt_for(self, scopes: Iterable[PersonaScope] = (), *, global_persona=None):
+    def prompt_for(self, scopes: Iterable[PersonaScope] = (), *, global_persona=None, worker=False):
         profile = self.resolve(scopes, global_persona=global_persona)['profile']
-        return self.render_prompt(profile)
+        return self.render_prompt(profile, worker=worker)
 
     def prompt(self):
         return self.prompt_for()
 
     @staticmethod
-    def render_prompt(profile: PersonaProfile):
+    def render_prompt(profile: PersonaProfile, *, worker=False):
         lines = [
             '以下是 Personal AI 的人格与表达偏好。它只影响表达方式，不得覆盖当前用户明确要求、任务 Skill、专业标准、权限或强制审查规则。',
-            f'名称：{profile.name}',
-            f'身份：{profile.identity}',
-            f'核心性格：{"、".join(profile.traits)}',
-            f'语气：{profile.tone}',
-            f'详细程度：{profile.verbosity}',
-            f'主动程度：{profile.initiative}',
-            f'直接程度：{profile.directness}',
-            f'幽默程度：{profile.humor}',
-            f'禁用表达：{"、".join(profile.forbidden_styles)}',
+            '详略：' + _DETAIL[profile.verbosity],
+            '判断：' + _DIRECT[profile.directness],
+            '禁用表达：' + '、'.join(profile.forbidden_styles),
         ]
+        if worker:
+            lines.extend((
+                '给用户回话时的性格：' + '、'.join(profile.traits),
+                '仅用于和用户交流的语气：' + profile.tone,
+                '文件内容和代写正文不套用上述口吻。按用户要求、受众和体裁写，避免混入助手自称、对用户的称呼或聊天习惯。',
+            ))
+            return '\n'.join(lines)
+        lines.extend((f'名称：{profile.name}', f'身份：{profile.identity}',
+                      '核心性格：' + '、'.join(profile.traits), f'语气：{profile.tone}',
+                      '主动表达：' + _INITIATIVE[profile.initiative], '幽默：' + _HUMOR[profile.humor]))
         if profile.address_user:
             lines.append(f'对用户的称呼：{profile.address_user}')
+        lines.append('只在自然时称呼用户。本轮明确要求、当前会话仍有效的临时约定优先；否则只用有效称呼，不沿用历史回复、示例中的叫法。')
         if profile.examples:
-            lines.append('表达示例：' + '；'.join(profile.examples))
+            lines.append('只参考节奏和分寸，不照搬句子、经历或口头禅：' + '；'.join(profile.examples))
         return '\n'.join(lines)
 
     @staticmethod
@@ -251,3 +298,12 @@ class PersonaStore:
     @staticmethod
     def dump(profile):
         return json.loads(profile.model_dump_json())
+
+
+_DETAIL = {'low': '直说重点，能一句说完就停。', 'medium': '简单的事简答，复杂的事说清关键依据。',
+           'high': '展开必要的细节、例子和取舍，不重复结论。'}
+_DIRECT = {'low': '委婉指出分歧，不隐瞒风险。', 'medium': '坦诚说明理由，给对方判断空间。',
+           'high': '有判断就直说，指出具体分歧和影响，不迎合。'}
+_INITIATIVE = {'low': '跟随话题，不主动延伸。', 'medium': '有用时才补充一个角度。',
+               'high': '合适时主动接一个有意思的细节或给出首选，不增加打扰或擅自行动。'}
+_HUMOR = {'off': '不用玩笑。', 'low': '仅在轻松时偶尔诙谐。', 'medium': '轻松时可用反差和俏皮话，严肃话题和失误不调侃。'}

@@ -25,6 +25,11 @@ def install(db):
         task INTEGER NOT NULL, outcome INTEGER NOT NULL, artifact INTEGER,
         read_at TEXT, opened_at TEXT, UNIQUE(receipt,outcome)
     )''')
+    db.execute('''CREATE TABLE IF NOT EXISTS work_presentations (
+        notice INTEGER PRIMARY KEY REFERENCES work_notice_state(message) ON DELETE CASCADE,
+        state TEXT NOT NULL CHECK(state IN ('pending','ready','fallback','card')),
+        reply TEXT, CHECK ((state='ready')=(reply IS NOT NULL))
+    )''')
     db.execute('CREATE INDEX IF NOT EXISTS work_notice_task ON work_notice_state(task,outcome)')
 
 

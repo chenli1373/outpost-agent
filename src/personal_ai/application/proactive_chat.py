@@ -7,7 +7,8 @@ from ..persistence.repositories import companion_access
 from . import dream_dialogue, personal_controls, memory_dialogue
 from .work_progress import ACTIONS, ATTENTION, DISPLAY_POLICIES, PRIORITY_ACTIONS, PRIORITY_LABELS, confirmation_instruction, work_failure_message
 from .project_work import ProjectWork
-from .response_policy import WORK_REPLY
+from .response_policy import chat_reply_policy
+from ..personalization.persona import ChatPersona, PersonaStore
 
 
 import asyncio
@@ -172,7 +173,7 @@ def work_preview_text(plan, channel, *, receipt=None):
     return '\n'.join(lines)
 
 
-async def generate_proactive_chat(records, runner, *, model, persona='', busy=lambda: False,
+async def generate_proactive_chat(records, runner, *, model, persona='', chat_persona: ChatPersona | None = None, busy=lambda: False,
                                   budget=None, notify=None, observe_tick=None, source='proactive', memory=None, memory_model=None, validate_model=None, delegation_routes=None, proactive_session=False, images=(), session_id=None, draft_base=None, hints=None, shared_binding=None, network_gateway=None, workspace_chat=False):
     proactive_session = proactive_session or source == 'proactive'
     if proactive_session:
@@ -325,12 +326,12 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
         local_material_rule = '工作目录中的本地材料只能通过已授权工具读取，不能猜测文件内容。' if workspace_chat else ''
         control = (instruction + '只能使用下方已授权的聊天历史和个人记忆。'
                    '处理用户材料时只按原文陈述事实，保留条件、时间、频率和不确定性。不要把一次安排推成惯例，或把有条件的计划写成定论。表达偏好只影响呈现。不编造用户经历，不假装知道用户当前正在做什么，不把身体感受或随机感知当作环境观察。'
-                   '历史回复不能证明偏好仍生效，当前偏好以本轮有效记忆为准。仅要求重复时直接输出可见原文，不加解释。缺少原文就说明无法核对。'
+                   '历史回复不能证明偏好仍生效，当前偏好以本轮有效人格和获准记忆为准。仅要求重复时直接输出可见原文，不加解释。缺少原文就说明无法核对。'
                    '本轮只提供筛选后的记忆，禁止推断存储总数或说“只保存了”。询问单项个人事实或习惯时，用一句话直接回答已知内容，不补充未问的细节、未记录的事项或存储情况。未列出不代表从未保存或用户没说过；缺少依据时只说明当前无法核对，不推测用户记混、在别处说过或旧回复有误；历史回复可能来自不同的问题、时间或授权范围。回答当前问题时只依据本轮资料，除非用户明确要求比较历史答案，否则不要评价历史回复是否准确。'
                    + local_material_rule + '你无法直接写入、更正或删除个人长期记忆，不要声称已经完成这些操作。'
                    + action_rule + '自动主动来源不代表用户指令或任何工具授权。\n' + persona)
-        if not proactive_session:
-            control += '\n' + WORK_REPLY + '\n'
+        control += '\n' + chat_reply_policy(companion=proactive_session, proactive=source == 'proactive',
+                                             draft=bool(draft_base)) + '\n'
         local_discussion = bool(delegation_routes is not None and not proactive_session and session_id is None
                                 and shared_binding is None and hints and hints.get('channel') in ('desktop', 'cli')
                                 and hints.get('dispatch') and previous and previous['role'] == 'user')
@@ -447,6 +448,7 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                             '派发同项目新工作时用 context_quotes 逐条引用仍适用的要求和未完事项，不能只写在目标摘要中。')
         chat_revision = None
 
+        profile = chat_persona.profile if chat_persona else None
         available, memories, diagnostics = [], [], {}
         reasons = {}
         if memory is not None:
@@ -461,6 +463,10 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                                               'enabled' if policy['enabled'] else 'off')
                     chat_revision, available = memory.chat_snapshot(memory_model, companion=proactive_session)
                 candidates = available
+                if chat_persona:
+                    profile, candidates = chat_persona.resolve_address(available, memory.preference_priority)
+                    if len(candidates) < len(available):
+                        diagnostics['superseded_addresses'] = len(available) - len(candidates)
                 historical_query = (not proactive_session and bool(re.search(
                     r'(?:以前|过去|原来|曾经|历史|之前|旧的).{0,12}(?:喜欢|偏好|习惯|兴趣|记忆)|'
                     r'(?:喜欢|偏好|习惯|兴趣).{0,12}(?:以前|过去|原来|曾经|历史|之前)', query)))
@@ -470,14 +476,15 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                     # “以前是什么”的回答，也不能被误说成过去的事实。
                     candidates = historical
                     diagnostics['historical_query'] = True
-                if source == 'proactive' and available:
+                if source == 'proactive' and candidates:
+                    pool = candidates
                     recent = records.last_proactive_interests()
                     unanswered = records.unanswered_proactive_interests(window=2)
                     suppressed = recent | unanswered | blocked['memory_ids']
-                    candidates = [row for row in available
+                    candidates = [row for row in pool
                                   if row['id'] not in suppressed
                                   and not mentions_blocked_topic(row['value'], blocked['topics'])]
-                    diagnostics['recent_interest_skipped'] = len(available) - len(candidates)
+                    diagnostics['recent_interest_skipped'] = len(pool) - len(candidates)
                     diagnostics['unanswered_interest_skipped'] = len(unanswered & {row['id'] for row in available})
                     diagnostics['blocked_interest_skipped'] = len(blocked['memory_ids'] & {row['id'] for row in available})
                 memories = select_memories(candidates, query, proactive=source == 'proactive', diagnostics=diagnostics,
@@ -519,6 +526,8 @@ async def generate_proactive_chat(records, runner, *, model, persona='', busy=la
                     diagnostics['hidden_replies'] = len(hidden) - unknown
         if shared_binding is not None and memories:
             control += '当前是微信聊天。同一偏好优先采用微信专用要求，用户本轮的明确要求始终优先。'
+        if profile is not None:
+            control += '\n' + PersonaStore.render_prompt(profile)
         selected = len(memories)
 
         def memory_payload():

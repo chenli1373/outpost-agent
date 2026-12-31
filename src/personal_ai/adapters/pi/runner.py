@@ -89,6 +89,7 @@ class WorkOperation(BaseModel):
     workspace: str | None = Field(default=None, min_length=1, max_length=4096, pattern=r'\S')
     display_title: str | None = Field(default=None, max_length=40)
     goal_summary: str | None = Field(default=None, max_length=160)
+    reply_mode: Literal['card', 'direct', 'brief'] | None = None
     title: str | None = Field(default=None, max_length=200)
     pinned: bool | None = Field(default=None, strict=True)
     source_file: str | None = Field(default=None, max_length=255)
@@ -146,6 +147,7 @@ class WorkRoute(BaseModel):
     workspace: str | None = Field(default=None, min_length=1, max_length=4096, pattern=r'\S')
     display_title: str | None = Field(default=None, max_length=40)
     goal_summary: str | None = Field(default=None, max_length=160)
+    reply_mode: Literal['card', 'direct', 'brief'] | None = None
     title: str | None = Field(default=None, max_length=200)
     pinned: bool | None = Field(default=None, strict=True)
     source_file: str | None = Field(default=None, max_length=255)

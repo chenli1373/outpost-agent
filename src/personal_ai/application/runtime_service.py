@@ -310,7 +310,7 @@ class RuntimeService:
                 scopes = [('project', project_key), ('task', str(task_id))]
                 persona_prompt = self._persona_store.prompt_for(
                     ((scope_type, scope_key) for scope_type, scope_key in scopes if scope_key),
-                    global_persona=global_persona,
+                    global_persona=global_persona, worker=True,
                 )
             def messages(instructions, user):
                 location = (f'本项目会话绑定目录为 {bound_root}。'
