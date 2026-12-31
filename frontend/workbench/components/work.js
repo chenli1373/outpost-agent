@@ -257,6 +257,22 @@ function paintLookup(group) {
   const mark=JSON.stringify([pending,workStore.ready,workStore.error,...group.items.map(i=>workStore.tasks.get(i.task_id)?.revision)]);
   if(group.dataset.mark===mark)return;
   group.dataset.mark=mark;group.replaceChildren();
+  // 只汇总本次查询里仍可见的历史状态，不用今天的重试结果改写当时的结论。
+  const labels={...states,blocked:'受阻',context_limit:'上下文已满',output_limit:'输出未完'};
+  const lookupLabel=item=>item.needs_input?'等待补充':labels[item.status]||'状态待核对';
+  const counts=new Map();
+  if(!workStore.error&&group.items.length>1) {
+    for(const item of group.items) {
+      const task=workStore.tasks.get(item.task_id);
+      if(!task||task.restricted)continue;
+      const label=lookupLabel(item);
+      counts.set(label,(counts.get(label)||0)+1);
+    }
+    if(counts.size) {
+      const summary=Array.from(counts,([label,n])=>`${n} 项${label}`).join('，');
+      element(group,'p',`${summary}。`,'lookup-summary');
+    }
+  }
   for(const item of group.items) {
     const task=workStore.tasks.get(item.task_id);
     const row=element(group,'div','','lookup-result');
@@ -264,14 +280,27 @@ function paintLookup(group) {
       element(row,'strong',workStore.error?'工作状态待核对':!workStore.ready||(!task&&pending)?'正在核对工作…':task?.permission_state==='expired'?'授权已到期，无法查看成果':'原工作暂不可用');continue;
     }
     const changed=item.revision!==task.result_revision;
-    element(row,'strong',`${task.title} · ${states[item.status]||'状态待核对'}`);
+    const done=['completed','succeeded'].includes(item.status);
+    const waiting=item.needs_input||item.status==='awaiting_user';
+    const tone=done?'done':waiting?'waiting':item.failure_reason_text?'failed':'neutral';
+    const open=button(row,'',()=>workDetail(task),`lookup-open ${tone}`);
+    open.title='查看当前进度';
+    const symbol=done?'completed':waiting?'等你处理':item.failure_reason_text?'异常':'排队中';
+    navIcon(open,boardIcons[symbol]);
+    element(open,'strong',task.title);
+    element(open,'span',lookupLabel(item),'lookup-state');
+    navIcon(open,'M9 6l6 6-6 6');
     // 查询展示当时的原因。同版重试也可能失败，不能借用当前任务的错误。
-    if(item.failure_reason_text) {
-      readReply(element(group,'div','','task-failure message-text'),item.failure_reason_text);
+    if(item.failure_reason_text)readReply(element(row,'div','','task-failure message-text'),item.failure_reason_text);
+    if(changed)button(row,'结果有更新，查看要求历史',()=>workDetail(task,'history'),'lookup-history');
+    else if(task.artifacts.length) {
+      const links=element(row,'div','','lookup-links');
+      for(const asset of task.artifacts) {
+        const link=button(links,'',()=>workArtifact(task,asset),'lookup-asset');
+        navIcon(link,asset.name?'M6 2h8l5 5v15H6zM14 2v6h5M9 12h7M9 16h5':'M4 4h16v13H9l-5 4zM8 9h8M8 13h5');
+        element(link,'span',asset.name||'查看回复');
+      }
     }
-    if(changed)button(row,'结果有更新，查看要求历史',()=>workDetail(task,'history'));
-    else for(const asset of task.artifacts)button(row,`${asset.name||'查看回复'}　↗`,()=>workArtifact(task,asset),'work-output');
-    button(row,'查看当前进度',()=>workDetail(task));
   }
 }
 let replyObserver;
@@ -338,11 +367,11 @@ function updateTaskCards() {
     if(notice.session_id!==current.id)continue;
     const article=messageNodes.get(notice.id)?.article;
     if(!article)continue;
-    const available=messageNodes.get(notice.receipt)?.article.querySelector('[data-task]');
+    const available=messageNodes.get(notice.receipt)?.article.querySelector(`.work-card[data-task="${notice.task_id}"]`);
     // 原卡可能已滚出视野；失败通知是本次执行的独立回复，不随原卡折叠。
     const failure=notice.accessible&&notice.failure_reason_text;
     const currentFailure=available?.parentElement.querySelector('.task-failure');
-    article.hidden=!!available&&(!failure||currentFailure?.textContent===failure);
+    article.hidden=!!available&&(!failure||currentFailure?.rawCause===failure);
     if(article.hidden)continue;
     if(failure) {
       article.replaceChildren();
@@ -456,6 +485,7 @@ function paintTaskCard(card) {
   const cause=blocked?task.failure_reason_text:activity.group==='异常'?activity.reason:null;
   if(cause) {
     const failure=element(card.parentElement,'div','','task-failure message-text');
+    failure.rawCause=cause;
     card.after(failure);
     readReply(failure,cause);
   } else if(needsInput&&!task.can_edit_requirements)element(card,'p',task.question?.title||task.pending_question);
