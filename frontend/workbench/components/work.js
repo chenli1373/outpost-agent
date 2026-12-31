@@ -237,24 +237,9 @@ function workMessage(host,message) {
     readReply(element(original,'div','','message-text'),message.content);
     return true;
   }
-  if(block?.type==='task_choice') {
-    const card=element(host,'section','','work-card');
-    element(card,'strong','要继续哪项工作？');
-    element(card,'small','确认前不会修改任何任务');
-    for(const option of block.items) {
-      const pick=button(card,'',async()=>{
-        const epoch=workStore.epoch;
-        card.querySelectorAll('button').forEach(el=>el.disabled=true);
-        try {
-          const response=await desktopRequest(`${workURL(option.task_id)}/choice`,{receipt:block.receipt,request_id:crypto.randomUUID()});
-          if(epoch!==workStore.epoch)return;
-          if(response.work_task?.started===false)throw Error(response.work_task.message);
-          workStore.refresh();pollConversation();
-        } catch(e) {if(card.isConnected)element(card,'p',e.message||'请重新核对目标');}
-      },'work-option');
-      element(pick,'strong',workStore.tasks.get(option.task_id)?.title||option.title);
-      element(pick,'small',`${option.project} · ${states[option.status]||'待核对'} · ${shortTime(option.updated_at)}`);
-    }
+  if(taskChoice(message)) {
+    // A deferred choice needs a way back, not a second list in the transcript.
+    button(host,'继续选择任务',()=>openTaskChoice(message),'choice-return');
     return true;
   }
   if(block?.type!=='task')return false;
@@ -446,7 +431,9 @@ function paintTaskCard(card) {
   const settled=task.status==='completed'&&!pending&&!hasInitialAuthorization;
   const label=pending&&activity.group==='进行中'?'要求待采用':(activity.label||states[task.status]||'待核对');
   const name=task.title||ref.title||'工作任务';
-  const assets=(task.artifacts||[]).filter(a=>a.kind!=='runtime_response'||a.revision!==ref.revision);
+  // Older deliveries remain accessible in details, not as the result of a failed turn.
+  const assets=(task.artifacts||[]).filter(a=>(a.kind!=='runtime_response'||a.revision!==ref.revision)&&
+    (activity.group!=='异常'||a.revision===ref.revision));
   const single=settled&&assets.length===1&&assets[0].kind==='runtime_file'&&assets[0].revision===task.desired_revision&&assets[0].name;
   card.dataset.tone=settled?'ok':({'等你处理':'warn','异常':'error','进行中':'active','排队中':'active'})[activity.group]||'quiet';
   card.dataset.phase=settled?'done':task.status==='running'?'live':'other';
@@ -474,7 +461,7 @@ function paintTaskCard(card) {
     const sources=task.depends_on.map(id=>workStore.tasks.get(id)?.title).filter(Boolean);
     if(sources.length)element(card,'small',`前置工作：${sources.join('、')}`);
   }
-  if(steps.length>1&&!settled) {
+  if(steps.length>1&&!settled&&activity.group!=='异常') {
     const rail=element(card,'div','','stage-rail');rail.title=`完成 ${done} / ${steps.length} 步`;
     for(const s of steps){const dot=element(rail,'span');dot.dataset.stage=s.status;dot.title=s.title;}
   }
@@ -666,27 +653,95 @@ function questionKey(task){
 function syncQuestionSheet(){
   if(area!=='daily'||current.id!==workStore.owner||workStore.error)return;
   const active=requirementTarget;
+  if(active?.choice&&!active.saving&&!current.messages.some(m=>m.id===active.choice&&taskChoice(m)))closeRequirement(false);
   if(active?.question&&!active.saving&&questionKey(workStore.tasks.get(active.id))!==active.question)closeRequirement(false);
   if(requirementTarget||busyFor('daily')||editor.value||attachments.length||attachmentBusy||document.hidden)return;
-  const receipt=current.messages.findLast(m=>m.role==='user'||m.blocks?.[0]?.type==='task');
+  const receipt=current.messages.findLast(m=>m.role==='user'||m.blocks?.[0]?.type==='task'||taskChoice(m));
   if(!receipt||receipt.role==='user')return;
+  if(taskChoice(receipt)){
+    if(!offeredQuestions.has(choiceKey(receipt)))openTaskChoice(receipt);
+    return;
+  }
   const task=workStore.tasks.get(receipt.blocks[0].task_id);
   const key=questionKey(task);
   if(key&&task.latest_receipt===receipt.id&&!offeredQuestions.has(key))requirementEditor(task);
 }
-function questionSheet(node,task,input,submit){
-  const question=task.question||{text:task.pending_question};
-  const title=question.title||question.text;
+function taskChoice(message){
+  const block=message.blocks?.[0];
+  if(message.session_id!==current.id||message.blocks_version!==1||message.source!=='reply'||
+     block?.type!=='task_choice'||block.receipt!==message.id||!Array.isArray(block.items)||!block.items.length)return null;
+  const expiry=Date.parse(block.expires_at?.replace(' ','T')+'Z');
+  return expiry>Date.now()?block:null;
+}
+const choiceKey=message=>`choice:${message.session_id}:${message.id}`;
+function composerPanel(question){
+  closeRequirement(false);clearPrediction();closeSuggestions();
+  const composer=editor.closest('.composer');composer.classList.add('editing-task');
+  const slot=element(composer,'div','',question?'question-slot':'task-slot');editor.before(slot);
+  const node=element(slot,'section','',question?'task-composer question-sheet':'task-composer');
+  const bar=element(node,'div','','task-target');
+  return {slot,node,bar};
+}
+function openTaskChoice(message){
+  if(area!=='daily'||current.id!==workStore.owner||requirementTarget?.saving||busyFor('daily'))return;
+  const receipt=message.id,epoch=workStore.epoch;
+  const latest=()=>current.messages.find(m=>m.id===receipt);
+  const block=taskChoice(latest()||{});
+  if(!block){pollConversation();return;}
+  offeredQuestions.add(choiceKey(message));
+  const {slot,node,bar}=composerPanel(true);
+  const target=requirementTarget={node:slot,choice:receipt,submit:()=>{},saving:false};
+  const valid=()=>target===requirementTarget&&workStore.epoch===epoch&&current.id===message.session_id&&area==='daily';
+  const defer=()=>{if(valid()&&!target.saving)closeRequirement();};
+  const article=messageNodes.get(receipt)?.article;
+  article?.classList.add('choice-presented');
+  target.onClose=()=>article?.classList.remove('choice-presented');
+  element(bar,'strong','选择任务');
+  button(bar,'稍后',defer).setAttribute('aria-label','稍后选择任务');
+  node.onkeydown=e=>{if(!e.isComposing&&e.key==='Escape'){e.preventDefault();defer();}};
+  const feedback=element(node,'div','','task-feedback');feedback.setAttribute('role','status');
+  const requests=new Map();
+  async function select(index){
+    if(!valid()||target.saving||busyFor('daily'))return;
+    const id=block.items[index].task_id;
+    if(!taskChoice(latest()||{})?.items.some(item=>item.task_id===id)){
+      feedback.textContent='候选已更新，请重新核对。';pollConversation();return;
+    }
+    target.saving=true;
+    for(const pick of node.querySelectorAll('button'))pick.disabled=true;
+    feedback.textContent='正在核对所选任务…';
+    if(!requests.has(id))requests.set(id,crypto.randomUUID());
+    try{
+      const response=await desktopRequest(`${workURL(id)}/choice`,{receipt,request_id:requests.get(id)},AbortSignal.timeout(30000));
+      if(!valid())return;
+      if(response.work_task?.started===false)throw Error(response.work_task.message);
+      closeRequirement();
+      await Promise.all([workStore.refresh(),pollConversation()]);
+      if(epoch===workStore.epoch)scrollToLatest();
+    }catch(error){
+      if(!valid())return;
+      feedback.textContent=error.message||'选择结果待核对，请查看最新进度。';
+      target.saving=false;
+      for(const pick of node.querySelectorAll('button'))pick.disabled=false;
+      workStore.refresh();pollConversation();
+    }
+  }
+  const choices=block.items.map(item=>[workStore.tasks.get(item.task_id)?.title||item.title,
+    [item.project,states[item.status]||'待核对',shortTime(item.updated_at)].filter(Boolean).join(' · ')]);
+  const {option,heading}=questionOptions(node,feedback,'要继续哪项工作？',choices,select);
+  option('✎','都不是，重新描述','返回输入框，不修改任何任务',defer);
+  heading.tabIndex=-1;heading.focus({preventScroll:true});
+}
+function questionOptions(node,anchor,title,choices,select,contextText){
   node.setAttribute('role','region');node.setAttribute('aria-label',title);
-  const heading=element(node,'h3',title);input.before(heading);
-  const choices=question.choices||[];
+  const heading=element(node,'h3',title);anchor.before(heading);
   // With choices, the choices already contain the actionable detail. Keep the
   // sheet focused on the question instead of repeating the model's lead-in.
-  if(question.context&&!choices.length){
-    const context=element(node,'div','','question-context message-text');input.before(context);
-    readReply(context,question.context);
+  if(contextText&&!choices.length){
+    const context=element(node,'div','','question-context message-text');anchor.before(context);
+    readReply(context,contextText);
   }
-  const options=element(node,'div','','question-options');input.before(options);
+  const options=element(node,'div','','question-options');anchor.before(options);
   const described=choices.some(([,detail])=>detail);
   options.classList.toggle('described',described);
   function option(index,name,detail,action){
@@ -696,7 +751,14 @@ function questionSheet(node,task,input,submit){
     element(pick,'span','›','question-arrow').setAttribute('aria-hidden','true');
     return pick;
   }
-  choices.forEach(([name,detail],i)=>option(String(i+1),name,detail,()=>submit(`我选第${i+1}项`)));
+  choices.forEach(([name,detail],i)=>option(String(i+1),name,detail,()=>select(i)));
+  return {options,option,heading,described};
+}
+function questionSheet(node,task,input,submit){
+  const question=task.question||{text:task.pending_question};
+  const choices=question.choices||[];
+  const {options,option,heading,described}=questionOptions(node,input,question.title||question.text,choices,
+    i=>submit(`我选第${i+1}项`),question.context);
   const custom=option('✎','自己输入',described?'用自己的话补充要求':'',()=>edit(true));
   const row=element(options,'div','','question-answer');
   row.append(input);input.rows=1;input.placeholder='输入你的回答…';input.setAttribute('aria-label','回答问题');
@@ -728,7 +790,7 @@ function requirementAction(host,task,style){
 let requirementTarget=null;
 function closeRequirement(focus=true){
   if(!requirementTarget)return;
-  const {node}=requirementTarget;
+  const {node,onClose}=requirementTarget;onClose?.();
   node.remove();requirementTarget=null;
   editor.closest('.composer').classList.remove('editing-task');
   if(focus)editor.focus({preventScroll:true});
@@ -738,12 +800,8 @@ async function requirementEditor(task){
   const question=questionKey(task);
   const key=question||`${current.id}:${task.id}`;
   if(requirementTarget?.saving)return;
-  closeRequirement(false);clearPrediction();closeSuggestions();
+  const {slot,node,bar}=composerPanel(question);
   const epoch=workStore.epoch,url=`${workURL(task.id)}/requirements`;
-  const composer=editor.closest('.composer');composer.classList.add('editing-task');
-  const slot=element(composer,'div','',question?'question-slot':'task-slot');editor.before(slot);
-  const node=element(slot,'section','',question?'task-composer question-sheet':'task-composer');
-  const bar=element(node,'div','','task-target');
   const title=element(bar,'strong',`补充要求 · ${task.title}`);
   const mode=element(bar,'select');mode.setAttribute('aria-label','修改方式');
   mode.add(new Option('追加要求','append'));mode.add(new Option('修改要求','replace'));
