@@ -1813,6 +1813,18 @@ class RuntimeStore:
             return latest is not None and json.loads(latest['detail'])['digest'] != digest
         return previous is not None or bool(content)
 
+    def carried_deliveries(self, task_id, detail, *, db=None):
+        """Only earlier files verified as part of this completed input can be published."""
+        if 'delivery_boundary' not in detail:
+            return set()
+        from .work_snapshot import verified_delivery
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            check = verified_delivery(db, task_id, detail['task_revision'])
+            if check.missing:
+                return set()
+            return {number for _, number in check.matched
+                    if detail['delivery_boundary'] < number <= detail['through_artifact']}
+
     def retained_files(self, task_id, session_id, detail, *, db=None):
         """换版链中已经落盘的工具快照，仅供归档展示，不抵扣本版文件要求。"""
         effects = detail.get('completed_effect_ids')
@@ -3252,10 +3264,8 @@ class RuntimeStore:
             goal = '' if detail.get('followup') else task['goal']
             boundary = detail['through_artifact']
             retained = self.retained_files(task_id, session_id, detail, db=db)
-            if status == 'completed' and 'delivery_boundary' in detail:
-                from .work_snapshot import verified_delivery
-                check = verified_delivery(db, task_id, detail['task_revision'])
-                retained.update(number for _, number in check.matched if number <= boundary)
+            if status == 'completed':
+                retained.update(self.carried_deliveries(task_id, detail, db=db))
             result = db.execute("""SELECT a.id,a.kind,a.format,a.version,a.content_ref,a.status,a.created_at,
                     m.content AS text FROM runtime_artifacts a JOIN runtime_messages m
                     ON m.session_id=a.session_id AND a.content_ref='runtime-message://' || m.id

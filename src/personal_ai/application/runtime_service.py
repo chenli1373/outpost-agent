@@ -1851,6 +1851,9 @@ class RuntimeService:
         detail = self.runtime.latest_input_detail(session)
         boundary = detail.get('through_artifact', 0)
         retained = self.runtime.retained_files(task_id, session, detail)
+        # Unlike superseded drafts, files confirmed by the current contract are
+        # first-class deliveries even when written before a clarification.
+        carried = self.runtime.carried_deliveries(task_id, detail) if task['status'] == 'completed' else set()
         failures = self.runtime.project_archive_failures(task_id)
         failed_ids = {f.get('artifact_id') for f in failures}
         resolved = self.runtime.delivery_resolutions(task_id)
@@ -1862,7 +1865,8 @@ class RuntimeService:
                 continue
             if item['status'] not in {'ready', 'accepted'} or item['id'] in archived or item['id'] in resolved:
                 continue
-            if ((current_round and item['session_id'] == session and (item['id'] > boundary or item['id'] in retained))
+            if ((current_round and item['session_id'] == session
+                 and (item['id'] > boundary or item['id'] in retained or item['id'] in carried))
                     or (retry and item['id'] in failed_ids)):
                 items.append(item)
         if not items:
