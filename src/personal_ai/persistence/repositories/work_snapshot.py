@@ -85,7 +85,19 @@ def _index(db, owner, *, statuses=(), query=None, before_updated_at=None, before
     return rows[:limit], has_more
 
 
-def revision_artifacts(db, task, revision):
+def revision_artifacts(db, task, revision, *, include_questions=False):
+    # 仅在卡片里沿同一次执行连续的追问回溯。不能把前版文件计作本轮交付证据。
+    prior = []
+    if include_questions and revision > 1:
+        history = db.execute("""SELECT json_extract(e.detail,'$.task_revision'),m.stop_reason
+            FROM runtime_model_calls m JOIN runtime_events e ON e.id=m.input_event_id AND e.task_id=m.task_id
+            WHERE m.task_id=? AND m.session_id=(SELECT max(id) FROM runtime_sessions WHERE task_id=? AND role='executor')
+            AND e.type='user_message' AND json_extract(e.detail,'$.task_revision')<? ORDER BY m.id DESC""",
+            (task, task, revision))
+        for number, reason in history:
+            if reason != 'user_input_required' or number != revision - len(prior) - 1:
+                break
+            prior.append(number)
     # 文件快照沿工具调用回溯输入；不要按文件名或任务最新版本猜测归属。
     rows = db.execute('''SELECT a.id,a.kind,a.version,a.status,a.created_at,f.path,
             json_extract(e.detail,'$.task_revision') AS revision
@@ -98,13 +110,17 @@ def revision_artifacts(db, task, revision):
         JOIN runtime_events e ON e.task_id=a.task_id AND e.session_id=a.session_id AND
             ((a.kind='runtime_response' AND e.type='artifact_written' AND json_extract(e.detail,'$.artifact_id')=a.id)
              OR (e.id=m.input_event_id AND e.type='user_message'))
-        WHERE a.task_id=? AND a.status IN ('ready','accepted') AND json_extract(e.detail,'$.task_revision')=?
+        WHERE a.task_id=? AND a.status IN ('ready','accepted')
+            AND (json_extract(e.detail,'$.task_revision')=? OR (a.kind='runtime_file'
+                AND json_extract(e.detail,'$.task_revision') IN (SELECT value FROM json_each(?))))
             AND e.id>coalesce((SELECT max(id) FROM runtime_events WHERE task_id=? AND type='material_scope_reset'),0)
-        ORDER BY a.id DESC''', (task, revision, task))
+        ORDER BY a.id DESC''', (task, revision, json.dumps(prior), task))
     results = {}
     for row in rows:
         item = dict(row)
         path = item.pop('path')
+        if item['revision'] in prior:
+            item['before_question'] = True
         if path:
             item['name'] = Path(path).name
         results.setdefault(path or row['id'], item)
@@ -185,11 +201,24 @@ def _card(db, row, owner):
             WHERE c.task_id=? AND s.attempt_id=? AND c.status NOT IN ('proposed','denied')
             ORDER BY c.id DESC LIMIT 12""", (task, row['attempt_id'])).fetchall()
         item['recent_tools'] = [dict(call) for call in reversed(recent)]
+    recovery = db.execute("""SELECT e.type,json_extract(e.detail,'$.action') AS action FROM runtime_events e
+        JOIN runtime_sessions s ON s.id=e.session_id AND s.task_id=e.task_id
+        WHERE e.task_id=? AND s.attempt_id=? AND e.type IN ('tool_recovery','user_message')
+        ORDER BY e.id DESC LIMIT 1""", (task, row['attempt_id'])).fetchone()
+    if recovery and recovery['type'] == 'tool_recovery':
+        item['tool_recovery'] = recovery['action']
     usage = task_usage(db, task)
     item['usage'] = usage['total']
     if clock := usage['timeline']:
         item['timing'] = {key:value for key,value in clock.items() if key != 'segments'}
-    item['artifacts'] = revision_artifacts(db, task, row['result_revision']) if row['result_revision'] else []
+    item['artifacts'] = (revision_artifacts(db, task, row['result_revision'], include_questions=True)
+                         if row['result_revision'] else [])
+    if (row['status'] in {'failed', 'blocked', 'interrupted', 'awaiting_user', 'context_limit', 'output_limit'}
+            and row['applied_revision'] and row['applied_revision'] != row['result_revision']):
+        files = [a for a in revision_artifacts(db, task, row['applied_revision'], include_questions=True)
+                 if a['kind'] == 'runtime_file']
+        if files:
+            item['partial_files'] = files
     return item
 
 

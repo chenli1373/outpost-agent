@@ -23,6 +23,7 @@ class ToolDecision:
     edit_snapshot: bytes | None = None
     shell_argv: tuple[str, ...] | None = None
     read_snapshot: bytes | None = None
+    directory: bool = False
     office_argv: tuple[str, ...] | None = None
     project_check: 'ProjectCheck | None' = None
 
@@ -134,7 +135,7 @@ class PermissionBroker:
         self.state = 'revoked'
         return True
 
-    def review(self, call: ToolCall, binding: PiToolBinding, *, replay_output=False) -> ToolDecision:
+    def review(self, call: ToolCall, binding: PiToolBinding, *, replay_output=False, browse=False) -> ToolDecision:
         if binding.pi_name == 'project_check':
             from .project_checks import ProjectCheck
             if not ProjectCheck.from_plan(call.arguments):
@@ -190,6 +191,10 @@ class PermissionBroker:
                     if not resolved.exists():
                         return ToolDecision(False, 'read_path_not_found')
                     if resolved.is_dir():
+                        if (browse and not self.unattended and not self.project_read_only and raw == resolved
+                                and self.project_identity and resolved.is_relative_to(self.project_root)
+                                and self.effective_state in {'declared', 'authorized'}):
+                            return ToolDecision(True, directory=True)
                         return ToolDecision(False, 'read_target_is_directory')
                     return ToolDecision(False, 'read_target_not_regular_file')
         state = self.effective_state

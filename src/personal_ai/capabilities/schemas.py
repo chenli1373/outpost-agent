@@ -19,7 +19,7 @@ def validate_tool_call(arguments: Any, binding) -> str | None:
         if not isinstance(value, expected) or (expected is str and not value.strip()):
             return f'{name}_required'
     optional = {
-        'read': {'offset': int, 'limit': int},
+        'read': {'offset': int, 'limit': int, 'query': str},
         'bash': {'cwd': str, 'timeout': int},
         'project_check': {'inputs': list, 'writes': list, 'timeout': int},
         'edit': {'overwrite': bool},
@@ -28,6 +28,11 @@ def validate_tool_call(arguments: Any, binding) -> str | None:
     for name, expected in optional.items():
         if name in arguments and not isinstance(arguments[name], expected):
             return f'{name}_has_invalid_type'
+    if binding.pi_name == 'read':
+        if 'query' in arguments and not 1 <= len(arguments['query'].strip()) <= 128:
+            return 'invalid_read_query'
+        if any(type(arguments[k]) is not int or arguments[k] < 1 for k in ('offset', 'limit') if k in arguments):
+            return 'invalid_read_range'
     if binding.pi_name == 'project_check':
         from ..policy.project_checks import ProjectCheck
         if ProjectCheck.from_plan(arguments) is None:

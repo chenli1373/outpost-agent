@@ -12,7 +12,7 @@ const host = process.env.PERSONAL_AI_TOOL_HOST ?? '127.0.0.1';
 const port = Number.parseInt(process.env.PERSONAL_AI_TOOL_PORT ?? '', 10);
 if (!Number.isSafeInteger(port) || port <= 0) throw new Error('PERSONAL_AI_TOOL_PORT is required');
 
-type Review = { allowed: boolean; reason?: string; overwrite?: ApprovedOverwrite; status?: string; text?: string;
+type Review = { allowed: boolean; recovery?: 'correct' | 'replan' | 'ask' | 'stop'; reason?: string; overwrite?: ApprovedOverwrite; status?: string; text?: string;
   project_file?: ProjectFile;
   read_snapshot_path?: string;
   write_replay_path?: string;
@@ -383,13 +383,20 @@ export default function (pi: ExtensionAPI) {
       const reason = review.reason ?? 'tool_denied';
       if (event.toolName === 'read') {
         const readErrors: Record<string, string> = {
+          directory_not_requested: '本项未指明该目录，不可浏览。新建文件直接使用 write；若缺必要材料请询问用户。',
+          outside_project_view_scope: '此位置不支持目录浏览或检索。不要切换目录探测，新建文件无需先读目录。',
           read_requires_absolute_path: '读取需要绝对路径。请根据获准材料的根目录补全路径后再尝试。',
-          read_path_not_found: '指定位置没有这个文件。没有已知的正确文件名时立即询问用户，不要猜测或改换目录重试。',
+          read_path_not_found: '指定位置没有这个文件。仅在用户允许查找时，依据已授权项目目录条目核对，不能猜测路径。',
           read_target_is_directory: '目标是目录，read 只能读取文件。请使用目录条目里的文件名，没有合适的文件名就直接问用户。',
           read_target_not_regular_file: '目标不是普通文件，read 不支持读取此类对象。',
           read_path_unresolvable: '无法解析或检查读取路径。请核对路径及文件系统状态，不要重复提交相同路径。',
         };
-        if (readErrors[reason]) return { block: true, reason: readErrors[reason] };
+        const correction = readErrors[reason];
+        if (correction) {
+          const advice = review.recovery === 'ask' ? '停止试探。若仍缺必要材料，按提问协议询问用户；用户要求停止时如实说明。'
+            : review.recovery === 'replan' ? '不要重复相同参数。重新规划，优先利用已核实的材料。' : '';
+          return { block: true, reason: correction + advice };
+        }
       }
       if (event.toolName === 'read' && reason === 'path_outside_authorized_files') {
         return { block: true, reason: '已拒绝读取：目标超出本任务获准读取的文件范围。'

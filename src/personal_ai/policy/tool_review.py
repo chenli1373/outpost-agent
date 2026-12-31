@@ -183,6 +183,13 @@ class PolicyReview:
     def _under(path, roots):
         return any(path == root or root in path.parents for root in roots)
 
+    def visible_project_entry(self, path):
+        try:
+            return (path.resolve(strict=True) == path and not self._under(path, self.protected_roots)
+                    and self._read({'path': str(path)}).allowed)
+        except (OSError, RuntimeError, ValueError):
+            return False
+
     def _read(self, arguments):
         path = self._path(arguments)
         if path is None:

@@ -23,14 +23,16 @@ from ...capabilities.mcp.isolated import open_mcp_tools
 from ...capabilities.network import fetch_identity, search_model_view, web_display_url, web_fetch_options
 from ...capabilities.skill_shell import ScriptRuntime, SkillShell
 from ...domain.calls import (
-    TRANSIENT_PROVIDER_ERRORS, ModelAuthenticationError, ModelDispatchBlocked, ModelProviderError,
+    ModelAuthenticationError, ModelDispatchBlocked, ModelProviderError,
     ModelTimeout, ModelTurn, ToolCall,
 )
+from ...domain.recovery import Corrections, Recovery, recovery_for
 from ...domain.session import Message
 from ...domain.usage import TOKEN_FIELDS
 from ...persistence.repositories.runtime import GLOBAL_WORK_RULES, PROJECT_WORK_RULES, GenerationReplaced, RuntimeStore
 from ...policy.approval_flow import current_review, reviewing
 from ...policy.permissions import WEB_FETCH_ONCE, WEB_SEARCH_ONCE, ToolDecision
+from ...policy.project_listing import directory_page, requested_directory
 from ...runtime.web_evidence import WebEvidence
 from ...runtime.report_search import indexed_view
 from ...runtime.context import ContextLimit
@@ -173,6 +175,7 @@ class PiModelAdapter:
         # results and can leave the whole turn as failed.
         self._proposal_argument_digests = set()
         self._tool_stop_reason = None
+        self._corrections = Corrections()
         self._unsupported_project_command = False
         self._turn_started_output = False
         self._context_views = 0
@@ -385,6 +388,7 @@ class PiModelAdapter:
         self._missing_pages.clear()
         self._web_evidence = WebEvidence()
         self._tool_stop_reason = None
+        self._corrections = Corrections()
         self._proposal_argument_digests.clear()
         self._unsupported_project_command = False
         self._turn_started_output = False
@@ -467,7 +471,7 @@ class PiModelAdapter:
                 has_usage = error.tokens is not None or (
                     usage is not None and any(getattr(usage, field) is not None for field in TOKEN_FIELDS)
                 )
-                if (not self.retry_transient or error.reason not in TRANSIENT_PROVIDER_ERRORS or has_usage
+                if (not self.retry_transient or recovery_for('provider', error.reason) != Recovery.BACKOFF or has_usage
                         or self._turn_started_output or self._approved_overwrite is not None):
                     raise
                 await self.close()
@@ -629,8 +633,8 @@ class PiModelAdapter:
                        + json.dumps(self._approved_overwrite['path'], ensure_ascii=False))
         if self.work_assignment:
             prompt += (f'\n\n[本轮执行边界] 你就是总会话派发的任务 #{self._task_id} 的执行者，目录和本任务编号是定位信息。'
-                       '任务版本及结果由系统登记，不是需要你读写的文件，历史回复对任务写回权限的推测不作依据。'
-                       '只有缺少会影响交付的关键信息时才提问，尽量在写入前问清。可选润色不阻塞交付，完成后不要再请用户确认可选细节。')
+                       '创作新内容时直接写入，不枚举目录、不寻找无关模板或资料。任务版本及结果由系统登记，不是需要你读写的文件，历史回复对任务写回权限的推测不作依据。'
+                       '逐项核对必要交付物和工具回执。缺必需材料时保留已完成部分，明确列出缺项并按提问协议等待，不报完成。尽量在写入前问清。可选润色不阻塞交付，完成后不要再请用户确认可选细节。')
             if self._runtime is not None and self._runtime.missing_file_delivery(self._task_id, self._session_id):
                 prompt += ('本轮明确要求交付文件，不能只回复正文。共同要求中的保存位置和格式也适用于本项。'
                            '通过对应文件工具完成交付，新建普通文件用 write。项目相对路径以绑定目录为准。'
@@ -663,6 +667,10 @@ class PiModelAdapter:
             names.extend(name for name in ('read', 'write', 'edit') if name in self._active_tools and name not in names)
         granted = '、'.join(names) if names else '无'
         guidance = f'当前任务已获能力授权的工具为 {granted}。'
+        if self.work_assignment and permission.project_root and 'read' in names:
+            guidance += ('仅当本项确需已有材料时，read 可分页查看用户明确给出的项目目录及条目大小；query 按名称过滤当前层，'
+                         '对文本文件则按字面匹配行。优先定位再按 offset、limit 局部读取，独立文件可并行读。'
+                         '目录和检索结果仅是线索，不是文件全文。')
         if delivery:
             guidance += f'文件授权仅限本任务产物目录 {permission.project_delivery}，不包含项目原件。'
         if (self.work_assignment and not permission.unattended and permission.effective_state == 'declared'
@@ -906,6 +914,33 @@ class PiModelAdapter:
                 if not pending.done():
                     pending.cancel()
             await asyncio.gather(observation, disconnected, return_exceptions=True)
+
+    async def _await_approval(self, reader, callback):
+        # Freeze only this RPC's policy deadline. The approval service owns its
+        # user deadline; a disconnected worker or a lost heartbeat fails closed.
+        bridge = self._bridge_requests.get(reader)
+        if not bridge:
+            return await self._observe_while_connected(reader, callback)
+        writer, frame_id, generation = bridge
+        observation = asyncio.create_task(self._observe_while_connected(reader, callback))
+        try:
+            with self._clock.suspended():
+                async with asyncio.timeout(150):
+                    while not observation.done():
+                        if writer.is_closing() or generation != self._mcp_token or self._replaced:
+                            return False, None
+                        writer.write((json.dumps({'id': frame_id, 'paused': True}) + '\n').encode())
+                        await writer.drain()
+                        await asyncio.wait((observation,), timeout=1)
+                    return observation.result()
+        except TimeoutError:
+            self._tool_stop_reason = 'tool_policy_timeout'
+            return False, None
+        finally:
+            observation.cancel()
+            await asyncio.gather(observation, return_exceptions=True)
+            if not writer.is_closing():
+                writer.write((json.dumps({'id': frame_id, 'paused': False}) + '\n').encode())
 
     async def _accept_context_projection(self, reader, projection, sizes, components):
         rebuild = self._pending_rebuild_observation
@@ -1319,6 +1354,7 @@ class PiModelAdapter:
                 and self._runtime.repeats_replaced_effect(self._task_id, self._session_id, call)):
             return self._deny(call, 'tool_replay_blocked')
         if self._runtime.repeats_unknown_tool_call(self._task_id, call):
+            self._event('tool_recovery', {'tool': name, 'action': Recovery.VERIFY.value})
             return self._deny(call, 'tool_replay_blocked')
         if self._tool_hooks is not None and 'before_tool_call' in self._tool_hooks.handlers:
             denial = await self._run_before_tool_hook(call, binding, reader)
@@ -1335,7 +1371,9 @@ class PiModelAdapter:
                                             or path in self._policy.replay_write_digests)
         review = current_review()
         review.operation(name)
-        permission = self._permission.review(call, binding, replay_output=replay_output)
+        browse = (name == 'read' and self.work_assignment and not self._permission.unattended
+                  and self._policy.replay_read_digests is None and not replay_output)
+        permission = self._permission.review(call, binding, replay_output=replay_output, browse=browse)
         shell = self._policy.skill_shell
         if (name == 'read' and permission.reason == 'path_outside_authorized_files'
                 and self._permission.skill_scripts and shell is not None
@@ -1350,7 +1388,7 @@ class PiModelAdapter:
                     await self._sandbox_turn.suspend()
                 except (OSError, SandboxError, TimeoutError) as error:
                     self._event('docker_sandbox_cleanup_failed', {'detail': str(error)})
-            connected, approved = await self._observe_while_connected(
+            connected, approved = await self._await_approval(
                 reader, self.request_web_approval(web_urls, name, arguments.get('query'),
                                                   **({'need_content': True} if arguments.get('need_content') else {})))
             await self._await_dispatch(reader)
@@ -1360,7 +1398,7 @@ class PiModelAdapter:
             if connected and not approved and review.reason == 'once_consumed':
                 return self._deny(call, 'once_consumed')
             if not connected or not approved:
-                self._tool_stop_reason = 'web_approval_not_granted'
+                self._tool_stop_reason = self._tool_stop_reason or 'web_approval_not_granted'
                 return self._deny(call, self._tool_stop_reason)
             if (approved == WEB_SEARCH_ONCE and name == 'web_search'
                     and arguments.get('need_content', False) is False and self._can_request_web_search()):
@@ -1371,6 +1409,9 @@ class PiModelAdapter:
             else:
                 permission = self._permission.review(call, binding)
         if not permission.allowed:
+            if (self.work_assignment and not self._permission.unattended and
+                    recovery_for(name, permission.reason) == Recovery.CORRECT):
+                return self._correct_read(call, permission.reason)
             if (not self._permission.unattended and self._permission.effective_state == 'declared'
                     and name in {'read', 'edit', 'write', 'bash', 'web_fetch', 'web_search'}):
                 if (name == 'bash' and permission.reason == 'permission_not_authorized'
@@ -1399,7 +1440,7 @@ class PiModelAdapter:
         if name == 'read' and not replay_output and self._policy.model_skill_resource is not None:
             verified_skill_resource = await self._policy.model_skill_resource(Path(arguments['path']))
             await self._await_dispatch(reader)
-            permission = self._permission.review(call, binding)
+            permission = self._permission.review(call, binding, browse=browse)
             if not permission.allowed:
                 return self._deny(call, permission.reason)
         decision = self._policy.review(call, binding, require_existing_read=name == 'read',
@@ -1433,7 +1474,7 @@ class PiModelAdapter:
         if self.review_local and (name == 'edit' or test):
             if reader is None:
                 return self._deny(call, 'approval_invalidated')
-            connected, allowed = await self._observe_while_connected(reader, self.review_local(call, decision))
+            connected, allowed = await self._await_approval(reader, self.review_local(call, decision))
             await self._await_dispatch(reader)
             if not connected or (review.recheck and not review.recheck()):
                 return self._deny(call, 'approval_invalidated')
@@ -1443,7 +1484,7 @@ class PiModelAdapter:
             if (not self._permission.review(call, binding).allowed or not fresh.allowed
                     or fresh.edit_preview != decision.edit_preview or fresh.project_check != decision.project_check):
                 return self._deny(call, 'approval_invalidated')
-        project_file = None
+        project_file = root = None
         if scoped_target is not None:
             try:
                 target = path.resolve()
@@ -1462,6 +1503,23 @@ class PiModelAdapter:
                 project_file = {'root': str(root), 'path': str(target), 'identity': expected}
                 if decision.edit_preview:
                     project_file.update({key: decision.edit_preview[key] for key in ('before_sha256', 'after_sha256')})
+        projection = name == 'read' and (permission.directory or 'query' in arguments)
+        if projection:
+            if (not browse or project_file is None or root != self._permission.project_root
+                    or not self._policy.visible_project_entry(path)):
+                return self._deny(call, 'outside_project_view_scope')
+            if permission.directory:
+                request = self._runtime.project_view_request(self._task_id, self._session_id)
+                if not requested_directory(root, path, *request):
+                    return self._deny(call, 'directory_not_requested')
+                try:
+                    project_file['listing'] = await asyncio.to_thread(directory_page, project_file, arguments, self._policy)
+                except (ValueError, RuntimeError, OSError):
+                    return self._deny(call, 'project_path_changed')
+                await self._await_dispatch(reader)
+                if (not self._permission.review(call, binding, browse=True).directory
+                        or not self._policy.review(call, binding, recheck=True).allowed):
+                    return self._deny(call, 'project_trust_revoked')
         script_environment = script_workspace = script_inputs = None
         if decision.office_argv:
             if not self._policy.docker_sandbox.office_image:
@@ -1542,9 +1600,11 @@ class PiModelAdapter:
             return self._deny(call, 'tool_budget_exhausted')
         if isolated_write:
             self._policy.replay_write_results[Path(arguments['path'])] = None
+        if name == 'read':
+            self._corrections.dispatched(call.id, self._context_views)
         self._pi_tool_records[call.id] = record_id
         self._pi_tool_arguments[call.id] = copy.deepcopy(arguments)
-        if name in {'read', 'edit', 'write'}:
+        if not projection and name in {'read', 'edit', 'write'}:
             try:
                 self._pi_file_targets[call.id] = Path(arguments['path']).resolve()
             except (OSError, RuntimeError):
@@ -1719,6 +1779,14 @@ class PiModelAdapter:
             await asyncio.gather(*(pending for pending in (hook, disconnected, timeout) if pending is not None),
                                  return_exceptions=True)
         return None
+
+    def _correct_read(self, call, reason):
+        action = self._corrections.reject(call.arguments['path'], self._context_views)
+        if action == Recovery.STOP:
+            self._tool_stop_reason = self._tool_stop_reason or reason
+        self._event('tool_recovery', {'tool': call.name, 'reason': reason, 'action': action.value,
+                                      'attempt': self._corrections.failures})
+        return dict(self._deny(call, reason), recovery=action.value)
 
     def _deny(self, call, reason, *, edit_preview=None):
         if self._permission is not None and self._permission.unattended:
@@ -1899,6 +1967,8 @@ class PiModelAdapter:
                                            if project_file is not None and isinstance(self._gateway, SkillInvocation)
                                            else ()),
                         content=json.dumps(content, ensure_ascii=False))
+                    if name == 'read' and self._corrections.finished(call_id, status == 'ok' and was_dispatched):
+                        self._event('tool_recovery', {'tool': name, 'action': 'resumed'})
                     if replay_write_output is not None:
                         self._policy.replay_write_results[Path(tool_input['path'])] = replay_write_output
                     if dispatched:

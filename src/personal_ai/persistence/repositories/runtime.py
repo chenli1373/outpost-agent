@@ -1366,7 +1366,7 @@ class RuntimeStore:
                         (session_id,)).fetchone())
                 eligible = eligible or resume_stopped
             answer = reason == 'user_input_required' and resume_stopped
-            if answer or (resume_stopped and reason == 'file_delivery_missing'):
+            if answer or (resume_stopped and (reason == 'file_delivery_missing' or reason in CORRECTABLE_READ_ERRORS)):
                 if self.permission_broker(task_id, db=db).effective_state not in {'declared', 'authorized'}:
                     raise StateConflict('原任务授权已失效，请先检查任务权限。')
                 # 未指定时继承原交付要求；明确取消文件交付不能被旧要求覆盖。
@@ -1434,6 +1434,17 @@ class RuntimeStore:
             if start_paused:
                 self._set_control_state(task_id, session_id, 'paused', 'task_paused', db=db)
             return session_id
+
+    def project_view_request(self, task_id, session_id):
+        """Use only this input's verbatim assignment, not injected rules or sibling tasks."""
+        with self.store.session() as db:
+            detail = self.latest_input_detail(session_id, db=db)
+            row = db.execute("""SELECT m.input_text FROM runtime_messages m
+                JOIN runtime_sessions s ON s.id=m.session_id
+                WHERE s.task_id=? AND s.id=? AND m.id=? AND m.role='user'""",
+                (task_id, session_id, detail.get('input_id'))).fetchone()
+        references = [Path(path) for path, preview in detail.get('reference_entries', ()) if preview is not None]
+        return (row[0] or '') if row else '', references
 
     def project_directory(self, task_id):
         with self.store.session() as db:
@@ -1808,12 +1819,14 @@ class RuntimeStore:
     def rejected_work_reason(self, task_id, session_id, model_call_id):
         """只核对本轮已交办工作。旧轮拒绝不影响续办，允许工具纠错后交付。"""
         with self.store.session() as db:
-            row = db.execute("""SELECT min(reason) AS reason, count(DISTINCT reason) AS reasons
-                FROM runtime_tool_calls WHERE task_id=? AND session_id=? AND model_call_id=?
+            row = db.execute("""SELECT min(reason) AS reason, count(DISTINCT reason) AS reasons,
+                       min(tool='read') AS only_reads FROM runtime_tool_calls WHERE task_id=? AND session_id=? AND model_call_id=?
                 HAVING count(*)>0 AND count(*)=sum(status='denied')""",
                 (task_id, session_id, model_call_id)).fetchone()
         if row is None or not self.inputs.has_work_receipt(task_id, session_id):
             return None
+        if row['only_reads'] and row['reasons'] == 1 and row['reason'] in CORRECTABLE_READ_ERRORS:
+            return row['reason']
         if row['reasons'] == 1 and row['reason'] == 'command_not_authorized':
             return row['reason']
         return 'tool_requests_denied'

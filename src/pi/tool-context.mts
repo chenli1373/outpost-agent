@@ -94,15 +94,15 @@ function projectRepeatedReads(source: ContextEvent['messages'], visible: Context
     if (message.role === 'assistant') {
       for (const part of message.content) {
         if (part.type !== 'toolCall' || part.name !== 'read') continue;
-        const { path, offset, limit } = part.arguments;
-        if (typeof path === 'string' && path) calls.set(part.id, JSON.stringify([path, offset, limit]));
+        const { path, offset, limit, query } = part.arguments;
+        if (typeof path === 'string' && path) calls.set(part.id, JSON.stringify([path, offset, limit, query]));
       }
     }
     if (message.role !== 'toolResult' || message.toolName !== 'read') continue;
     const key = calls.get(message.toolCallId);
     if (!key) continue;
     const part = message.content[0];
-    if (message.isError || message.details || message.content.length !== 1 || part?.type !== 'text' ||
+    if (message.isError || (message.details && !isProjectView(message.details)) || message.content.length !== 1 || part?.type !== 'text' ||
         part.text.startsWith('[Read image file ') || part.text.length < 192) {
       previous.delete(key);
       continue;
@@ -141,6 +141,10 @@ function presentReadCoordinates(source: ContextEvent['messages'], visible: Conte
   return result;
 }
 
+function isProjectView(details: unknown) {
+  return !!details && typeof details === 'object' && 'projectView' in details && details.projectView === true;
+}
+
 export function projectToolContext(messages: ContextEvent['messages'], maxChars: number, maxBytes: number,
   fixedCalls: ReadonlySet<string> = new Set(), batchCalls = fixedCalls) {
   const original = messages;
@@ -173,13 +177,15 @@ export function projectToolContext(messages: ContextEvent['messages'], maxChars:
   let low = compactable.reduce((sum, message) => sum + (message.role === 'toolResult' && !fixedCalls.has(message.toolCallId)
     ? Math.min(omittedNote.length, message.content.reduce((n, part) =>
       n + (part.type === 'text' ? part.text.length : 0), 0)) : 0), 0);
-  const floor = allocateToolText({ type: 'context', messages: compactable }, low, fixedCalls).messages;
+  // Offsets in a filtered view refer to the source, never to displayed lines.
+  const views = new Set(original.flatMap(m => m.role === 'toolResult' && isProjectView(m.details) ? [m.toolCallId] : []));
+  const floor = allocateToolText({ type: 'context', messages: compactable }, low, fixedCalls, views).messages;
   let high = compactable.reduce((sum, message) => sum + (message.role === 'toolResult' && !fixedCalls.has(message.toolCallId)
     ? message.content.reduce((n, part) => n + (part.type === 'text' ? part.text.length : 0), 0) : 0), 0);
   let best: ContextEvent['messages'] | undefined;
   while (low <= high) {
     const middle = Math.floor((low + high) / 2);
-    const candidate = allocateToolText({ type: 'context', messages: compactable }, middle, fixedCalls).messages;
+    const candidate = allocateToolText({ type: 'context', messages: compactable }, middle, fixedCalls, views).messages;
     if (fits(candidate)) {
       best = candidate;
       low = middle + 1;
@@ -189,7 +195,7 @@ export function projectToolContext(messages: ContextEvent['messages'], maxChars:
   return view(best, true);
 }
 
-function allocateToolText(event: ContextEvent, totalToolResultChars: number, fixedCalls: ReadonlySet<string>) {
+function allocateToolText(event: ContextEvent, totalToolResultChars: number, fixedCalls: ReadonlySet<string>, views: ReadonlySet<string>) {
   const readOffsets = new Map<string, number>();
   const skillOffsets = new Map<string, number>();
   for (const message of event.messages) {
@@ -255,7 +261,7 @@ function allocateToolText(event: ContextEvent, totalToolResultChars: number, fix
         ...message.content.filter(part => part.type !== 'text')] };
     }
 
-    const offset = readOffsets.get(message.toolCallId);
+    const offset = views.has(message.toolCallId) ? undefined : readOffsets.get(message.toolCallId);
     if (message.toolName === 'read' && !message.isError && offset !== undefined &&
         message.content.length === 1 && part?.type === 'text') {
       const readHint = '\n如需继续，请用相同路径调用 read，设置 offset=';

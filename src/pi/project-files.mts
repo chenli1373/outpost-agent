@@ -7,9 +7,36 @@ import { createEditToolDefinition, createReadToolDefinition, createWriteToolDefi
 import { registerCreateOnlyWrite, type ApprovedOverwrite } from './create-only-write.mts';
 
 export type ProjectFile = { root: string; identity: string; path: string;
-  before_sha256?: string | null; after_sha256?: string };
+  listing?: string; before_sha256?: string | null; after_sha256?: string };
 const directoryFlags = constants.O_RDONLY | constants.O_DIRECTORY | constants.O_NOFOLLOW;
 const digest = (data: string | Buffer) => createHash('sha256').update(data).digest('hex');
+
+// Views are intentionally not native full-file evidence or reusable text reads.
+function view(text: string) {
+  return { content: [{ type: 'text' as const, text }], details: { projectView: true } };
+}
+
+async function searchLines(file: Awaited<ReturnType<typeof open>>, query: string, offset = 1, limit = 20) {
+  const bytes = Buffer.alloc(512 * 1024 + 1);
+  const { bytesRead } = await file.read(bytes, 0, bytes.length, 0);
+  const truncated = bytesRead === bytes.length;
+  const text = new TextDecoder('utf-8', { fatal: true }).decode(bytes.subarray(0, bytesRead), { stream: truncated });
+  if (text.includes('\0')) throw new Error('仅支持检索 UTF-8 文本文件');
+  const lines = text.split('\n');
+  const matches: string[] = [];
+  for (let n = offset - 1; n < lines.length; n++) {
+    const index = lines[n].indexOf(query);
+    if (index < 0) continue;
+    if (matches.length >= Math.min(20, limit)) {
+      matches.push(`继续检索用相同 query 和 offset=${n + 1}`);
+      break;
+    }
+    const start = Math.max(0, index - 48);
+    matches.push(`${n + 1}: ${start ? '…' : ''}${lines[n].slice(start, start + 192)}${lines[n].length > start + 192 ? '…' : ''}`);
+  }
+  return view([truncated ? '仅检索文件开头 512 KiB，不能据此判断全文。' : '匹配行号及片段：',
+    ...matches.length ? matches : ['此范围无匹配']].join('\n'));
+}
 
 export function registerProjectFiles(pi: ExtensionAPI, names: string[], files: Map<string, ProjectFile>,
   overwrites: Map<string, ApprovedOverwrite>) {
@@ -19,10 +46,18 @@ export function registerProjectFiles(pi: ExtensionAPI, names: string[], files: M
   for (const tool of [read, edit, write]) {
     if (!names.includes(tool.name)) continue;
     // The definitions have different input types. Keep their individual execute signatures.
-    if (tool.name === 'read') pi.registerTool({ ...read, async execute(id, input, ...args) {
+    if (tool.name === 'read') pi.registerTool({ ...read,
+      parameters: { ...read.parameters, properties: { ...read.parameters.properties,
+        query: { type: 'string', description: '仅限授权项目。按当前目录条目名过滤或在文本文件内检索字面字符串。' } } },
+      async execute(id, input, ...args) {
       const scope = files.get(id);
       if (!scope) return read.execute(id, input, ...args);
       files.delete(id);
+      if (scope.listing !== undefined) return view(scope.listing);
+      if ('query' in input && typeof input.query === 'string') {
+        const query = input.query;
+        return withProjectFile(scope, false, false, file => searchLines(file, query, input.offset, input.limit));
+      }
       return withProjectFile(scope, false, false, async file => createReadToolDefinition(process.cwd(), {
         operations: { async access() {}, readFile: () => file.readFile(),
           detectImageMimeType: () => detectSupportedImageMimeTypeFromFile(`/proc/self/fd/${file.fd}`) },
