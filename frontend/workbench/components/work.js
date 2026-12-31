@@ -24,7 +24,7 @@ function updateWorkSpace() {
     replyObserver?.disconnect();
     document.body.dataset.space=area;
     if(area==='daily')workTab=current.workView?.tab||'动态';
-    for(const draft of editDrafts.values())draft.open=false;
+    closeRequirement(false);
     $('#usageBox').hidden=true;
     $('#workIsland').replaceChildren();
     if(opened==='工作环境' && area==='daily') show('工作环境',false);
@@ -167,6 +167,7 @@ function initWorkUI() {
   setInterval(()=>{
     if(document.hidden)return;
     if(busy && box.hidden)sessionStatusBar();
+    for(const timer of thread.querySelectorAll('.turn-time'))timer.tick();
     for(const row of thread.querySelectorAll('.work-confirmation[data-expires]')) {
       if(Date.now()>=Number(row.dataset.expires))row.expire();
     }
@@ -274,8 +275,7 @@ function paintLookup(group) {
     element(row,'strong',`${task.title} · ${states[item.status]||'状态待核对'}`);
     // 查询展示当时的原因。同版重试也可能失败，不能借用当前任务的错误。
     if(item.failure_reason_text) {
-      const label=['blocked','awaiting_user','paused'].includes(item.status)?'受阻原因':'失败原因';
-      element(row,'div',`${label}：${item.failure_reason_text}`);
+      readReply(element(group,'div','','task-failure message-text'),item.failure_reason_text);
     }
     if(changed)button(row,'结果有更新，查看要求历史',()=>workDetail(task,'history'));
     else for(const asset of task.artifacts)button(row,`${asset.name||'查看回复'}　↗`,()=>workArtifact(task,asset),'work-output');
@@ -337,6 +337,7 @@ function updateTaskCards() {
   }
   for(const node of thread.querySelectorAll('.lookup-results'))paintLookup(node);
   for(const node of thread.querySelectorAll('.work-card[data-task]'))paintTaskCard(node);
+  annotateFollowups();
   observeReplies();
   taskGroups();
   for(const notice of workStore.notices?.items||[]) {
@@ -346,14 +347,14 @@ function updateTaskCards() {
     const available=messageNodes.get(notice.receipt)?.article.querySelector('[data-task]');
     // 原卡可能已滚出视野；失败通知是本次执行的独立回复，不随原卡折叠。
     const failure=notice.accessible&&notice.failure_reason_text;
-    article.hidden=!!available&&!failure;
+    const currentFailure=available?.parentElement.querySelector('.task-failure');
+    article.hidden=!!available&&(!failure||currentFailure?.textContent===failure);
+    if(article.hidden)continue;
     if(failure) {
       article.replaceChildren();
       const reply=element(article,'div','','message-text');
       element(reply,'div',`「${notice.title||'后台任务'}」未完成`);
-      const cause=element(reply,'div');
-      element(cause,'strong','失败原因：');
-      element(cause,'span',failure);
+      readReply(element(reply,'div'),failure);
       button(element(article,'div','','message-actions'),'查看任务详情',()=>openNotice(notice));
     } else if(!available) {
       article.replaceChildren();
@@ -405,10 +406,12 @@ function paintTaskCard(card) {
   const task=workStore.tasks.get(ref.task_id);
   const mark=[task?.revision,workStore.ready,workStore.error].join(':');
   if(card.dataset.mark===mark)return;
-  const editing=card.querySelector('.requirement-edit');
-  if(editing && task&&!task.restricted && task.latest_receipt===message.id) {
-    for(const child of [...card.children])if(child!==editing)child.remove();
-  } else card.replaceChildren();
+  const priorRun=card.parentElement.querySelector('.turn-run');
+  const expanded=priorRun?.open;
+  priorRun?.remove();
+  card.parentElement.querySelector('.task-failure')?.remove();
+  card.replaceChildren();
+  card.closest('article').hidden=false;
   const wasLive=card.dataset.phase==='live';
   card.classList.remove('settled','previous','just-delivered');
   delete card.dataset.phase;delete card.dataset.tone;card.removeAttribute('aria-label');
@@ -422,7 +425,10 @@ function paintTaskCard(card) {
   if(workStore.error){element(card,'strong','工作状态待核对');button(card,'重新连接',()=>workStore.refresh());return;}
   if(task.latest_receipt!==message.id) {
     card.classList.add('previous');
-    button(card,`${task.title} · 第 ${ref.revision} 版要求`,()=>workDetail(task,'history'));
+    const question=ref.question;
+    button(card,task.title||'查看任务记录',()=>workDetail(task,'history'),'receipt-details');
+    if(question)readReply(element(card,'div','','past-question message-text'),question.title||question.text);
+    else if(!receiptReplies(task,message).length)card.closest('article').hidden=true;
     return;
   }
   const activity=workActivity(task);
@@ -446,9 +452,16 @@ function paintTaskCard(card) {
   if(!single)element(card,'strong',name,'receipt-title');
   const steps=task.steps||[],done=steps.filter(s=>['completed','succeeded'].includes(s.status)).length;
   const active=steps.find(s=>s.status==='running');
-  if(activity.reason)element(card,'p',activity.reason);
-  else if(needsInput&&task.pending_question)readReply(element(card,'div','','work-question message-text'),task.pending_question);
-  else if(active && activity.group==='进行中')element(card,'p',active.title);
+  const run=taskRun(card,task,activity,active);
+  if(expanded)run.open=true;
+  const blocked=task.status==='blocked'&&!needsInput&&!hasInitialAuthorization;
+  const cause=blocked?task.failure_reason_text:activity.group==='异常'?activity.reason:null;
+  if(cause) {
+    const failure=element(card.parentElement,'div','','task-failure message-text');
+    card.after(failure);
+    readReply(failure,cause);
+  } else if(needsInput)paintQuestion(card,task);
+  else if(activity.reason&&activity.group!=='排队中')element(card,'p',activity.reason);
   if(task.depends_on?.length) {
     const sources=task.depends_on.map(id=>workStore.tasks.get(id)?.title).filter(Boolean);
     if(sources.length)element(card,'small',`前置工作：${sources.join('、')}`);
@@ -459,92 +472,32 @@ function paintTaskCard(card) {
   }
   const status=element(card,'div','','work-meta');
   if(steps.length>1&&task.status==='running')element(status,'span',`已完成 ${done} / ${steps.length} 步`);
-  if(task.applied_revision&&task.desired_revision>1)element(status,'span',`已采用第 ${task.applied_revision} 版`);
-  if(pending)element(status,'span',`第 ${task.desired_revision} 版尚未生效`);
+  if(ref.queue_status==='draft')element(status,'span','补充未采用，已保留为草稿');
   if(hasInitialAuthorization)button(card,'核对授权',()=>workDetail(task,'approval'),'primary');
   if(assets.length)receiptDeliveries(card,task,assets);
   const footer=element(card,'div','','receipt-footer');
   const metrics=button(footer,'',()=>workDetail(task,'usage'),'work-metrics');
-  if(task.timing)element(metrics,'span',workClock(task)).dataset.workClock=task.id;
   element(metrics,'span',workTokens(task.usage));
   if(task.tool_calls)element(metrics,'span',`${task.tool_calls} 次工具调用`);
   metrics.title='查看耗时与用量明细';
   const actions=element(footer,'div','','button-row');
-  if(!settled||task.desired_revision>1)button(actions,'要求历史',()=>workDetail(task,'history'),'receipt-details');
-  if(!hasInitialAuthorization&&(['completed','running'].includes(task.status)||needsInput)) {
-    if(task.can_edit_requirements) button(actions,needsInput?'补充信息':'补充要求',()=>requirementEditor(card,task),'receipt-link receipt-update');
-    else if(task.source_session_id&&task.source_session_id!==current.id) {
-      button(actions,'回来源会话补充',async()=>{
-        if(busyFor('daily')) return;
-        await switchMainSession(task.source_session_id);
-      },'receipt-link receipt-update');
-    }
+  if(!hasInitialAuthorization)requirementAction(actions,task,'receipt-link receipt-update');
+  const operation={running:['cancel','停止任务'],failed:['retry','重新执行'],interrupted:['retry','重新执行']}[task.status];
+  if(operation&&task.source_session_id===current.id){
+    const [kind,text]=operation;
+    const control=button(actions,text,async()=>{
+      control.disabled=true;
+      try{
+        const data=await readActivity('/'+task.id);
+        if(!control.isConnected)return;
+        if(data.actions?.includes(kind)&&data.status===task.status)await lifecycle(task,kind);
+        else workDetail(task);
+      }catch{$('#notice').textContent='无法核对任务状态，请稍后再试。';}
+      finally{control.disabled=false;workStore.refresh();}
+    },'receipt-details');
   }
-  const draft=editDrafts.get(`${current.id}:${task.id}`);
-  if(draft?.open && !draft.node.isConnected)card.append(draft.node);
 }
-async function requirementEditor(card,task) {
-  const key=`${current.id}:${task.id}`, prior=editDrafts.get(key);
-  if(prior?.open&&prior.node.isConnected){prior.node.querySelector('textarea')?.focus();return;}
-  const node=element(card,'section','','requirement-edit');
-  const draft={node,open:true};editDrafts.set(key,draft);
-  const url=`${workURL(task.id)}/requirements`,epoch=workStore.epoch;
-  const hint=element(node,'small','正在核对当前要求…');
-  const close=()=>{draft.open=false;node.remove();};
-  const toolbar=element(node,'div','','requirement-toolbar');
-  const collapse=button(toolbar,'收起',close);
-  try {
-    const data=await desktopRequest(url,null,AbortSignal.timeout(10000));
-    if(epoch!==workStore.epoch || !draft.open){close();return;}
-    if(!data.edit_base)throw Error('当前无法修改，请先处理任务待办。');
-    const applied=data.requirements.filter(row=>row.applied_at);
-    const latest=applied.at(-1)||data.requirements[0];
-    hint.textContent=`原始要求 · ${data.requirements[0].text}`;
-    if(applied.length>1)for(const item of applied.slice(1))element(node,'small',`第 ${item.revision} 版 · ${item.text}`);
-    if(latest.revision!==data.edit_base.revision)element(node,'small',`已收到第 ${data.edit_base.revision} 版，仍在等待采用。`);
-    const mode=element(toolbar,'fieldset','','requirement-mode');
-    mode.setAttribute('aria-label','修改方式');toolbar.append(collapse);
-    const group=crypto.randomUUID();
-    draft.mode=prior?.mode||'replace';
-    for(const [key,name] of [['replace','替换当前要求'],['append','追加要求']]) {
-      const label=element(mode,'label');
-      const choice=element(label,'input');choice.type='radio';choice.name=group;choice.value=key;
-      choice.checked=key===draft.mode;
-      element(label,'span',name);
-    }
-    const input=element(node,'textarea');input.rows=4;input.setAttribute('aria-label','任务要求');
-    const impact=element(node,'small');
-    const values=prior?.values||{replace:latest.text,append:''};draft.values=values;
-    if(prior?.base && prior.base!==data.edit_base.revision)element(node,'small','要求已有更新，请对照上方记录核实草稿。');
-    draft.base=data.edit_base.revision;
-    const select=()=>{
-      input.value=values[draft.mode];input.placeholder=draft.mode==='replace'?'填写修改后的要求':'填写新增要求';
-      impact.textContent=(draft.mode==='replace'?'冲突处以本次为准，其余保留。':'在本轮完成后追加处理。')+' 已发出的操作不会撤销。材料范围变更请在总会话另行确认。';
-    };
-    input.oninput=()=>{values[draft.mode]=input.value;draft.request=null;};
-    mode.onchange=event=>{draft.mode=event.target.value;draft.request=null;select();};
-    node.insertBefore(toolbar,input);select();
-    requestAnimationFrame(()=>revealInlineEditor(node,input));
-    const feedback=element(node,'small');
-    const submit=button(node,'提交修改',async()=>{
-      if(!input.value.trim()||epoch!==workStore.epoch)return;
-      draft.request??=crypto.randomUUID();
-      input.disabled=mode.disabled=submit.disabled=true;
-      feedback.textContent='正在提交，等待核对…';
-      try {
-        const response=await desktopRequest(url,{request_id:draft.request,base:data.edit_base,mode:draft.mode,prompt:input.value});
-        if(response.work_task?.started===false)throw Error(response.work_task.message);
-        close();if(editDrafts.get(key)===draft)editDrafts.delete(key);
-        if(epoch!==workStore.epoch)return;
-        element(card,'small',response.work_task?.queued?'已排队，尚未生效':'已接收，等待确认采用');
-        workStore.refresh();pollConversation();
-      } catch(e) {
-        feedback.textContent=e.message||'提交结果待核对，请查看要求历史。';
-        input.disabled=mode.disabled=submit.disabled=false;
-      }
-    },'primary');
-  } catch(e){hint.textContent=e.message||'暂时无法读取要求';}
-}
+
 // Group by the persisted user message, never by title, directory or arrival order.
 function taskGroups() {
   const groups=new Map();
@@ -573,4 +526,221 @@ function paintGroup(node) {
   const time=Number.isFinite(totals.elapsed)?` · 历时 ${workDuration(totals.elapsed)}`:'';
   const label=`共同交办　${totals.completed} / ${totals.count} 项完成${time} · ${workTokens(totals)}`;
   if(node.textContent!==label)node.textContent=label;
+}
+
+// The foreground request and each dispatched job have independent clocks.
+let traceUnavailable=false;
+const toolLabels={read:'读取文件',write:'写入文件',edit:'编辑文件',bash:'执行命令',project_check:'检查项目',
+  web_search:'搜索网络',web_fetch:'读取网页',manage_work:'管理任务',list_files:'浏览目录',grep:'搜索内容',find:'查找文件'};
+function toolLabel(name){return toolLabels[name]||name||'调用工具';}
+function clockText(seconds){
+  const n=Math.max(0,Math.floor(seconds));
+  return [Math.floor(n/60),n%60].map(value=>String(value).padStart(2,'0')).join(':');
+}
+function runLine(host,seconds){
+  const run=element(host,'details','','turn-run');
+  const line=element(run,'summary');
+  run.label=element(line,'strong');
+  const timer=element(line,'span','','turn-time');
+  timer.tick=()=>{const value=seconds();timer.textContent=value==null?'':clockText(value);};
+  timer.tick();
+  run.action=element(line,'span','','turn-action');
+  run.log=element(run,'div','','turn-log');
+  return run;
+}
+function showOperations(run,title,action,rows,spinning){
+  const key=JSON.stringify([title,action,rows,spinning]);
+  if(key===run.key)return;
+  run.key=key;run.label.textContent=title;run.action.textContent=action;
+  run.classList.toggle('working',spinning);
+  run.log.replaceChildren();
+  for(const text of rows)element(run.log,'div',text);
+  if(!rows.length)element(run.log,'div','暂无工具调用记录');
+}
+function taskRun(card,task,activity,step){
+  const running=activity.group==='进行中';
+  const queued=activity.group==='排队中';
+  const run=runLine(card.parentElement,()=>{
+    const clock=task.timing;
+    if(!clock)return null;
+    const phase=queued?clock.phase:'executing';
+    const ticking=queued||(running&&clock.phase==='executing');
+    return (clock.seconds[phase]||0)+(ticking?(performance.now()-task.received)/1000:0);
+  });
+  card.before(run);
+  const tools=task.recent_tools||[];
+  const active=tools.findLast(t=>t.status==='dispatched');
+  const latest=tools.at(-1);
+  const action=active?`正在${toolLabel(active.tool)}`:latest?`最近调用：${toolLabel(latest.tool)}`:step?.title||'正在处理任务';
+  const labels={dispatched:'执行中',ok:'完成',failed:'失败',cancelled:'已取消'};
+  const rows=tools.map(t=>`${toolLabel(t.tool)} (${t.tool}) · ${labels[t.status]||t.status}`);
+  const status=activity.label||states[task.status]||'已停止';
+  const summary=queued?activity.reason:status;
+  showOperations(run,running?'Working':queued?'等待执行':'已执行',running?action:summary,rows,running);
+  button(run.log,'查看任务记录',()=>workDetail(task,'technical'),'receipt-link');
+  return run;
+}
+function traceRows(trace){
+  return (trace?.operations||[]).filter(op=>op.kind!=='request'&&op.kind!=='dispatch').map(op=>{
+    const tool=['tool','agent_tool'].includes(op.kind);
+    const name=tool?op.summary?.split(' · ')[0]:null;
+    return name?`${toolLabel(name)} · ${op.summary}`:op.summary||traceLabel(op.kind);
+  });
+}
+function pendingRun(){
+  const message=current.messages.at(-1);
+  const host=element(thread,'article','','message assistant pending-turn');
+  const run=runLine(host,()=>(performance.now()-message.started)/1000);
+  run.refresh=()=>{
+    const main=area==='daily';
+    const trace=main?dailyTrace:null;
+    const rows=traceRows(trace);
+    const offline=main&&traceUnavailable;
+    const sending=main&&!activeRequestId;
+    const action=offline?'暂时无法读取进度':sending?'':rows.at(-1)||'等待回复';
+    showOperations(run,offline?'正在核对状态':sending?'正在发送':'Working',action,rows,!offline);
+  };
+  run.refresh();
+}
+function refreshPendingRun(){thread.querySelector('.pending-turn .turn-run')?.refresh();}
+function finishedRun(host,message){
+  const run=runLine(host,()=>message.elapsed/1000);host.prepend(run);
+  showOperations(run,'已执行','',traceRows(message.trace),false);
+}
+
+// Link answers only through persisted dispatch origins and adjacent revisions.
+function annotateFollowups(){
+  const previous=new Map(),annotations=new Map();
+  for(const message of current.messages){
+    const ref=message.blocks?.[0];
+    if(ref?.type!=='task'||message.session_id!==current.id)continue;
+    const task=workStore.tasks.get(ref.task_id);
+    if(!task||task.restricted||workStore.error)continue;
+    const prior=previous.get(task.id);previous.set(task.id,ref);
+    if(!ref.origin||ref.revision<=1)continue;
+    const question=prior?.revision===ref.revision-1?prior.question:null;
+    const applied=task.applied_revision===ref.revision;
+    const note=ref.queue_status==='draft'?'未采用':applied?'已采用':ref.queue_status==='queued'?'等待采用':'';
+    const label=`${question?'回复':'补充给'} · ${task.title||'工作任务'}`;
+    annotations.set(ref.origin,annotations.has(ref.origin)?{label:'补充给多个任务'}:{label,question,note});
+  }
+  for(const [id,{article,message}] of messageNodes){
+    if(message.role!=='user')continue;
+    const note=annotations.get(id);
+    const key=JSON.stringify(note)||'';
+    if((article.annotation||'')===key)continue;
+    article.annotation=key;
+    const bubble=article.querySelector('.message-text');
+    bubble.removeAttribute('title');bubble.textContent=message.content;
+    if(!note)continue;
+    const match=/^(?:我选第)?([1-8])(?:项)?$/.exec(message.content.trim());
+    const choice=match&&note.question?.choices?.[Number(match[1])-1];
+    if(choice){bubble.textContent=choice.filter(Boolean).join(' · ');bubble.title=`原文：${message.content}`;}
+    const quote=element(bubble,'span',note.label,'task-reference');
+    bubble.prepend(quote);
+    if(note.note)element(quote,'span',note.note);
+  }
+}
+function paintQuestion(card,task){
+  const question=task.question||{text:task.pending_question||'请补充任务信息'};
+  const box=element(card,'div','','task-question');
+  if(!question.choices?.length||!task.can_edit_requirements){
+    readReply(element(box,'div','','message-text'),question.text);return;
+  }
+  const context=question.text.split(/\r?\n/);
+  const titleIndex=context.findLastIndex(line=>/^请确认[:：]/.test(line.replaceAll('**','').trim()));
+  if(titleIndex>0)readReply(element(box,'div','','message-text'),context.slice(0,titleIndex).join('\n'));
+  element(box,'strong',question.title);
+  question.choices.forEach(([name,description],index)=>{
+    const pick=button(box,'',()=>requirementEditor(task,`我选第${index+1}项`),'work-option');
+    element(pick,'span',name);if(description)element(pick,'small',description);
+  });
+}
+function requirementAction(host,task,style){
+  if(task.can_edit_requirements){
+    const label=task.block_reason==='user_input_required'?'回答问题':'补充要求';
+    button(host,label,()=>requirementEditor(task),style);
+  }else if(task.source_session_id&&task.source_session_id!==current.id){
+    button(host,'回来源会话补充',()=>{if(!busyFor('daily'))switchMainSession(task.source_session_id);},style);
+  }else if(['paused','cancelled','blocked'].includes(task.status)){
+    button(host,'查看处理方式',()=>{if(!opened)show('工作环境',false);detail(task);},'receipt-details');
+  }
+}
+
+// A scoped input inside the composer keeps ordinary text, attachments and skill
+// selection intact. Never route an unconfirmed edit through normal chat.
+let requirementTarget=null;
+function closeRequirement(focus=true){
+  if(!requirementTarget)return;
+  const {node}=requirementTarget;
+  node.remove();requirementTarget=null;
+  editor.closest('.composer').classList.remove('editing-task');
+  if(focus)editor.focus({preventScroll:true});
+}
+async function requirementEditor(task,answer=''){
+  if(area!=='daily'||!task.can_edit_requirements)return;
+  const key=`${current.id}:${task.id}`;
+  if(requirementTarget?.saving)return;
+  closeRequirement(false);clearPrediction();closeSuggestions();
+  const epoch=workStore.epoch,url=`${workURL(task.id)}/requirements`;
+  const composer=editor.closest('.composer');composer.classList.add('editing-task');
+  const node=element(composer,'section','','task-composer');editor.before(node);
+  const bar=element(node,'div','','task-target');
+  const title=element(bar,'strong',`补充要求 · ${task.title}`);
+  const mode=element(bar,'select');mode.setAttribute('aria-label','修改方式');
+  mode.add(new Option('追加要求','append'));mode.add(new Option('修改要求','replace'));
+  const cancel=button(bar,'×',()=>closeRequirement());cancel.setAttribute('aria-label','取消补充');
+  const input=element(node,'textarea');input.rows=2;input.placeholder='输入补充内容…';input.setAttribute('aria-label','任务要求');
+  const feedback=element(node,'div','正在核对当前要求…','task-feedback');feedback.setAttribute('role','status');
+  const draft=editDrafts.get(key)||{append:'',replace:''};editDrafts.set(key,draft);
+  const target=requirementTarget={node,submit:()=>{},saving:false};
+  const valid=()=>epoch===workStore.epoch&&target===requirementTarget;
+  mode.value=answer?'append':draft.mode||'append';
+  input.value=draft[mode.value];input.focus();
+  input.oninput=()=>{draft[mode.value]=input.value;draft.identity=null;};
+  input.onkeydown=e=>{
+    if(e.isComposing)return;
+    if(e.key==='Escape'&&!target.saving){e.preventDefault();closeRequirement();}
+    if(e.key==='Enter'&&!e.shiftKey){e.preventDefault();target.submit();}
+  };
+  input.ondrop=input.onpaste=e=>{
+    if((e.dataTransfer||e.clipboardData)?.files?.length){e.preventDefault();feedback.textContent='补充仅支持文字。新增材料请回到总会话确认。';}
+  };
+  mode.disabled=true;
+  try{
+    const data=await desktopRequest(url,null,AbortSignal.timeout(10000));
+    if(!valid())return;
+    const base=data.edit_base;
+    if(!base||base.receipt!==task.latest_receipt||base.revision!==task.desired_revision)
+      throw Error('任务已更新，请核对最新要求后重新打开。');
+    const question=task.block_reason==='user_input_required';
+    mode.hidden=question;mode.disabled=false;
+    if(question){mode.value='append';input.value=draft.append;}
+    if(question)title.textContent=`回复 · ${task.question_title||task.title}`;
+    const hint=()=>{feedback.textContent=question?'只回复这项任务':mode.value==='replace'?'冲突处以本次修改为准，已执行的操作不会撤销。':'追加到原任务 · 仅支持文字';};
+    hint();
+    mode.onchange=()=>{draft.mode=mode.value;draft.identity=null;input.value=draft[mode.value];hint();input.focus();};
+    target.submit=async()=>{
+      if(!valid()||target.saving||busyFor('daily')||!input.value.trim())return;
+      target.saving=true;input.readOnly=mode.disabled=cancel.disabled=true;
+      feedback.textContent='正在提交补充内容…';
+      const identity=JSON.stringify([base,mode.value,input.value]);
+      if(draft.identity!==identity){draft.identity=identity;draft.request=crypto.randomUUID();}
+      try{
+        const response=await desktopRequest(url,{request_id:draft.request,base,mode:mode.value,prompt:input.value},AbortSignal.timeout(30000));
+        if(response.work_task?.started===false)throw Error(response.work_task.message);
+        if(editDrafts.get(key)===draft)editDrafts.delete(key);
+        if(!valid())return;
+        feedback.textContent='已收到，正在更新任务…';
+        await Promise.all([workStore.refresh(),pollConversation()]);
+        if(valid()){closeRequirement();scrollToLatest();}
+      }catch(error){
+        if(!valid())return;
+        feedback.textContent=error.message||'提交状态待核对，请查看要求历史。';
+        input.readOnly=mode.disabled=cancel.disabled=target.saving=false;
+        workStore.refresh();pollConversation();
+      }
+    };
+    if(answer&&!input.value){input.value=answer;input.oninput();target.submit();}
+  }catch(error){if(valid())feedback.textContent=error.message||'暂时无法读取要求';}
 }
