@@ -1,6 +1,6 @@
 """Recovery planning for persisted Runtime tasks."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 
 @dataclass(frozen=True)
@@ -9,6 +9,7 @@ class RecoveryPlan:
     session_id: int
     status: str
     permission: object
+    version: tuple | None = field(repr=False)
 
 
 class RuntimeRecovery:
@@ -16,20 +17,8 @@ class RuntimeRecovery:
         self.runtime = runtime
 
     def prepare(self, task_id):
-        task = self.runtime.task(task_id)
-        if task['status'] not in {'running', 'paused'}:
-            return None
-        session = self.runtime.latest_session(task_id)
-        if self.runtime.reconcile_interrupted_session(task_id, session['id']):
-            return RecoveryPlan(task_id, session['id'], 'awaiting_user', None)
-        if not any(message.role == 'user' for message in self.runtime.messages(session['id'])):
-            return None
-        return RecoveryPlan(
-            task_id=task_id,
-            session_id=session['id'],
-            status=task['status'],
-            permission=self.runtime.permission_broker(task_id),
-        )
+        snapshot = self.runtime.prepare_recovery(task_id)
+        return RecoveryPlan(task_id, *snapshot) if snapshot else None
 
 
 __all__ = ['RecoveryPlan', 'RuntimeRecovery']

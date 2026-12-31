@@ -3513,8 +3513,8 @@ class RuntimeStore:
                                                      data_version=data_version))
         return result
 
-    def recover_interrupted_steps(self, task_id, *, attempt_id=None, reason='service_restarted'):
-        with self.store.session() as db:
+    def recover_interrupted_steps(self, task_id, *, attempt_id=None, reason='service_restarted', db=None):
+        with (self.store.session() if db is None else nullcontext(db)) as db:
             now = _now()
             rows = db.execute('''SELECT * FROM runtime_task_steps
                 WHERE task_id=? AND (? IS NULL OR attempt_id=?) AND status='running' ''',
@@ -4682,7 +4682,40 @@ class RuntimeStore:
             (task_id,)).fetchone()
         return row if row and row['id'] == session_id else None
 
-    def record_recovery(self, task_id, session_id, status, calls, proposals):
+    @staticmethod
+    def _recovery_version(db, task_id, session_id):
+        # 仅比较本地状态，授权内容不写入事件或日志。
+        row = db.execute(f"""SELECT t.input_revision,t.applied_revision,{SessionInputs.DESIRED_SQL},
+                    t.model_selection,t.model_call_limit,t.tool_calls,t.tool_call_limit,
+                    t.tool_proposals,t.tool_proposal_limit,p.*,r.*,
+                    (SELECT max(id) FROM runtime_messages WHERE session_id=?)
+                FROM runtime_tasks t JOIN runtime_permissions p ON p.task_id=t.id
+                LEFT JOIN runtime_project_round_access r ON r.task_id=t.id
+                WHERE t.id=? AND t.session_deleted_at IS NULL AND NOT t.session_archived""",
+                (session_id, task_id)).fetchone()
+        return tuple(row) if row else None
+
+    def prepare_recovery(self, task_id):
+        """同一快照确认当前执行者、对账结果和权限，不在模型配置校验期间持锁。"""
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            row = db.execute("""SELECT s.id,t.status FROM runtime_tasks t
+                JOIN runtime_sessions s ON s.task_id=t.id AND s.role='executor'
+                WHERE t.id=? AND t.status IN ('running','paused')
+                    AND t.session_deleted_at IS NULL AND NOT t.session_archived
+                ORDER BY s.attempt DESC,s.id DESC LIMIT 1""", (task_id,)).fetchone()
+            if not row:
+                return None
+            session_id = row['id']
+            if self.reconcile_interrupted_session(task_id, session_id, db=db):
+                return session_id, 'awaiting_user', None, None
+            if not db.execute("SELECT 1 FROM runtime_messages WHERE session_id=? AND role='user' LIMIT 1",
+                              (session_id,)).fetchone():
+                return None
+            return (session_id, row['status'], self.permission_broker(task_id, db=db),
+                    self._recovery_version(db, task_id, session_id))
+
+    def record_recovery(self, task_id, session_id, status, calls, proposals, *, expected_version=None):
         """模型校验后再次核对执行轮次，额度与接管记录同时生效。"""
         with self.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
@@ -4690,6 +4723,9 @@ class RuntimeStore:
             if (not current or status not in ('running', 'paused') or current['status'] != status
                     or current['task_status'] != status):
                 return False
+            if expected_version is not None and self._recovery_version(db, task_id, session_id) != expected_version:
+                raise StateConflict('恢复期间任务要求、模型或授权已变化，请按最新状态重新核对。')
+            self.recover_interrupted_steps(task_id, attempt_id=current['attempt_id'], db=db)
             self.cap_tool_budgets(task_id, calls, proposals, db=db)
             self._event(db, task_id, session_id, 'task_recovered', {'status': status})
             return True

@@ -1161,11 +1161,6 @@ class RuntimeService:
     def _resume_execution(self, task_id, *, validate_model=None):
         if task_id in self._jobs:
             return False
-        # 服务重启后，把未完成的业务步骤转成可解释的恢复点，避免继续执行时
-        # 把“仍在运行”误认为已完成，也避免从头生成已经保存的产物。
-        session = self.runtime.latest_session(task_id)
-        if session:
-            self.runtime.recover_interrupted_steps(task_id, attempt_id=session.get('attempt_id'))
         plan = self.recovery.prepare(task_id)
         if plan is None:
             return False
@@ -1179,7 +1174,8 @@ class RuntimeService:
         if validate_model is not None:
             validate_model(task_id)
         if not self.runtime.record_recovery(task_id, plan.session_id, plan.status,
-                                            self.max_tool_calls, self.max_tool_proposals):
+                                            self.max_tool_calls, self.max_tool_proposals,
+                                            expected_version=plan.version):
             return False
         self._schedule(task_id, plan.session_id, permission=permission, paused=plan.status == 'paused')
         return True
