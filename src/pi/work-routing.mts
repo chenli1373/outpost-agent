@@ -144,6 +144,9 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
           type: 'array', minItems: 2, maxItems: 12,
           description: '只在 batch 时使用。按原文顺序逐字切分，连同条件、限制和连接词，不遗漏、不重叠。共同约束用 shared_prefix、shared_suffix，不在 fragment 重复。用户要求分任务且后项使用前项文字结果时必须拆分，用 depends_on 标记依赖；要求整体执行则不拆。控制动作明确但对象不明时仍用 task_control，填写 operation 并留空 target，由用户选择。动作或依赖不明的项用 ambiguous，仅填写必填字段，不填文件交付或操作参数。',
           items: { type: 'object', additionalProperties: false, required: ['kind', 'fragment', 'target', 'resource_quotes'], properties: {
+            attachment_indices: {type: 'array', maxItems: 16, uniqueItems: true,
+              items: {type: 'integer', minimum: 1, maximum: 16},
+              description: '本轮有附件且拆分任务时，每项只填该项要使用的附件序号（按本轮材料顺序从1开始）。共享材料在需要的各项分别列出。不需要附件填 []，不要按整批转发。'},
             resource_quotes: { type: 'array', maxItems: 12, items: {type: 'string', minLength: 1, maxLength: 4096},
               description: '每项必填。新任务要读写或使用本轮指定的具体资源时，列出实际资源名称原文，路径必须完整。仅使用前置回复或等待前置完成时，只填本项直接读写的资源，不填上游文件名或回复描述。确实要操作其他分项中的同一资源才回填所指资源的完整原文，不填代词，系统将核对本项能否独立定位。只用于核对，不会传给执行者。其他操作或未指定资源时填空数组。' },
             kind: { type: 'string', enum: ['new_task', 'task_append', 'task_control', 'task_query', 'reference', 'fork', 'ambiguous'] },

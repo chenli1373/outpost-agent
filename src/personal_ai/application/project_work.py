@@ -29,7 +29,7 @@ class ProjectWork:
         self.launch_directory = launch_directory
 
     @staticmethod
-    def operations(prompt, route):
+    def operations(prompt, route, *, attachments=()):
         """只允许拆分原文，不接受模型改写、重排或遗漏限定条件。"""
         if not route.operations:
             return [dict(route.model_dump(exclude_none=True), fragment=prompt)]
@@ -78,6 +78,8 @@ class ProjectWork:
             rest = rest[len(suffix):].lstrip(separators)
         if rest:
             raise StateConflict('有未核对的要求，请分开提交。')
+        if attachments:
+            ProjectWork._scope_attachments(result, attachments)
         # 只允许用户顺序中已受理的前置项。先识别环，不能先运行环中的某一项。
         def cyclic(start, edges):
             seen = set()
@@ -101,6 +103,27 @@ class ProjectWork:
                   or any(not 1 <= i < pos or result[i - 1]['kind'] != 'new_task' for i in edges)):
                 item.update(action='ambiguous', dependency_error='请将前置任务列在使用其结果的新任务之前，尚未执行。')
         return result
+
+    @staticmethod
+    def _scope_attachments(operations, names):
+        """分项只保存本次请求的序号；同名文件不能靠名称猜测，路径始终来自桌面。"""
+        # 长名优先，避免把“旧报告.pdf”同时匹配成“报告.pdf”。
+        pattern = re.compile('|'.join(map(re.escape, sorted(set(names), key=len, reverse=True))))
+        mentioned = [set(pattern.findall(ProjectWork.operation_input(op))) for op in operations]
+        named = set().union(*mentioned)
+        for position, (operation, local) in enumerate(zip(operations, mentioned), 1):
+            if operation['action'] in {'manage_work', 'ambiguous'}:
+                operation.pop('attachment_indices', None)
+                continue
+            indices = operation.get('attachment_indices')
+            if indices is None and local and all(names.count(name) == 1 for name in local):
+                indices = [i for i, name in enumerate(names, 1) if name in local]
+            # 不以模型选择扩大明确写在其他分项中的材料范围。
+            if (indices is None or len(set(indices)) != len(indices)
+                    or any(i > len(names) or names[i - 1] in named - local for i in indices)
+                    or (local and not indices)):
+                raise StateConflict(f'无法核对第 {position} 项的附件范围，请在对应要求中写明文件名。')
+            operation['attachment_indices'] = sorted(indices)
 
     @staticmethod
     def operation_input(operation):

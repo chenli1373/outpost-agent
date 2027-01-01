@@ -4371,6 +4371,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             project = project_work()
             action, target = route['action'], route.get('target', '').strip()
             batch_item = route if 'kind' in route else None
+            if batch_item and references:
+                indices = batch_item.get('attachment_indices')
+                if indices is None or any(not 1 <= i <= len(references) for i in indices):
+                    raise StateConflict('无法核对本项的附件，请重新选择材料。')
+                references = tuple(references[i - 1] for i in indices)
             source = None
             workspace = (route.get('workspace') or '').strip()
             local_text = prompt if wechat_generation is None else None
