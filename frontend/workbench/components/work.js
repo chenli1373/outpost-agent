@@ -474,7 +474,7 @@ function paintTaskCard(card) {
     return;
   }
   const activity=workActivity(task);
-  const needsInput=task.status==='blocked'&&(task.block_reason||task.attempts?.at(-1)?.reason)==='user_input_required';
+  const needsInput=workQuestion(task);
   const pending=task.desired_revision>1 && task.desired_revision>task.applied_revision && ['running','completed'].includes(task.status);
   const hasInitialAuthorization=task.initial_authorization&&task.status==='blocked';
   const settled=task.status==='completed'&&!pending&&!hasInitialAuthorization;
@@ -707,7 +707,7 @@ function annotateFollowups(){
 // or reopen a deferred question on the next snapshot refresh.
 const offeredQuestions=new Set();
 function questionKey(task){
-  if(!task?.can_edit_requirements||task.status!=='blocked'||task.block_reason!=='user_input_required'||
+  if(!task?.can_edit_requirements||!workQuestion(task)||
      task.source_session_id!==current.id||!task.pending_question)return null;
   return `${current.id}:${task.id}:${task.latest_receipt}:${task.desired_revision}`;
 }
@@ -725,7 +725,7 @@ function syncQuestionSheet(){
   }
   const task=workStore.tasks.get(receipt.blocks[0].task_id);
   const key=questionKey(task);
-  if(key&&task.latest_receipt===receipt.id&&!offeredQuestions.has(key))requirementEditor(task);
+  if(key&&!deferredQuestion(task)&&task.latest_receipt===receipt.id&&!offeredQuestions.has(key))requirementEditor(task);
 }
 function taskChoice(message){
   const block=message.blocks?.[0];
@@ -838,7 +838,7 @@ function questionSheet(node,task,input,submit){
 }
 function requirementAction(host,task,style){
   if(task.can_edit_requirements){
-    const label=task.block_reason==='user_input_required'?'回答问题':'补充要求';
+    const label=requirementLabel(task);
     button(host,label,()=>requirementEditor(task),style);
   }else if(task.source_session_id&&task.source_session_id!==current.id){
     button(host,'回来源会话补充',()=>{if(!busyFor('daily'))switchMainSession(task.source_session_id);},style);
@@ -902,27 +902,32 @@ async function requirementEditor(task){
     const hint=()=>{feedback.textContent=question?'':mode.value==='replace'?'冲突处以本次修改为准，已执行的操作不会撤销。':'追加到原任务 · 仅支持文字';};
     hint();
     mode.onchange=()=>{draft.mode=mode.value;draft.identity=null;input.value=draft[mode.value];hint();input.focus();};
-    target.submit=async(answer=input.hidden?'':input.value)=>{
-      if(!valid()||target.saving||!answer.trim())return;
+    if(question&&!deferredQuestion(task)){
+      const pause=button(bar,'暂停任务',()=>target.submit('',true));
+      pause.title='保留原问题，等你主动继续回答';cancel.before(pause);
+    }
+    target.submit=async(answer=input.hidden?'':input.value,defer=false)=>{
+      if(!valid()||target.saving||(!defer&&!answer.trim()))return;
       if(busyFor('daily')){feedback.textContent='当前消息正在发送，请稍后再试。';return;}
-      for(const pick of node.querySelectorAll('.question-pick,.question-send'))pick.disabled=true;
+      for(const pick of node.querySelectorAll('.question-pick,.question-send,.task-target button'))pick.disabled=true;
       target.saving=true;input.readOnly=mode.disabled=cancel.disabled=true;
-      feedback.textContent='正在提交补充内容…';
+      feedback.textContent=defer?'正在暂停任务…':'正在提交补充内容…';
       const identity=JSON.stringify([base,mode.value,answer]);
       if(draft.identity!==identity){draft.identity=identity;draft.request=crypto.randomUUID();}
       try{
-        const response=await desktopRequest(url,{request_id:draft.request,base,mode:mode.value,prompt:answer},AbortSignal.timeout(30000));
+        const response=defer?await desktopRequest(url,{mode:"defer",base},AbortSignal.timeout(10000)):
+          await desktopRequest(url,{request_id:draft.request,base,mode:mode.value,prompt:answer},AbortSignal.timeout(30000));
         if(response.work_task?.started===false)throw Error(response.work_task.message);
-        if(editDrafts.get(key)===draft)editDrafts.delete(key);
+        if(!defer&&editDrafts.get(key)===draft)editDrafts.delete(key);
         if(!valid())return;
-        feedback.textContent='已收到，正在更新任务…';
+        feedback.textContent=defer?'已暂停':'已收到，正在更新任务…';
         await Promise.all([workStore.refresh(),pollConversation()]);
         if(valid()){closeRequirement();scrollToLatest();syncQuestionSheet();}
       }catch(error){
         if(!valid())return;
         feedback.textContent=error.message||'提交状态待核对，请查看要求历史。';
         input.readOnly=mode.disabled=cancel.disabled=target.saving=false;
-        for(const pick of node.querySelectorAll('.question-pick,.question-send'))pick.disabled=false;
+        for(const pick of node.querySelectorAll('.question-pick,.question-send,.task-target button'))pick.disabled=false;
         workStore.refresh();pollConversation();
       }
     };

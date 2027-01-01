@@ -182,7 +182,11 @@ function contextSnapshot(usage,catalog) {
   return {...view,percent:measurable?Math.round(1000*used/capacity)/10:null};
 }
 // The runtime keeps a live task running while it waits for an execution slot.
+const deferredQuestion=task=>task.status==='blocked'&&task.block_reason==='question_deferred';
+const workQuestion=task=>task.status==='blocked'&&['user_input_required','question_deferred'].includes(task.block_reason||task.attempts?.at(-1)?.reason);
+const requirementLabel=task=>deferredQuestion(task)?'继续回答':workQuestion(task)?'回答问题':'补充要求';
 const workPhases={
+  deferred:['最近更新','已暂停'],
   queued:['排队中','排队中'],dependency:['排队中','等待前置工作'],approval:['等你处理','等待授权'],
   waiting:['等你处理','等待处理'],paused:['等你处理','已暂停'],blocked:['等你处理','需要处理'],
   awaiting_user:['等你处理','等待确认'],failed:['异常','执行失败'],interrupted:['异常','执行中断'],
@@ -195,7 +199,7 @@ function workActivity(task) {
   const phase=task.timing?.phase;
   const blockReason=task.block_reason||task.attempts?.at(-1)?.reason;
   const key=task.initial_authorization&&task.status==='blocked'?'authorization':
-    task.status==='blocked'&&blockReason==='user_input_required'?'input_required':task.authorization_rejected?'rejected':
+    deferredQuestion(task)?'deferred':workQuestion(task)?'input_required':task.authorization_rejected?'rejected':
     task.status==='blocked'&&blockReason==='file_delivery_missing'?'undelivered':
     task.status==='blocked'&&blockReason?'stopped':
     task.status==='running'&&workPhases[phase]?phase:task.status;
@@ -225,7 +229,7 @@ const tuckedTasks=new Map();
 function boardRows(tasks,owner) {
   return tasks.filter(task=>!task.restricted).map(task=>{
     const activity=workActivity(task);
-    const group=task.status==='paused'?'已暂停':activity.group==='最近更新'?'已结束':activity.group;
+    const group=task.status==='paused'||deferredQuestion(task)?'已暂停':activity.group==='最近更新'?'已结束':activity.group;
     const canTuck=['等你处理','异常'].includes(group);
     const key=`${owner}:${task.id}`;
     const artifacts=[...(task.artifacts||[])].sort((a,b)=>Number(a.kind==='runtime_response')-Number(b.kind==='runtime_response'));
