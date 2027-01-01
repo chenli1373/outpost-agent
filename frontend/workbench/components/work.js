@@ -775,7 +775,7 @@ function openTaskChoice(message){
     try{
       const response=await desktopRequest(`${workURL(id)}/choice`,{receipt,request_id:requests.get(id)},AbortSignal.timeout(30000));
       if(!valid())return;
-      if(response.work_task?.started===false)throw Error(response.work_task.message);
+      if(response.work_task?.started===false&&response.work_task.status!=='invalidated')throw Error(response.work_task.message);
       closeRequirement();
       await Promise.all([workStore.refresh(),pollConversation()]);
       if(epoch===workStore.epoch)scrollToLatest();
