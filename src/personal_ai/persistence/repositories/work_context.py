@@ -271,7 +271,7 @@ class WorkContext:
                     SELECT 1 FROM runtime_tasks t WHERE t.id=? AND t.status='blocked'
                       AND t.session_deleted_at IS NULL AND t.session_archived=0
                       AND (SELECT reason FROM runtime_attempts WHERE task_id=t.id ORDER BY number DESC LIMIT 1)
-                          ='user_input_required'""", (rows[0]['task'],)).fetchone():
+                           IN ('user_input_required','question_deferred')""", (rows[0]['task'],)).fetchone():
                 # 回答缺项时由原 Worker 保留问题和约束，不重新执行上一条的重建要求。
                 refs[0]['kind'] = '等待用户补充的任务引用'
                 return history[-1:], refs

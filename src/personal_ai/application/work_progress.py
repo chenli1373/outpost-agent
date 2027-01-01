@@ -29,6 +29,7 @@ def work_failure_message(reason):
         'unattended_permission_blocked': '后台操作未获授权，请打开任务核对被拦截的操作。',
         'dependency_output_conflict': '前置任务对同一文件交付了不同版本，未自动合并。请指定要采用的版本后重新交代汇总任务。',
         'dependency_unavailable': '前置任务未完成、已变化或结果不可用，未执行本项。请核对后重新指定来源。',
+        'question_deferred': '已按你的要求暂停，回答原问题后继续。',
         'user_input_required': '还缺一点信息，补充后才能继续。',
         'file_delivery_missing': '还没有生成可交付的全部文件。',
         'user_confirmed_failed': '已核实有操作失败，未自动重试。',

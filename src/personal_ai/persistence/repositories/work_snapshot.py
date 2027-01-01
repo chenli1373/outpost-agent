@@ -4,6 +4,7 @@ from hashlib import sha256
 import json
 from pathlib import Path
 
+from ...domain.questions import QUESTION_BLOCKERS
 from ...domain.delivery import DeliveryCheck
 from . import deliveries, work_notices, work_proactivity, work_sync
 from .session_inputs import SessionInputs
@@ -269,7 +270,7 @@ def _card(db, row, owner):
             WHERE e.task_id=? AND s.attempt_id=? AND e.type='initial_authorization_rejected'
             AND e.id>(SELECT coalesce(max(id),0) FROM runtime_events WHERE task_id=e.task_id AND type='user_message')
             LIMIT 1''', (task,row['attempt_id'])).fetchone())
-        if row['block_reason'] == 'user_input_required':
+        if row['block_reason'] in QUESTION_BLOCKERS:
             question = db.execute('''SELECT m.content
                 FROM runtime_sessions s
                 JOIN runtime_messages m ON m.session_id=s.id

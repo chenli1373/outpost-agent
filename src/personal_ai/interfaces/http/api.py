@@ -98,7 +98,7 @@ from ...persistence.repositories import work_dreams, companion_dreams, companion
 from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, ATTENTION, DISPLAY_POLICIES, PRIORITY_ACTIONS, WorkChoice, WorkConfirmation, work_failure_message, workspace_rows, preview as work_progress_preview
 from ...application.proactive_chat import DraftMemoryRestricted, generate_proactive_chat, require_draft_access, work_preview_text
 from ...persistence.repositories.proactive_chat import ProactiveChatRecords, StaleQuestion
-from ...domain.questions import model_question
+from ...domain.questions import QUESTION_BLOCKERS, model_question
 from ...domain.conversation_quality import has_distinct_work_topic
 from ...personalization.memory import Memory, MemoryValue
 from ...personalization.persona import PersonaChange, PersonaStore
@@ -724,6 +724,12 @@ class TaskChoiceSubmission(BaseModel):
     model_config = {'extra': 'forbid'}
     request_id: str = Field(max_length=128, pattern=r'^[A-Za-z0-9][A-Za-z0-9._:-]{7,127}$')
     receipt: int = Field(strict=True, gt=0, lt=2**63)
+
+
+class DeferQuestion(BaseModel):
+    model_config = {'extra': 'forbid'}
+    mode: Literal['defer']
+    base: RequirementBase
 
 
 class RequirementEdit(BaseModel):
@@ -4550,7 +4556,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                              and route.get('requires_file') is False and not route.get('fresh_context'))
                 # 用户更正读取目标时沿用 Runtime 的续办权限、版本与副作用检查，不重新派单。
                 correctable = (selected['status'] == 'failed' and blocked_reason in CORRECTABLE_READ_ERRORS)
-                waiting = (selected['status'] == 'blocked' and blocked_reason in {'user_input_required', 'file_delivery_missing'})
+                waiting = (selected['status'] == 'blocked' and blocked_reason in QUESTION_BLOCKERS | {'file_delivery_missing'})
                 resumable = selected['status'] in {'completed', 'context_limit'} or (
                     (correctable or waiting) and not route.get('fresh_context'))
                 if not resumable and not text_only:
@@ -6599,10 +6605,19 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return await reply_main_conversation(prompt, session_id=session_id, card=card)
 
     @app.post('/main-conversation/{session_id}/tasks/{task_id}/requirements')
-    async def edit_main_requirements(session_id: int, task_id: int, request: RequirementEdit):
+    async def edit_main_requirements(session_id: int, task_id: int, request: RequirementEdit | DeferQuestion):
         if not managed_runtime or not (0 < session_id < 2**63 and 0 < task_id < 2**63):
             raise StateConflict('无法定位原工作，请刷新。')
         proactive.require_main_session(session_id)
+        if isinstance(request, DeferQuestion):
+            def validate_target(db):
+                proactive.require_main_session(session_id, db=db)
+                if proactive._active_session(db) != session_id or request.base.status != 'blocked':
+                    raise StateConflict('总会话或待回答问题已变化，未暂停。')
+                validate_edit(db, session_id, task_id, request.base.model_dump())
+
+            await asyncio.to_thread(runtime_service.runtime.defer_question, task_id, validate_target=validate_target)
+            return {'task_id': task_id, 'deferred': True}
         edit = dict(owner=session_id, task_id=task_id, mode=request.mode, base=request.base.model_dump())
         prompt = MainConversationPrompt(prompt=request.prompt, request_id=request.request_id, entry='desktop')
         return await reply_main_conversation(prompt, session_id=session_id, card=edit)

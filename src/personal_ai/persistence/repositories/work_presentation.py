@@ -4,7 +4,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from ...domain.calls import CORRECTABLE_READ_ERRORS
-from ...domain.questions import model_question
+from ...domain.questions import QUESTION_BLOCKERS, model_question
 from ..database import StateConflict
 from .session_inputs import SessionInputs
 from . import work_identity
@@ -103,7 +103,7 @@ def question_view(text):
 
 def editable_status(status, reason):
     return (status in ('running', 'completed', 'context_limit') or
-            (status == 'blocked' and reason in ('user_input_required', 'file_delivery_missing')) or
+            (status == 'blocked' and reason in QUESTION_BLOCKERS | {'file_delivery_missing'}) or
             (status == 'failed' and reason in CORRECTABLE_READ_ERRORS))
 
 

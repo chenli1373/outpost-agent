@@ -4,6 +4,9 @@ from dataclasses import dataclass
 import re
 
 
+# 两者都保留原问题和交付约束；主动搁置不会自动弹出。
+QUESTION_BLOCKERS = frozenset({'user_input_required', 'question_deferred'})
+
 QUESTION_GUIDE = (
     '需要用户回答时，一次只问一个关键问题。提问放在回复末尾，先单独一行写“请确认：问题？”；'
     '可给出明确选择时，必须在问题之后紧接着逐行写“1. 短名称｜简短说明”，给2到4项，不列其他项，不再加结语。选项差异写在各项说明中，不在问题前重复列举。'

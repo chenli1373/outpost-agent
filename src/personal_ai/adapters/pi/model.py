@@ -693,7 +693,8 @@ class PiModelAdapter:
                            '仅撰写或修改文字时，不附工具、权限或写回说明。'
                            '如确需操作文件或外部服务，仍须遵守权限并按真实执行回执报告。')
         if self._permission is not None and not self._permission.unattended:
-            prompt = QUESTION_GUIDE + prompt
+            prompt = (QUESTION_GUIDE + '只列能实际推进工作的答案。暂停、稍后、取消由用户单独操作，不作为答案列出。'
+                      '材料不足时先说明缺少什么；只有一种补救办法时直接询问，不凑选项。\n' + prompt)
         if not self._active_tools:
             return prompt
         permission = self._permission

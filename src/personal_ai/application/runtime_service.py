@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import Callable
 from unicodedata import category
 
+from ..domain.questions import QUESTION_BLOCKERS
 from ..domain.work_versions import DRAFT_GUIDE
 from ..adapters.pi.admission import model_lane
 from .execution_slots import ExecutionSlots, requires_exclusive_turn
@@ -3397,7 +3398,7 @@ class RuntimeService:
                     fallback = task['failure_reason_text']
                     task['failure_reason_text'] = failure_detail(
                         db, task_id, task['status'], task['block_reason'], fallback=fallback) or fallback
-            if task['status'] == 'blocked' and task['block_reason'] == 'user_input_required':
+            if task['status'] == 'blocked' and task['block_reason'] in QUESTION_BLOCKERS:
                 if question := self.runtime.pending_work_question(task_id):
                     task['pending_question'] = question
         task['usage'] = runtime_usage(self.runtime, task_id, default_model_limit=self.max_turns)

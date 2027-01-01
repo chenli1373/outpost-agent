@@ -13,6 +13,7 @@ from ..database import StateConflict, Store, comparable_packet
 from ...personalization.retrieval import search_terms
 from ...personalization.privacy import ensure_memory_safe
 from ...artifacts.delivery_validation import content_issue
+from ...domain.questions import QUESTION_BLOCKERS
 from ...domain.delivery import DeliveryCheck, output_slots
 from ...domain.session import ImageAttachment, Message
 from ...domain.calls import CORRECTABLE_READ_ERRORS, TRANSIENT_PROVIDER_ERRORS, is_completed_read_error
@@ -1421,7 +1422,7 @@ class RuntimeStore:
             session_id = session['id']
             if not existing_material_only and scheduled_due is None and not harness_replay:
                 resume_stopped = task['status'] == 'cancelled' or (
-                    task['status'] == 'blocked' and reason in {'user_confirmed_failed', 'file_delivery_missing', 'user_input_required'})
+                    task['status'] == 'blocked' and reason in QUESTION_BLOCKERS | {'user_confirmed_failed', 'file_delivery_missing'})
                 if task['status'] == 'failed' and reason in CORRECTABLE_READ_ERRORS:
                     if self.pending_initial_authorizations(task_id=task_id, db=db):
                         raise StateConflict('有工具授权待确认，请先处理后再继续。')
@@ -1440,7 +1441,7 @@ class RuntimeStore:
                 eligible = eligible or resume_stopped
             slots = output_slots(outputs, input_text or prompt)
             delivery_boundary = None
-            answer = reason == 'user_input_required' and resume_stopped
+            answer = reason in QUESTION_BLOCKERS and resume_stopped
             if answer or (resume_stopped and (reason == 'file_delivery_missing' or reason in CORRECTABLE_READ_ERRORS)):
                 if self.permission_broker(task_id, db=db).effective_state not in {'declared', 'authorized'}:
                     raise StateConflict('原任务授权已失效，请先检查任务权限。')
@@ -5707,6 +5708,24 @@ class RuntimeStore:
                     if event:
                         DesktopOutbox.enqueue(db, 'runtime', dict(task_id=task_id, session_id=session_id,
                             input_id=event[0], status=status, outcome=outcome), datetime.fromisoformat(now).timestamp() + 3600)
+
+    def defer_question(self, task_id, *, validate_target):
+        """等待回答时没有活跃 Worker。只改变阻塞原因，不派发新输入或覆盖原交付要求。"""
+        with self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            validate_target(db)
+            row = db.execute("""SELECT s.id,a.reason FROM runtime_sessions s
+                JOIN runtime_attempts a ON a.id=s.attempt_id
+                WHERE s.task_id=? AND s.role='executor' ORDER BY s.attempt DESC,s.id DESC LIMIT 1""",
+                (task_id,)).fetchone()
+            if not row or row['reason'] not in QUESTION_BLOCKERS:
+                raise StateConflict('当前没有待回答的问题，请刷新后核对。')
+            if row['reason'] == 'question_deferred':
+                return
+            if not self._transition(db, task_id, row['id'], 'blocked', _now(),
+                                    expected='blocked', reason='question_deferred'):
+                raise StateConflict('任务状态已变化，未能暂停。')
+            self._event(db, task_id, row['id'], 'question_deferred', {})
 
     def cancel_blocked(self, task_id):
         """受阻任务已没有运行中的协程，按当前执行轮次原子收口，不推断在途操作结果。"""
