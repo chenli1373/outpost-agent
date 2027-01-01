@@ -796,9 +796,7 @@ function openTaskChoice(message){
 function questionOptions(node,anchor,title,choices,select,contextText){
   node.setAttribute('role','region');node.setAttribute('aria-label',title);
   const heading=element(node,'h3',title);anchor.before(heading);
-  // With choices, the choices already contain the actionable detail. Keep the
-  // sheet focused on the question instead of repeating the model's lead-in.
-  if(contextText&&!choices.length){
+  if(contextText){
     const context=element(node,'div','','question-context message-text');anchor.before(context);
     readReply(context,contextText);
   }
@@ -818,8 +816,11 @@ function questionOptions(node,anchor,title,choices,select,contextText){
 function questionSheet(node,task,input,submit){
   const question=task.question||{text:task.pending_question};
   const choices=question.choices||[];
+  // 普通选择题不重复列举选项；执行受阻时保留 Worker 给出的诊断，不展示工具原始输出。
+  const failed=task.recent_tools?.some(call=>call.status==='failed'||call.status==='invalid');
+  const explanation=(!choices.length||failed)?question.context:null;
   const {options,option,heading,described}=questionOptions(node,input,question.title||question.text,choices,
-    i=>submit(`我选第${i+1}项`),question.context);
+    i=>submit(`我选第${i+1}项`),explanation);
   const custom=option('✎','自己输入',described?'用自己的话补充要求':'',()=>edit(true));
   const row=element(options,'div','','question-answer');
   row.append(input);input.rows=1;input.placeholder='输入你的回答…';input.setAttribute('aria-label','回答问题');
