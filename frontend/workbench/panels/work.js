@@ -740,7 +740,7 @@ function boardActions(entry,row,tuck,observations,details){
   const actions=element(more,'div','','task-actions');
   const add=(name,action)=>button(actions,name,()=>{more.open=false;action();},'quiet-button');
   add('查看详情',details);
-  if(task.can_edit_requirements)add(task.block_reason==='user_input_required'?'回答问题':'补充要求',()=>requirementEditor(task));
+  if(task.can_edit_requirements)add(requirementLabel(task),()=>requirementEditor(task));
   if(['failed','interrupted'].includes(task.status)&&task.source_session_id===current.id){
     add('重新执行',async()=>{
       const epoch=workStore.epoch;
@@ -1044,7 +1044,7 @@ function workDetail(task,tab='overview',previous=null,saved=null,back=null) {
   if(previous){host.replaceChildren();host.previousElementSibling.textContent=task.title;}
   Object.assign(host.dataset,{detail:task.id,revision:task.revision});
   const hasInitialAuthorization=task.initial_authorization&&task.status==='blocked';
-  const needsInput=task.status==='blocked'&&(task.block_reason||task.attempts?.at(-1)?.reason)==='user_input_required';
+  const needsInput=workQuestion(task);
   const activity=workActivity(task),live=['进行中','排队中'].includes(activity.group);
   const completed=task.status==='completed'&&!hasInitialAuthorization;
   const meta=element(host,'div','','work-meta task-summary');
