@@ -6,6 +6,7 @@ from pathlib import Path
 import re
 from zipfile import BadZipFile, ZipFile
 
+from ..artifacts.delivery_validation import OFFICE_PACKAGES, content_issue
 from ..artifacts.script_inputs import capture_script_inputs
 from ..artifacts.script_outputs import capture_script_outputs
 from ..policy.permissions import protected_project_path
@@ -13,7 +14,7 @@ from ..skills.package import read_package, SkillPackage
 from .contracts import ToolCall
 from .docker_sandbox import SandboxError
 
-EXTENSIONS = {'.pdf', '.docx', '.xlsx', '.txt', '.md', '.csv', '.tsv', '.png', '.jpg', '.jpeg'}
+EXTENSIONS = {'.pdf', *OFFICE_PACKAGES, '.txt', '.md', '.csv', '.tsv', '.png', '.jpg', '.jpeg'}
 
 
 def material_paths(policy, permission):
@@ -74,14 +75,16 @@ def freeze_delivery(source, target):
     with ZipFile(BytesIO(raw)) as bundle:
         for item in manifest:
             name = item['path']
-            if not re.fullmatch(r'[\w .()-]{1,180}\.(pdf|docx|xlsx)', name):
-                raise SandboxError('交付区只允许单层 PDF、DOCX、XLSX 文件')
+            if (not re.fullmatch(r'[\w ()-][\w .()-]{0,179}\.\w+', name)
+                    or Path(name).suffix not in EXTENSIONS):
+                raise SandboxError('交付区只允许单层办公文档或材料文件')
             data = bundle.read(name)
             if name.endswith('.pdf'):
                 if not data.startswith(b'%PDF-') or b'%%EOF' not in data[-1024:]:
                     raise SandboxError('PDF 文件不完整')
-            else:
-                required = 'word/document.xml' if name.endswith('.docx') else 'xl/workbook.xml'
+            elif content_issue(name, data):
+                raise SandboxError('办公文件内容或格式不正确')
+            elif required := OFFICE_PACKAGES.get(Path(name).suffix):
                 try:
                     with ZipFile(BytesIO(data)) as archive:
                         names = archive.namelist()

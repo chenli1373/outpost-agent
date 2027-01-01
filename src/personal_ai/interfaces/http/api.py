@@ -2376,7 +2376,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
                 async def resolve_model_skill(task, version):
                     def resolve():
-                        item = skill_library.model_document(task['project_digest'], version)
+                        catalog = runtime_store.skill_catalog(task['id'])
+                        frozen = next((entry for entry in catalog.values() if entry['version'] == version), None)
+                        if frozen is None:
+                            raise StateConflict('当前任务没有绑定该 Skill 版本。')
+                        item = skill_library.model_document(task['project_digest'], version,
+                                                            require_bound=frozen.get('project_bound', True))
                         check_runtime_dependencies(item, task_id=task['id'], selected_model=task['model_selection'])
                         permission = runtime_store.permission_broker(task['id'])
                         if permission.effective_state not in {'declared', 'authorized'}:
@@ -3696,7 +3701,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             products = skill_library.product_versions()
             choices.extend(item | {'scope': 'installed'} for item in products)
             reserved = {*sources, *(entry['alias'] for entry in products)}
-            choices.extend({'alias': ('installed:' + item['alias']) if item['alias'] in reserved else item['alias'],
+            choices.extend({'alias': ('installed:' + item.get('qualified_alias', item['alias']))
+                            if item.get('qualified_alias', item['alias']) in reserved
+                            else item.get('qualified_alias', item['alias']),
+                            'source_alias': item['alias'],
+                            'qualified_alias': item.get('qualified_alias', item['alias']),
                             'version': item['version'], 'scope': 'installed'}
                            for item in await asyncio.to_thread(skill_library.callable_versions, project_key))
             discovered = await asyncio.to_thread(skill_library.discover_local_sources)
@@ -4287,7 +4296,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             from ...policy.smart import desktop_profile, smart_profile
             try:
                 if desktop_mode:
-                    return desktop_profile(sandbox, desktop_mode)
+                    return desktop_profile(sandbox, desktop_mode, skill_library)
                 return smart_profile(sandbox, skill_library)
             except (ValueError, OSError) as error:
                 raise HTTPException(422, '请核对沙箱镜像与办公包。') from error
@@ -4341,7 +4350,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             return runtime_service.project_rule_preview(project_work().resolve(project_path))
 
         async def start_direct_work(prompt, route, *, receipt, entry, request_id, original_tasks, artifact_boundary, aliases,
-                                    wechat_generation=None, choice=None, selected=None, edit=None, skill_version=None, session_permission=None):
+                                    wechat_generation=None, choice=None, selected=None, edit=None, skill_version=None,
+                                    session_permission=None, references=()):
             """新建按工作区定位资源；续办必须先定位已有 Task。"""
             if not managed_runtime or runtime_service is None or launch_directory is None:
                 raise StateConflict('当前服务暂时无法启动工作会话。')
@@ -4376,11 +4386,15 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             or (wechat_generation is not None and not clawbot.connector.is_shared(selected['id']))):
                         raise StateConflict('原任务已变化或不再可见，请重新核对任务编号。')
                     if current['dispatch_revision'] > selected['dispatch_revision']:
+                        # 这是并发版本冲突，不是来源歧义。保留安全边界，但不要
+                        # 把只有一个任务的冲突伪装成选择卡；用户只需要重新发送
+                        # 本轮要求，系统会基于最新快照继续。真正无法定位时仍由
+                        # choice_candidates 返回多个候选并要求用户选择。
                         number = selected['id']
-                        return {'started': False, 'choices': [current], 'message': (
+                        return {'started': False, 'status': 'waiting', 'message': (
                             f'任务 #{number} 的要求已从第 {selected["dispatch_revision"]} 版更新到第 '
-                            f'{current["dispatch_revision"]} 版。本次修改已保留为草稿，未执行。'
-                            f'核对后如要追加，请回复「回执 #{receipt} 选择任务 #{number}」。')}
+                            f'{current["dispatch_revision"]} 版。本次修改已保留为草稿，未覆盖最新要求。'
+                            '请重新发送一次，系统会按最新版本继续。')}
                     # 判断期间同一输入正常完工，不是另一条修改；仍用新快照做事务校验。
                     if (selected['status'] != 'running' or current['status'] != 'completed'
                             or selected['input_event_id'] is None or route.get('fresh_context')
@@ -4390,20 +4404,25 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     selected = current
                 if selected is None:
                     options = project.choice_candidates(route['fragment'], target, candidates)
+                    # 只有确实存在多个可行来源时才让用户选择。
+                    # 单一候选已经消除了来源歧义，继续弹选择卡只会把
+                    # 内部任务编号和一次不必要的交互暴露给用户。
+                    if len(options) == 1:
+                        selected = options[0]
                     if not options and workspace:
                         raise StateConflict('指定目录与来源任务不匹配，请核对目录和任务编号。未执行。')
                     if not options:
                         raise StateConflict('没有可核对的来源，请检查原任务编号和名称。未执行。')
-                    states = {'running': '处理中', 'completed': '已完成', 'blocked': '受阻', 'paused': '已暂停',
-                              'failed': '失败', 'cancelled': '已取消', 'interrupted': '已中断'}
-                    lines = [f"{(row.get('display_title') or row['title']).splitlines()[0][:60]} · {Path(row['directory']).name} · "
-                             f"{states.get(row['status'], '待核对')} · {datetime.fromisoformat(row['updated_at']).astimezone():%m-%d %H:%M} "
-                             f"（#{row['id']}）" for row in options]
-                    instruction = (f'请回复「回执 #{receipt} 选择任务 #{options[0]["id"]}」，把任务编号换成所选项。'
-                                   if batch_item else f'如果是这项，请回复「选 #{options[0]["id"]}」。' if len(options) == 1
-                                   else '请回复「选 #编号」，填入你要选的任务编号。')
-                    return {'started': False, 'choices': options, 'message': '\n'.join([
-                        '尚未执行，请选择一项来源任务。', *lines, instruction])}
+                    if len(options) > 1:
+                        states = {'running': '处理中', 'completed': '已完成', 'blocked': '受阻', 'paused': '已暂停',
+                                  'failed': '失败', 'cancelled': '已取消', 'interrupted': '已中断'}
+                        lines = [f"{(row.get('display_title') or row['title']).splitlines()[0][:60]} · {Path(row['directory']).name} · "
+                                 f"{states.get(row['status'], '待核对')} · {datetime.fromisoformat(row['updated_at']).astimezone():%m-%d %H:%M} "
+                                 f"（#{row['id']}）" for row in options]
+                        instruction = (f'请回复「回执 #{receipt} 选择任务 #{options[0]["id"]}」，把任务编号换成所选项。'
+                                       if batch_item else '请回复「选 #编号」，填入你要选的任务编号。')
+                        return {'started': False, 'choices': options, 'message': '\n'.join([
+                            '尚未执行，请选择一项来源任务。', *lines, instruction])}
                 root = project.resolve(selected['directory'])
                 if str(root) != selected['directory']:
                     raise StateConflict('工作目录已变化，请重新确认。')
@@ -4494,6 +4513,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 # 上轮结束到调度器认领队首之间，任务暂为 completed，仍须按接收顺序处理。
                 if selected['status'] == 'running' or (selected['status'] == 'completed'
                         and runtime_service.runtime.inputs.has_pending(task_id)):
+                    if references:
+                        raise StateConflict('任务正在处理，无法向当前队列添加新附件。请等执行结束再补充，或作为新任务发送。')
                     if route.get('fresh_context'):
                         if selected['status'] != 'running':
                             raise StateConflict('已有补充要求排队，请先核对排队内容再更改材料范围。')
@@ -4530,7 +4551,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     return {'started': False, 'message': f'任务 #{task_id} 当前不能直接续办。{reason}'}
                 require_task_model(task_id)
                 handle = await runtime_service.followup(
-                    task_id, prompt, batch_item=batch_item, existing_material_only=text_only,
+                    task_id, prompt, references=references, desktop_files=entry == 'desktop' and wechat_generation is None,
+                    batch_item=batch_item, existing_material_only=text_only,
                     desktop_review=None if text_only else desktop_review,
                     directory_trust=None if text_only else trust, project_rules_choice=None if text_only else 'keep',
                     smart_project=managed_runtime and trust == 'saved' and not text_only and wechat_generation is None,
@@ -4565,7 +4587,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 request_id=request_id, prompt=prompt, goal=prompt, session_name=name, mode='interactive', project_path=directory,
                 skill_scope='installed' if skill_version else None, skill_version=skill_version,
                 project_key=directory, project_rules_choice=revision(root, project_work_prompt(root)),
-                directory_trust=trust, notify_completion=True)
+                directory_trust=trust, notify_completion=True, references=list(references))
             result = await submit_runtime_task(request, select_inbox(), bind_input=bind_input, work_source=source,
                                                batch_item=batch_item, pinned=pinned, entry=entry, desktop_review=desktop_review,
                                                context_quotes=route.get('context_quotes'), requires_file=bool(route.get('requires_file')),
@@ -4622,6 +4644,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 proactive.user_activity()
             scope, version = request.skill_scope, request.skill_version
             skill_catalog = {}
+            skill_route = None
             selection = None
             if request.previous_task_id is not None:
                 previous = runtime_service.runtime.task(request.previous_task_id)
@@ -4695,6 +4718,33 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     configured = runtime_service.runtime.proposed_workflow(sha256(request.project_key.encode()).hexdigest())
                     if configured in sources:
                         scope = configured
+            # 自动召回和显式引用共用同一已安装 Skill 执行链路；区别只在
+            # route.explicit。自动召回不改变用户权限，只为本次任务冻结可用
+            # 的 Skill 版本，确保 Skill 指令、资源和受控脚本真正进入 Worker。
+            if (managed_runtime and request.mode == 'interactive' and not request.skill_trial
+                    and runtime_service.policy_factory is not None and not request.use_default_workflow
+                    and (not selection or selection.get('supports_tools') is not False)):
+                from ...skills.router import route_skill
+                if scope is None and version is None and not request.project_key:
+                    skill_catalog = await asyncio.to_thread(skill_library.model_catalog, None)
+                if scope == 'installed' and bind_input and entry == 'desktop' and request.skill_version:
+                    candidates = await asyncio.to_thread(skill_library.model_catalog, request.project_key)
+                    chosen = {k: v for k, v in candidates.items() if v['version'] == version and 'paths' not in v}
+                    if chosen:
+                        skill_catalog = chosen
+                if skill_catalog:
+                    query = request.prompt
+                    route = route_skill(skill_catalog, query, request.references, outputs=outputs, selected_version=request.skill_version)
+                    if route:
+                        skill_catalog[route.alias]['recommendation'] = route.reason
+                        for reader in route.inputs:
+                            skill_catalog[reader]['recommendation'] = (
+                                f'仅负责解析输入材料，交付格式和生成规则由 {route.alias} 负责')
+                        skill_route = dict(inputs=route.inputs, alias=route.alias, version=route.version, reason=route.reason,
+                                           explicit=route.explicit, role=route.role, candidates=route.candidates,
+                                           repository=skill_catalog[route.alias].get('repository'))
+                        if scope is None and version is None:
+                            scope, version = 'installed', route.version
             submit_kwargs = {'goal': request.goal, 'mode': request.mode, 'skill_version': version}
             if request.project_path is not None:
                 submit_kwargs.update(project_path=request.project_path, project_rules_choice=request.project_rules_choice)
@@ -4712,6 +4762,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 if request.mode != 'interactive':
                     raise StateConflict('会话名称需要交互任务')
                 submit_kwargs['session_name'] = request.session_name
+            if skill_route:
+                submit_kwargs['skill_route'] = skill_route
             if skill_catalog:
                 if model_catalog is None and selection is not None:
                     native = native_selection(include_skill_window=True)
@@ -4766,6 +4818,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 submit_kwargs['model_selection'] = selection
             if request.references:
                 submit_kwargs['references'] = request.references
+                if entry == 'desktop' and bind_input:
+                    submit_kwargs['desktop_files'] = True
             if request.images:
                 submit_kwargs['images'] = [ImageAttachment(item.path, item.mime_type) for item in request.images]
             if request.skill_no_arguments:
@@ -4775,7 +4829,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 document = skill_library.trial_document(version)
                 submit_kwargs['skill_trial'] = {'version': version, 'digest': document['digest'],
                                                'criteria': request.skill_trial_criteria}
-            if managed_runtime and request.skill_scope == 'installed' and not request.skill_trial:
+            if managed_runtime and scope == 'installed' and not request.skill_trial and entry == 'desktop':
                 submit_kwargs['smart_office'] = True
             if request.handoff_link:
                 if not managed_runtime or runtime_service.runtime.store.path != proactive.store.path:
@@ -7083,8 +7137,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
         return f'计划 #{number} {label}。'
 
     async def _reply_main_conversation(request: MainConversationPrompt, *, bound_owner, proactive_session_id=None, wechat_generation=None, session_id=None, request_id=None, conversation_hints=None, card=None):
-        if request.references or request.reference_configuration is not None:
-            raise HTTPException(422, '主会话暂不支持这种外部材料引用，请先通过文件附件或正式材料入口提供')
+        if request.reference_configuration is not None:
+            raise HTTPException(422, '主会话暂不支持这种材料版本核对，请先通过正式材料入口提供')
 
         def reply_history(owner):
             limit = request.history_limit
@@ -7146,25 +7200,41 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 wake.set()
                 return dict(message_id=receipt['reply_message_id'], **reply_history(bound_owner),
                             conversation_space='main', session_kind='main_conversation')
-            if request.skill_version or (card and 'base' in card):
-                # Explicit user actions share the same Main admission, receipt and worker dispatch.
-                edit = selected = None
-                if request.skill_version:
-                    if (not managed_runtime or not bound_owner or is_proactive or wechat_generation is not None
-                            or request.entry != 'desktop' or card or request.draft_base or request.images
-                            or not re.fullmatch(r'\$\S+\s+\S.*', request.prompt, re.S)):
-                        raise StateConflict('请在总会话选择一个 Skill 并填写任务说明，不要附加图片。')
-                    proposal = dict(action='current', fragment=request.prompt)
-                else:
-                    edit = card
-                    task_id = edit['task_id']
-                    selected = next((r for r in original_tasks if r['id'] == task_id), None)
-                    if selected is None:
-                        raise StateConflict('请在原总会话核对任务。')
-                    with store.session() as db:
-                        validate_edit(db, bound_owner, task_id, edit['base'])
-                    proposal = dict(action='resume', fragment=request.prompt, edit_mode=edit['mode'],
-                                    replace_current=edit['mode'] == 'replace')
+            # 手输与点选共用相同的版本核对。仅首词完整引用是控制语法，正文中的 $ 不改写。
+            typed = re.fullmatch(r'\$([a-z][a-z0-9_-]*(?:::[a-z0-9_-]+)?)\s+(.+)', request.prompt, re.S)
+            if request.skill_version or (typed and request.entry == 'desktop' and not is_proactive
+                                         and not card and not request.draft_base and wechat_generation is None):
+                if (not managed_runtime or not bound_owner or is_proactive or wechat_generation is not None
+                        or request.entry != 'desktop' or card or request.draft_base or request.images
+                        or not re.fullmatch(r'\$\S+\s+\S.*', request.prompt, re.S)):
+                    raise StateConflict('请在总会话选择一个 Skill 并填写任务说明，不要附加图片。')
+                # 只锁定用户选择的版本，交付约束仍须由 Main 从完整原文提取。
+                selected_name = request.prompt.split(maxsplit=1)[0][1:]
+                choices = await list_runtime_skills(project_key=str(launch_directory), task_id=None)
+                from ...skills.router import explicit_aliases
+                available = {row['alias']: row['version'] for row in choices if row.get('scope') == 'installed'}
+                matches = explicit_aliases(available, selected_name)
+                if len(matches) != 1 or request.skill_version and available[matches[0]] != request.skill_version:
+                    text = ('同名 Skill 有多个，请指定：' + '、'.join('$' + name for name in matches)
+                            if len(matches) > 1 else '所选 Skill 已变更或在当前目录不可用，请重新选择。')
+                    reply = proactive.record_control_history(request.prompt, text, session_id=bound_owner)
+                    return dict(message_id=reply['reply_message_id'], conversation_space='main',
+                                session_kind='main_conversation', work_task=dict(started=False, status='rejected',
+                                message=text), **reply_history(bound_owner))
+                selected_name = matches[0]
+                if not request.skill_version:
+                    request = request.model_copy(update={'skill_version': available[selected_name],
+                                                        'prompt': f'${selected_name} {typed[2]}'})
+            if card and 'base' in card:
+                edit = card
+                task_id = edit['task_id']
+                selected = next((r for r in original_tasks if r['id'] == task_id), None)
+                if selected is None:
+                    raise StateConflict('请在原总会话核对任务。')
+                with store.session() as db:
+                    validate_edit(db, bound_owner, task_id, edit['base'])
+                proposal = dict(action='resume', fragment=request.prompt, edit_mode=edit['mode'],
+                                replace_current=edit['mode'] == 'replace')
                 reply = proactive.record_control_history(request.prompt, '已接收，正在核对要求。', session_id=bound_owner,
                     dispatch=dict(request_id=request_id, proposal=proposal))
                 receipt = reply['reply_message_id']
@@ -7172,9 +7242,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 try:
                     result = await start_direct_work(request.prompt, proposal, receipt=receipt, entry=request.entry,
                         request_id=operation, original_tasks=[selected] if selected else [], selected=selected, edit=edit,
-                        skill_version=request.skill_version,
                         session_permission=proactive.session_permission_mode(bound_owner),
-                        artifact_boundary=artifact_boundary, aliases=snapshot[2])
+                        artifact_boundary=artifact_boundary, aliases=snapshot[2], references=request.references)
                 except (StateConflict, HTTPException) as error:
                     result = dict(started=False, message=str(error.detail if isinstance(error, HTTPException) else error))
                 if result.get('started') is False:
@@ -7182,7 +7251,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     proactive.resolve_dispatch(receipt, 'rejected', result['message'])
                 item = dict(result, receipt=receipt, operation_id=operation, origin=reply['user_message_id'], position=1)
                 return dict(message_id=receipt, conversation_space='main', session_kind='main_conversation',
-                            work_task=item, work_operations=[item], **(reply_history(bound_owner) if request.skill_version else {}))
+                            work_task=item, work_operations=[item])
             calendar_chat = (managed_runtime and not is_proactive and not request.images and not request.draft_base
                              and (wechat_generation is not None or request.entry == 'desktop'))
             choice_channel = f'wechat:{wechat_generation}' if wechat_generation is not None else request.entry
@@ -7197,7 +7266,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                     result = await start_direct_work(ProjectWork.operation_input(proposal), proposal,
                         receipt=receipt, entry='wechat' if wechat_generation is not None else request.entry,
                         request_id=operation, original_tasks=[selected], artifact_boundary=boundary, aliases=snapshot[2],
-                        wechat_generation=wechat_generation, choice=pending, selected=selected)
+                        session_permission=proactive.session_permission_mode(bound_owner),
+                        wechat_generation=wechat_generation, choice=pending, selected=selected, references=request.references)
                     acknowledgement = ('已选定来源，已单独创建新任务。' if result.get('source') else '已选择，要求已交给原任务。')
                     text = result.get('message') or (acknowledgement if card else
                         f'回执 #{receipt} 已绑定任务 #{result["task_id"]}。')
@@ -7272,7 +7342,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 except DraftMemoryRestricted as error:
                     raise HTTPException(409, str(error), headers={'X-Outpost-Error': 'draft-memory-restricted'}) from error
             content = request.prompt
-            origin = proactive.user_activity(
+            if request.references and (is_proactive or wechat_generation is not None or request.entry != 'desktop'):
+                raise StateConflict('请在电脑总会话中引用文档。')
+            reference_names = [Path(path).name for path in request.references]
+            origin = proactive.user_activity(reference_names=reference_names,
                 content=content, proactive_session=is_proactive, image_count=len(request.images),
                 create_proactive_session=wechat_generation is not None and is_proactive,
                 session_id=proactive_session_id if is_proactive else session_id,
@@ -7286,6 +7359,12 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             routing_enabled = not is_proactive and request.draft_base is None
             delegation_routes = [] if routing_enabled else None
             hints = {'channel': 'wechat' if wechat_generation is not None else request.entry}
+            if request.skill_version:
+                hints['selected_skill'] = selected_name
+            if request.references:
+                # 主会话仍由同一个 Agent Loop 判断意图；附件只作为受控材料传给
+                # 后续 Worker，不在主会话直接读取，也不把路径当作模型指令。
+                hints['attached_materials'] = reference_names
             if request.client_controls and not is_proactive and not request.images:
                 hints.update(client_controls=True, shown_materials=request.shown_materials)
             if conversation_hints:
@@ -7307,7 +7386,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         if recent:
                             hints['recent_work'] = {'标题': (recent.get('display_title') or recent['title'])[:120],
                                                     '状态': recent['status']}
-                    if not hints['named_work'] and ProjectWork.has_related_work(content, original_tasks):
+                    if not request.references and not hints['named_work'] and ProjectWork.has_related_work(content, original_tasks):
                         hints['related_work'] = True
                 def preview_work(route, fragment=request.prompt):
                     if len(fragment) > 4000:
@@ -7382,10 +7461,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                             else:
                                 result = await start_direct_work(
                                     fragment, proposal, receipt=receipt, request_id=item['operation_id'],
+                                    skill_version=request.skill_version,
                                     original_tasks=original_tasks, artifact_boundary=artifact_boundary, aliases=snapshot[2],
                                     entry='wechat' if wechat_generation is not None else request.entry,
                                     session_permission=proactive.session_permission_mode(bound_owner),
-                                    wechat_generation=wechat_generation)
+                                    wechat_generation=wechat_generation, references=request.references)
                         except (StateConflict, HTTPException) as error:
                             result = dict(started=False, status='rejected',
                                           message=str(error.detail if isinstance(error, HTTPException) else error))
@@ -7481,6 +7561,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             request_id=request_id, entry=entry, target=target, text=request.prompt,
             attachments=tuple(item.model_dump() for item in getattr(request, 'images', ())),
             previous_context={**({'task_card': card} if card else {}),
+                              **({'references': request.references} if request.references else {}),
                               **({'skill_version': request.skill_version} if request.skill_version else {}),
                               'answer_to': request.answer_to, 'draft_base': request.draft_base,
                               'binding': wechat_generation,
@@ -9419,6 +9500,11 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.get('/skill-library')
     async def list_installed_skills(include_removed: bool = False):
         return {'items': await asyncio.to_thread(skill_library.list, include_removed=include_removed)}
+
+    @app.post('/skill-repositories/{action}')
+    async def change_skill_repository(action: Literal['uninstall', 'restore'], repository: str, versions: list[str]):
+        return {'items': await asyncio.to_thread(skill_library.change_repository, repository, versions,
+                                                 restore=action == 'restore')}
 
     @app.post('/skill-library/{version}/restore')
     async def restore_installed_skill(version: str):

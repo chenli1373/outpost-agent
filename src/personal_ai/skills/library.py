@@ -11,11 +11,13 @@ from tempfile import TemporaryDirectory
 from contextlib import ExitStack, contextmanager
 from uuid import uuid4
 
+from ..artifacts.delivery_validation import OFFICE_PACKAGES
 from ..adapters.git_worktrees import git_worktrees, is_git_marker
 from ..persistence.database import StateConflict
 from . import identity as identities
 from .github import github_skill
 from .install_directory import InstallDirectory
+from .names import qualified_alias, repository_namespace
 from .loader import SkillFormatError, parse
 from .package import MAX_FILE_BYTES, PackageFile, SkillPackage, read_package
 from .path_scope import skill_path_patterns
@@ -61,6 +63,24 @@ def _invocation_metadata(metadata, markdown=''):
         parts.append(trigger.strip())
     description = ' '.join(part for part in parts if part)[:1536]
     item = {'description': description} if description else {}
+    # Keep the catalog lightweight: structured routing hints are copied, but
+    # the Skill body and resources remain lazy. Old Skills simply omit these
+    # fields and continue to use their description as a fallback signal.
+    for field in ('file_extensions', 'intent_verbs', 'output_formats'):
+        value = metadata.get(field)
+        if isinstance(value, str):
+            value = [part.strip() for part in value.split(',') if part.strip()]
+        if isinstance(value, (list, tuple)):
+            values = [str(part).strip().lower().lstrip('.') for part in value
+                      if isinstance(part, (str, int)) and str(part).strip()]
+            if values:
+                item[field] = values[:64]
+    auto_use = metadata.get('auto_use')
+    if isinstance(auto_use, bool):
+        item['auto_use'] = auto_use
+    priority = metadata.get('priority')
+    if isinstance(priority, int) and not isinstance(priority, bool):
+        item['priority'] = max(-100, min(100, priority))
     hint = metadata.get('argument-hint')
     if isinstance(hint, str) and hint.strip():
         item['argument-hint'] = hint.strip()
@@ -105,6 +125,8 @@ class SkillLibrary:
     def __init__(self, store, install_root=None):
         self.store = store
         self.install_directory = InstallDirectory(install_root) if install_root is not None else None
+        if self.install_directory is not None:
+            self.install_directory.migrate_repository_layout()
         initialize_version_tables(store)
         with store.session() as db:
             db.executescript(f'''
@@ -188,11 +210,53 @@ class SkillLibrary:
             _migrate_rule_versions(db)
             if 'office_kind' not in columns:
                 db.execute('ALTER TABLE skill_installations ADD COLUMN office_kind TEXT')
+            if 'office_contract_revision' not in columns:
+                db.execute('ALTER TABLE skill_installations ADD COLUMN office_contract_revision INTEGER NOT NULL DEFAULT 1')
+            db.execute('UPDATE skill_installations SET office_contract_revision=2,office_kind=NULL WHERE office_contract_revision<2')
             db.execute('''INSERT OR IGNORE INTO skill_install_sources(version,source,acquired_at)
                           SELECT version,source,created_at FROM skill_installations''')
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='skill_package_files'").fetchone():
                 self._migrate_installed_files(db)
         self._migrate_personal_pairs()
+        self._migrate_local_external_layout()
+
+    def _migrate_local_external_layout(self):
+        """Move legacy local external installs into the shared managed layout.
+
+        A local directory does not prove a GitHub owner/repository.  The
+        migration therefore uses the explicit ``external-local`` namespace
+        instead of inventing a repository identity.  Repository-backed
+        installs continue to use their owner-repository namespace.
+        """
+        shared = self.install_directory
+        if shared is None:
+            return
+        with shared.locked():
+            with self.store.session() as db:
+                rows = db.execute(f'''SELECT i.version,i.digest,l.alias,i.source
+                    FROM skill_installations i JOIN skill_library l ON l.id=i.skill_id
+                    WHERE l.category='external' AND l.removed_at IS NULL
+                      AND json_extract(i.source,'$.kind')='local'
+                      AND json_extract(i.source,'$.install_path') IS NULL
+                      AND i.rowid=({_DEFAULT_INSTALLATION_ROW})''').fetchall()
+            for row in rows:
+                try:
+                    package = self._disk_package(row['digest'])
+                    source = json.loads(row['source'])
+                    source['storage_namespace'] = 'external-local'
+
+                    def register(_package, meta, version=row['version']):
+                        persisted = source | {'install_path': meta['install_path'],
+                                              'content_sha256': meta['content_sha256']}
+                        with self.store.session() as db:
+                            db.execute('BEGIN IMMEDIATE')
+                            db.execute('UPDATE skill_installations SET source=? WHERE version=?',
+                                       (json.dumps(persisted, ensure_ascii=False), version))
+                        return persisted
+
+                    shared.publish_local(source, package, alias=row['alias'], register=register)
+                except (OSError, StateConflict, SkillFormatError, ValueError) as error:
+                    raise StateConflict(f'无法迁移本地外部 Skill {row["alias"]}：{error}') from error
 
     def _migrate_personal_pairs(self):
         # 只处理升级前缺少规则的版本。以后发现快照缺失，拒绝使用而非重建。
@@ -235,11 +299,17 @@ class SkillLibrary:
     def _shared_locator(source):
         if source['kind'] == 'github':
             return ':'.join((source['repository'], source['path'], source['name']))
+        if source['kind'] == 'local':
+            return source.get('path') or source.get('install_path')
         return source['install_path']
 
     def _register_shared(self, package, source, alias=None):
         locator = self._shared_locator(source)
-        name = source['name']
+        name = source.get('name')
+        if not isinstance(name, str) or not _SKILL_ALIAS.fullmatch(name):
+            name = Path(source.get('path', '')).name or Path(source.get('install_path', '')).name
+        if not isinstance(name, str) or not _SKILL_ALIAS.fullmatch(name):
+            raise StateConflict('Skill 来源缺少有效名称')
         with self.store.session() as db:
             matches = db.execute('SELECT alias,source_kind,source_locator FROM skill_library').fetchall()
         identity = next((row for row in matches if (row['source_kind'], row['source_locator'])
@@ -289,11 +359,12 @@ class SkillLibrary:
         if self.install_directory is None or not items:
             return items
         with self.store.session() as db:
-            rows = {row['version']: (row['source_kind'], row['source_locator']) for row in db.execute(
-                'SELECT i.version,l.source_kind,l.source_locator FROM skill_installations i JOIN skill_library l ON l.id=i.skill_id '
+            rows = {row['version']: (row['managed_kind'], row['source_locator']) for row in db.execute(
+                "SELECT i.version,CASE WHEN l.source_kind='local' AND json_extract(i.source,'$.install_path') IS NULL "
+                'THEN NULL ELSE l.source_kind END AS managed_kind,l.source_locator FROM skill_installations i JOIN skill_library l ON l.id=i.skill_id '
                 'WHERE i.version IN (SELECT value FROM json_each(?))', (json.dumps([item['version'] for item in items]),))}
         return [item for item in items if (key := rows.get(item['version'])) is None
-                or key[0] not in {'filesystem', 'github'}
+                or key[0] not in {'filesystem', 'github', 'local'}
                 or key in current and (pinned or current[key] == item['version'])]
 
     def seed_product_builtins(self):
@@ -344,7 +415,47 @@ class SkillLibrary:
             if shared or directory:
                 stack.enter_context((shared or directory).locked())
             operation = self._restore if restore else self._uninstall
-            return operation(version, directory, stack)
+            with self.store.session() as db:
+                db.execute('BEGIN IMMEDIATE')
+                return operation(db, version, directory, stack)
+
+    def change_repository(self, repository, versions, *, restore):
+        """按已核对的完整版本集合操作，目录锁覆盖数据库提交和文件回滚。"""
+        from .github import repository_name
+        repository = repository_name(repository)
+        directory = self.install_directory
+        if not directory or not versions:
+            raise StateConflict('请选择已安装仓库及其版本。')
+        with directory.locked(), ExitStack() as stack, self.store.session() as db:
+            db.execute('BEGIN IMMEDIATE')
+            current = [r[0] for r in db.execute(f"""SELECT i.version FROM skill_library l
+                JOIN skill_installations i ON i.rowid=({_DEFAULT_INSTALLATION_ROW})
+                WHERE l.category='external' AND (l.removed_at IS NOT NULL)=?
+                  AND json_extract(i.source,'$.repository')=? AND json_extract(i.source,'$.install_path') IS NOT NULL
+                ORDER BY l.alias""", (restore, repository))]
+            if sorted(current) != sorted(versions):
+                raise StateConflict('仓库安装清单已变化，请刷新并核对全部目标版本。')
+            operation = self._restore if restore else self._uninstall
+            return [operation(db, version, directory, stack) for version in current]
+
+    @contextmanager
+    def _installation_move(self, db, item, directory, *, restore):
+        alias = item['alias']
+        previous = next((row['version'] for row in self._default_versions(db) if row['alias'] == alias), None)
+        try:
+            if directory:
+                directory.archive(item['source'], restore=restore)
+            try:
+                yield
+            except BaseException:
+                if directory:
+                    directory.archive(item['source'], restore=not restore)
+                raise
+        except BaseException:
+            # 数据库已回滚，按操作前的版本恢复运行时命名链接。
+            with self.store.session() as connection:
+                self._sync_named_path(connection, alias, previous)
+            raise
 
     def _move_pair(self, db, stack, item, *, restore):
         shared = self.install_directory
@@ -357,63 +468,61 @@ class SkillLibrary:
             stack.enter_context(shared.move_personal(Path(row['source_locator']).name, item['skill_id'],
                 row['digest'], row['rules_digest'], restore=restore))
 
-    def _uninstall(self, version, directory, stack):
-        with self.store.session() as db:
-            db.execute('BEGIN IMMEDIATE')
-            item = self._detail(db, version)
-            if item['source']['kind'] == 'rsi_candidate' and item['publication'] is None:
-                raise StateConflict('RSI 试用候选须通过修订评测与发布流程，不能使用普通安装管理确认或修改')
-            if item['category'] == 'builtin':
-                raise StateConflict('产品内置 Skill 不可由普通管理入口卸载')
-            if db.execute('SELECT 1 FROM installed_skill_bindings WHERE skill_id=?', (item['skill_id'],)).fetchone():
-                raise StateConflict('Skill 仍有项目绑定，请明确停用相应项目后再卸载')
-            if item['removed_at'] is None:
-                self._move_pair(db, stack, item, restore=False)
-            if directory and item['removed_at'] is None:
-                directory.archive(item['source'])
-            changed = db.execute('UPDATE skill_library SET removed_at=CURRENT_TIMESTAMP WHERE id=? AND removed_at IS NULL',
-                                 (item['skill_id'],)).rowcount
-            db.execute('''UPDATE installed_skill_revision_policies SET enabled=0,revision=revision+1
-                WHERE skill_id=? AND enabled=1''', (item['skill_id'],))
-            self._sync_named_path(db, item['alias'], None)
-            return {'skill_id': item['skill_id'], 'removed': True, 'changed': bool(changed)}
+    def _uninstall(self, db, version, directory, stack):
+        item = self._detail(db, version)
+        if item['source']['kind'] == 'rsi_candidate' and item['publication'] is None:
+            raise StateConflict('RSI 试用候选须通过修订评测与发布流程，不能使用普通安装管理确认或修改')
+        if item['category'] == 'builtin':
+            raise StateConflict('产品内置 Skill 不可由普通管理入口卸载')
+        if db.execute('SELECT 1 FROM installed_skill_bindings WHERE skill_id=?', (item['skill_id'],)).fetchone():
+            raise StateConflict('Skill 仍有项目绑定，请明确停用相应项目后再卸载')
+        if item['removed_at'] is None:
+            self._move_pair(db, stack, item, restore=False)
+            stack.enter_context(self._installation_move(db, item, directory, restore=False))
+        changed = db.execute('UPDATE skill_library SET removed_at=CURRENT_TIMESTAMP WHERE id=? AND removed_at IS NULL',
+                             (item['skill_id'],)).rowcount
+        db.execute('''UPDATE installed_skill_revision_policies SET enabled=0,revision=revision+1
+            WHERE skill_id=? AND enabled=1''', (item['skill_id'],))
+        self._sync_named_path(db, item['alias'], None)
+        return {'skill_id': item['skill_id'], 'removed': True, 'changed': bool(changed)}
 
-    def _restore(self, version, directory, stack):
+    def _restore(self, db, version, directory, stack):
         """恢复卸载的身份及原验收状态，不恢复任何项目绑定。"""
-        with self.store.session() as db:
-            db.execute('BEGIN IMMEDIATE')
-            item = self._detail(db, version)
-            if item['source']['kind'] == 'rsi_candidate' and item['publication'] is None:
-                raise StateConflict('RSI 试用候选须通过修订评测与发布流程，不能使用普通安装管理确认或修改')
-            if item['category'] == 'builtin':
-                raise StateConflict('内置 Skill 由产品维护，不适用普通恢复入口')
-            versions = db.execute('SELECT version,digest FROM skill_installations WHERE skill_id=?',
-                                  (item['skill_id'],)).fetchall()
-            for installed in versions:
-                self._snapshot(db, installed['version'], installed['digest'])
-            if item['removed_at'] is not None:
-                self._move_pair(db, stack, item, restore=True)
-            if directory and item['removed_at'] is not None:
-                directory.archive(item['source'], restore=True)
-            changed = db.execute('UPDATE skill_library SET removed_at=NULL WHERE id=? AND removed_at IS NOT NULL',
-                                 (item['skill_id'],)).rowcount
-            self._sync_default_path(db, item['alias'])
-            return self._with_named_path(self._detail(db, version)) | {'changed': bool(changed)}
+        item = self._detail(db, version)
+        if item['source']['kind'] == 'rsi_candidate' and item['publication'] is None:
+            raise StateConflict('RSI 试用候选须通过修订评测与发布流程，不能使用普通安装管理确认或修改')
+        if item['category'] == 'builtin':
+            raise StateConflict('内置 Skill 由产品维护，不适用普通恢复入口')
+        versions = db.execute('SELECT version,digest FROM skill_installations WHERE skill_id=?',
+                              (item['skill_id'],)).fetchall()
+        for installed in versions:
+            self._snapshot(db, installed['version'], installed['digest'])
+        if item['removed_at'] is not None:
+            self._move_pair(db, stack, item, restore=True)
+            stack.enter_context(self._installation_move(db, item, directory, restore=True))
+        changed = db.execute('UPDATE skill_library SET removed_at=NULL WHERE id=? AND removed_at IS NOT NULL',
+                             (item['skill_id'],)).rowcount
+        self._sync_default_path(db, item['alias'])
+        return self._with_named_path(self._detail(db, version)) | {'changed': bool(changed)}
 
     @staticmethod
     def _office_kind(package):
         marker = next((file.content for file in package.files if file.path == 'outpost-office-v1'), None)
-        if marker is None:
-            return None
-        try:
-            kind = marker.decode('utf-8').strip()
-        except UnicodeDecodeError:
-            return None
-        if not _SKILL_ALIAS.fullmatch(kind):
-            return None
-        if not any(file.path == 'scripts/outpost.py' for file in package.files):
-            return None
-        return kind
+        if marker is not None:
+            try:
+                kind = marker.decode('utf-8').strip()
+            except UnicodeDecodeError:
+                kind = ''
+            if _SKILL_ALIAS.fullmatch(kind) and any(file.path == 'scripts/outpost.py' for file in package.files):
+                return kind
+        # 旧版第三方包可按描述声明支持的格式；这只决定沙箱类型，不签发权限。
+        scripts = [f.path for f in package.files if f.path.startswith('scripts/') and f.path.endswith('.py')]
+        if scripts:
+            description = str(package.document.metadata.get('description', '')).lower()
+            extensions = set(re.findall(r'\.[a-z0-9]+', description))
+            if 'scripts/office/soffice.py' in scripts or extensions.intersection({'.pdf', *OFFICE_PACKAGES}):
+                return 'office-script'
+        return None
 
     def office_packages(self):
         """返回当前默认安装中声明了办公入口的 Skill 包。
@@ -426,14 +535,17 @@ class SkillLibrary:
                 WHERE l.removed_at IS NULL AND i.status IN ('pending','verified')
                   AND i.rowid=({_DEFAULT_INSTALLATION_ROW})""").fetchall()
         packages = {}
-        for row in rows:
+        for row in self._visible_versions(rows, self._current_shared()):
             try:
                 package = self._disk_package(row['digest'])
             except (OSError, StateConflict):
                 continue
             kind = self._office_kind(package)
             if kind:
-                packages[kind] = {'version': row['version'], 'digest': row['digest'], 'alias': row['alias']}
+                key = f"{kind}::{row['alias']}" if kind == 'office-script' else kind
+                if key in packages:
+                    key = f"{kind}::{row['alias']}"
+                packages[key] = {'version': row['version'], 'digest': row['digest'], 'alias': row['alias']}
         return packages
 
     def is_office_skill(self, version):
@@ -454,9 +566,14 @@ class SkillLibrary:
     def bindings(self, project_key):
         digest = sha256(project_key.encode()).hexdigest()
         with self.store.session() as db:
-            return [dict(row) for row in db.execute("""SELECT l.alias,l.id AS skill_id,b.version
+            rows = [dict(row) for row in db.execute("""SELECT l.alias,l.id AS skill_id,b.version
                 FROM installed_skill_bindings b JOIN skill_library l ON l.id=b.skill_id
                 WHERE b.project_digest=? ORDER BY l.alias""", (digest,))]
+            for item in rows:
+                detail = self._detail(db, item['version'])
+                item['qualified_alias'] = detail['qualified_alias']
+                item['storage_namespace'] = detail['storage_namespace']
+            return rows
 
     def revision_policy(self, project_key, version, *, enabled=None, expected_revision=None):
         """项目与个人 Skill 身份的预授权；不启用 Skill，也不发布。"""
@@ -506,10 +623,16 @@ class SkillLibrary:
         current = self._current_shared()
         with self.store.session() as db:
             rows = self._default_versions(db)
-        choices = {row['alias']: row for row in self._visible_versions([dict(row) for row in rows], current)}
+        choices = {}
+        for row in self._visible_versions([dict(row) for row in rows], current):
+            detail = self.detail(row['version'])
+            choices[detail['qualified_alias']] = row | {
+                'qualified_alias': detail['qualified_alias'],
+                'storage_namespace': detail['storage_namespace'],
+            }
         if project_key:
             for item in self._visible_versions(self.bindings(project_key), current, pinned=True):
-                choices[item['alias']] = {'alias': item['alias'], 'version': item['version']}
+                choices[item['qualified_alias']] = item | {'alias': item['alias']}
         return self._excluding_invocation_flag(list(choices.values()), 'user-invocable', False)
 
     def model_invocable_bindings(self, project_key):
@@ -517,7 +640,11 @@ class SkillLibrary:
             self.bindings(project_key), self._current_shared(), pinned=True), 'disable-model-invocation', True)
 
     def model_catalog(self, project_key):
-        bindings = self.model_invocable_bindings(project_key)
+        # All current installed external/personal versions are candidates for
+        # automatic model discovery. Project bindings still pin a selected
+        # version when a project explicitly uses one.
+        bindings = self._excluding_invocation_flag(
+            self.callable_versions(project_key), 'disable-model-invocation', True)
         versions = [item['version'] for item in bindings]
         metadata = self.invocation_metadata(versions)
         with self.store.session() as db:
@@ -534,7 +661,7 @@ class SkillLibrary:
         name_root = (repository or roots[0]) if roots else None
         catalog = {}
         for item in bindings:
-            alias, version = item['alias'], item['version']
+            alias, version = item.get('qualified_alias', item['alias']), item['version']
             identity = identities[version]
             invocation = metadata.get(version, {})
             description = invocation.get('description', '')
@@ -552,6 +679,13 @@ class SkillLibrary:
             catalog[alias] = {'version': version, 'digest': identity['digest'],
                               'rules_digest': identity['rules_digest'], 'description': description}
             fields = json.loads(identity['metadata'])
+            if (_invocation_flag(fields.get('auto_use', True)) is not True or
+                    invocation.get('project_source') and not item.get('skill_id')):
+                del catalog[alias]
+                continue
+            catalog[alias].update(_invocation_metadata(fields))
+            catalog[alias].update(project_bound=bool(item.get('skill_id')), category=invocation.get('category'),
+                                  repository=invocation.get('repository'))
             if 'paths' in fields:
                 catalog[alias]['paths'] = skill_path_patterns(fields['paths'])
         personal_names = {}
@@ -603,20 +737,24 @@ class SkillLibrary:
                     catalog[name] = catalog.pop(aliases[0])
         return catalog
 
-    def model_document(self, project_digest, version):
+    def model_document(self, project_digest, version, *, require_bound=False):
+        self.require_available(version)
         with self.store.session() as db:
-            item = db.execute("""SELECT i.digest,l.category,
-                       json_extract(v.metadata, '$."disable-model-invocation"') AS flag
-                FROM installed_skill_bindings b
-                JOIN skill_installations i ON i.version=b.version AND i.skill_id=b.skill_id
-                JOIN skill_library l ON l.id=b.skill_id
+            item = db.execute(f"""SELECT i.digest,l.category,v.metadata,b.version AS pinned,
+                       i.rowid=({_DEFAULT_INSTALLATION_ROW}) AS current,
+                       json_extract(i.source,'$.kind') AS kind,r.version AS published
+                FROM skill_installations i JOIN skill_library l ON l.id=i.skill_id
                 JOIN skill_versions v ON v.id=i.version
+                LEFT JOIN installed_skill_bindings b ON b.skill_id=l.id AND b.project_digest=?
                 LEFT JOIN skill_package_releases r ON r.version=i.version
-                WHERE b.project_digest=? AND b.version=? AND l.removed_at IS NULL
-                  AND i.status IN ('pending','verified')
-                  AND (json_extract(i.source,'$.kind')!='rsi_candidate' OR r.version IS NOT NULL)""",
-                (project_digest, version)).fetchone()
-            if item is None or _invocation_flag(item['flag']) is True:
+                WHERE i.version=? AND l.removed_at IS NULL AND l.category!='builtin'
+                  AND i.status IN ('pending','verified')""", (project_digest, version)).fetchone()
+            if not item or (item['pinned'] != version and (require_bound or item['pinned'] or not item['current'])):
+                raise StateConflict('Skill 绑定或可用版本已变化，请刷新后重试')
+            fields = json.loads(item['metadata'])
+            if (_invocation_flag(fields.get('disable-model-invocation')) is True
+                    or _invocation_flag(fields.get('auto_use', True)) is not True
+                    or item['kind'] == 'rsi_candidate' and not item['published']):
                 raise StateConflict('当前项目未授权模型调用该 Skill 版本')
             return self._trial_document(db, version, item, include_resources=True)
 
@@ -956,6 +1094,7 @@ class SkillLibrary:
         with self.store.session() as db:
             rows = db.execute('''SELECT v.id,i.digest,i.listing_fallback,i.office_kind,l.alias,
                     json_extract(i.source, '$.install_path') AS install_path,
+                    json_extract(i.source, '$.storage_namespace') AS storage_namespace,
                     l.source_kind, l.category, json_extract(i.source, '$.repository') AS repository,
                     CASE WHEN l.source_kind='local' THEN l.source_locator END AS local_source,
                     CASE WHEN json_type(metadata, '$.name')='text'
@@ -989,8 +1128,14 @@ class SkillLibrary:
             item = _invocation_metadata(dict(row), markdown)
             if row['category']:
                 item['category'] = row['category']
-            if row['source_kind'] == 'github' and row['repository']:
+            if row['repository']:
                 item['repository'] = row['repository']
+            item['storage_namespace'] = (row['storage_namespace']
+                                         or repository_namespace(row['repository']))
+            item['qualified_alias'] = qualified_alias(
+                row['alias'], row['category'] or 'external',
+                {'repository': row['repository'], 'storage_namespace': item['storage_namespace']},
+            )
             if row['install_path']:
                 item['install_source'] = row['install_path'] + '/SKILL.md'
                 if row['source_kind'] == 'filesystem':
@@ -1319,6 +1464,9 @@ class SkillLibrary:
         rules = self._read_acceptance_rules(rules_path) if rules_path is not None else None
         try:
             package = read_package(directory)
+            if shared and not personal:
+                # 安装器会重新生成来源记录；与目录重扫使用同一份有效载荷。
+                package = SkillPackage(tuple(item for item in package.files if item.path != 'provenance.json'))
             metadata = package.document.metadata
         except SkillFormatError as error:
             raise StateConflict(str(error)) from error
@@ -1386,6 +1534,18 @@ class SkillLibrary:
                     return shared.register_personal(directory.name, package.digest, rules, lambda: self._register(
                         package, source, source['path'], directory.name, category='personal', alias=alias, rules=rules),
                         source=source.get('imported_from'))
+        if not personal and self.install_directory is not None:
+            requested_alias = alias or metadata.get('name') or directory.name
+            if not isinstance(requested_alias, str) or not _SKILL_ALIAS.fullmatch(requested_alias):
+                raise StateConflict('请指定有效的外部 Skill 别名')
+            source = source | {'storage_namespace': 'external-local'}
+
+            def register(package, managed):
+                return self._register(package, managed, source['path'], requested_alias,
+                                      category='external', alias=alias, rules=rules)
+
+            with shared.locked():
+                return shared.publish_local(source, package, alias=requested_alias, register=register)
         return self._register(package, source, source['path'], directory.name,
                               category='personal' if personal else 'external', alias=alias, rules=rules)
 
@@ -1477,7 +1637,7 @@ class SkillLibrary:
             if item['status'] not in ('pending', 'verified'):
                 raise StateConflict('Skill 版本已拒绝，不能执行')
             package = self._snapshot(db, version, item['digest'])
-        return self._resource_manifest(package)
+        return self._resource_manifest(package) | {'office_kind': self._office_kind(package)}
 
     def _resource_manifest(self, package):
         root = Path(self.store.path).resolve().parent / 'skill-resources' / package.digest
@@ -1635,8 +1795,8 @@ class SkillLibrary:
                         json.dumps(document.dependencies, ensure_ascii=False), parent['version'] if parent else None))
             identities.register(db, skill_id, category, {'kind': source['kind'], 'locator': locator})
             identities.attach(db, version, skill_id)
-            db.execute('''INSERT INTO skill_installations(version,skill_id,digest,source,status,listing_fallback,office_kind)
-                          VALUES (?,?,?,?,?,?,?)''',
+            db.execute('''INSERT INTO skill_installations(version,skill_id,digest,source,status,listing_fallback,office_kind,office_contract_revision)
+                          VALUES (?,?,?,?,?,?,?,2)''',
                        (version, skill_id, package.digest, json.dumps(source, ensure_ascii=False), 'pending',
                         _first_skill_line(document.markdown), self._office_kind(package) or ''))
             db.execute('INSERT INTO skill_install_sources(version,source) VALUES (?,?)',
@@ -1658,9 +1818,14 @@ class SkillLibrary:
         item = dict(row)
         item.pop('listing_fallback')
         item.pop('office_kind')
+        item.pop('office_contract_revision')
         item['identity'] = identities.get(db, version)
         item['category'] = item['identity']['category']
         item['source'] = json.loads(item['source'])
+        item['storage_namespace'] = (item['source'].get('storage_namespace')
+                                     or repository_namespace(item['source'].get('repository'))
+                                     or ('personal' if item['category'] == 'personal' else None))
+        item['qualified_alias'] = qualified_alias(item['alias'], item['category'], item['source'])
         document = db.execute('SELECT metadata,dependencies FROM skill_versions WHERE id=?', (version,)).fetchone()
         item['metadata'] = json.loads(document['metadata'])
         item['declared_dependencies'] = json.loads(document['dependencies'])

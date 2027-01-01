@@ -12,6 +12,7 @@ from ..file_lock import acquire_lock
 from ..persistence.database import StateConflict
 from .github import NAME, repository_name
 from .loader import SkillFormatError
+from .names import repository_namespace
 from .personal_rules import AUTO, DEFAULT_RULES
 from .package import SkillPackage, read_package
 
@@ -60,11 +61,15 @@ class InstallDirectory:
 
     def _repo(self, source):
         repository = source['repository']
-        base = repository.replace('/', '--')
+        base = repository_namespace(repository)
+        if not base:
+            raise StateConflict('GitHub 仓库身份无法生成稳定的 Skill 命名空间')
         for path in sorted(self.root.iterdir()):
             if _directory(path) and _json(path / 'repository.json').get('repository') == repository:
                 return path
-        for name in (base, base + '--' + sha256(source['url'].encode()).hexdigest()[:8]):
+        # 兼容早期 owner--repo 目录；找到后由启动迁移归并到新的 owner-repo 形式。
+        legacy = repository.replace('/', '--')
+        for name in (base, legacy, base + '--' + sha256(source['url'].encode()).hexdigest()[:8]):
             path = self.root / name
             if not path.exists() and not path.is_symlink():
                 return path
@@ -80,9 +85,89 @@ class InstallDirectory:
                 installed.append({'name': meta['name'], 'path': meta['path'], 'directory': path.name})
         _write_json(repo / 'repository.json', {
             'repository': source['repository'], 'url': source['url'],
+            'storage_namespace': repo.name,
             'owner': source['repository'].split('/')[0], 'name': source['repository'].split('/')[1],
             'scanned': candidates, 'installed': installed,
         })
+
+    def publish_local(self, source, package, *, alias, register):
+        """Place a local external import in one managed namespace.
+
+        A local source has no trustworthy owner/repository metadata.  It is
+        therefore kept under ``external-local`` instead of being falsely
+        attributed to a GitHub repository.  A later explicit repository
+        install can still acquire the same Skill as a separate, traceable
+        identity.
+        """
+        namespace = source.get('storage_namespace') or 'external-local'
+        if not NAME.fullmatch(namespace.replace('-', '_')):
+            raise StateConflict('本地外部 Skill 命名空间无效')
+        group = self.root / namespace
+        if group.exists() and not _directory(group):
+            raise StateConflict(f'Skill 外部分组目录不可用：{group}')
+        group.mkdir(mode=0o700, exist_ok=True)
+        manifest = _json(group / 'repository.json')
+        target = group / alias
+        if target.is_symlink() or target.exists() and (not _directory(target) or
+                _json(target / 'provenance.json').get('path') != source['path']):
+            raise StateConflict(f'Skill 目录已被其他文件占用：{target}')
+        meta = source | {'kind': 'local', 'storage_namespace': namespace,
+                         'name': alias, 'content_sha256': package.digest,
+                         'install_path': target.relative_to(self.root).as_posix()}
+        with TemporaryDirectory(prefix='.prepare-', dir=group) as temporary:
+            staged = Path(temporary) / alias
+            staged.mkdir()
+            for item in package.files:
+                path = staged / item.path
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_bytes(item.content)
+            _write_json(staged / 'provenance.json', meta)
+            previous = self._archive(target) if _directory(target) else None
+            if previous:
+                target.rename(previous)
+            try:
+                staged.rename(target)
+                installed = [item for item in manifest.get('installed', [])
+                             if item.get('name') != alias]
+                installed.append({'name': alias, 'path': alias,
+                                  'directory': alias, 'content_sha256': package.digest})
+                _write_json(group / 'repository.json', {
+                    'kind': 'local-external-group', 'storage_namespace': namespace,
+                    'installed': sorted(installed, key=lambda item: item['name']),
+                })
+                return register(package, meta)
+            except Exception:
+                if target.exists():
+                    target.rename(staged)
+                if previous:
+                    previous.rename(target)
+                if manifest:
+                    _write_json(group / 'repository.json', manifest)
+                else:
+                    (group / 'repository.json').unlink(missing_ok=True)
+                raise
+
+    def migrate_repository_layout(self):
+        """Normalize legacy repository folders without guessing any source identity."""
+        with self.locked():
+            for current in tuple(sorted(self.root.iterdir())):
+                if not _directory(current):
+                    continue
+                manifest = _json(current / 'repository.json')
+                repository = manifest.get('repository')
+                desired_name = repository_namespace(repository)
+                if not desired_name or current.name == desired_name:
+                    continue
+                target = self.root / desired_name
+                if target.exists() or target.is_symlink():
+                    target_manifest = _json(target / 'repository.json')
+                    if target_manifest.get('repository') != repository:
+                        continue  # 不同仓库规范名相同，保留已分配的稳定目录。
+                    # Do not silently merge two independently managed trees.
+                    raise StateConflict(f'Skill 仓库存在重复安装目录：{current.name} 和 {target.name}')
+                current.rename(target)
+                manifest['storage_namespace'] = desired_name
+                _write_json(target / 'repository.json', manifest)
 
     def _archive(self, directory):
         parent = directory.parent / '.archive'
@@ -108,7 +193,7 @@ class InstallDirectory:
                 if directory.exists() or directory.is_symlink():
                     raise StateConflict('Skill 安装目录被其他来源占用')
         scanned_before = _json(repo / 'repository.json').get('scanned', [])
-        meta = source | selected | {'content_sha256': package.digest,
+        meta = source | selected | {'content_sha256': package.digest, 'storage_namespace': repo.name,
                                    'install_path': directory.relative_to(self.root).as_posix()}
         previous_alias = _json(directory / 'provenance.json').get('alias') if _directory(directory) else None
         if alias or previous_alias:
@@ -354,6 +439,15 @@ class InstallDirectory:
                     if meta.get('content_sha256') != package.digest:
                         continue
                     meta = meta | {'install_path': relative}
+                elif meta.get('kind') == 'local' and directory.parent != self.root:
+                    if meta.get('install_path') != relative:
+                        continue
+                    if not isinstance(meta.get('path'), str) or not meta.get('path'):
+                        continue
+                    package = SkillPackage(tuple(item for item in package.files if item.path != 'provenance.json'))
+                    if meta.get('content_sha256') != package.digest:
+                        continue
+                    meta = meta | {'install_path': relative}
                 elif directory.parent == self.root and not meta.get('repository'):
                     name = package.document.metadata.get('name', directory.name)
                     if not isinstance(name, str) or not NAME.fullmatch(name):
@@ -383,8 +477,9 @@ class InstallDirectory:
                     if not _directory(path):
                         continue
                     package, meta = self._read(path)
-                    if source['kind'] == 'github':
-                        if any(meta.get(key) != source[key] for key in ('repository', 'name', 'path')):
+                    if source['kind'] in ('github', 'local'):
+                        keys = ('repository', 'name', 'path') if source['kind'] == 'github' else ('path', 'install_path')
+                        if any(meta.get(key) != source[key] for key in keys):
                             continue
                         package = SkillPackage(tuple(item for item in package.files if item.path != 'provenance.json'))
                     if package.digest == source['content_sha256']:
@@ -396,5 +491,12 @@ class InstallDirectory:
                 raise StateConflict('找不到可恢复的 Skill 归档版本')
         elif _directory(current):
             current.rename(self._archive(current))
-        if source['kind'] == 'github':
-            self._inventory(current.parent, source, _json(current.parent / 'repository.json').get('scanned', []))
+        manifest = _json(current.parent / 'repository.json')
+        if source.get('repository') and manifest.get('repository') == source['repository']:
+            self._inventory(current.parent, manifest, manifest.get('scanned', []))
+        elif source['kind'] == 'local' and manifest:
+            entries = [item for item in manifest.get('installed', []) if item['directory'] != current.name]
+            if restore:
+                entries.append(dict(name=current.name, path=current.name, directory=current.name,
+                                    content_sha256=source['content_sha256']))
+            _write_json(current.parent / 'repository.json', manifest | {'installed': sorted(entries, key=lambda x: x['name'])})

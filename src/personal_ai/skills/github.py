@@ -16,6 +16,7 @@ from ..capabilities.network import fetch_bytes
 from ..persistence.database import StateConflict
 from .loader import SkillFormatError, parse
 from .package import MAX_ENTRIES, MAX_FILE_BYTES, MAX_PACKAGE_BYTES, PackageFile, SkillPackage
+from .names import repository_namespace
 
 NAME = re.compile(r'[a-z0-9][a-z0-9_-]{0,99}')
 SHA = re.compile(r'[0-9a-f]{40}')
@@ -23,6 +24,7 @@ _REPO = re.compile(r'([a-zA-Z0-9][a-zA-Z0-9-]{0,38})/([a-zA-Z0-9_.-]{1,100})')
 
 
 def repository_name(repository):
+    repository = repository.strip().removeprefix('git@github.com:').removeprefix('ssh://git@github.com/')
     if repository.startswith('https://'):
         url = urlsplit(repository)
         if url.netloc != 'github.com' or url.query or url.fragment:
@@ -136,7 +138,7 @@ def github_skill(repository, *, skill=None, ref='HEAD'):
             members = _members(archive)
             candidates = _scan(archive, members)
             source = {'kind': 'github', 'repository': repository, 'url': f'https://github.com/{repository}',
-                      'commit': commit}
+                      'storage_namespace': repository_namespace(repository), 'commit': commit}
             if skill is None:
                 return source, candidates, None, None
             matches = [item for item in candidates if skill in (item['name'], item['path'])]

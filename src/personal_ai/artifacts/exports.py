@@ -46,7 +46,7 @@ def _office_documents(files):
     if not files or len(files) > 2:
         return ()
     for item in files:
-        if not re.fullmatch(r'[\w ()-][\w .()-]{0,179}\.(?:pdf|docx|xlsx)', item['path']):
+        if not re.fullmatch(r'[\w ()-][\w .()-]{0,179}\.(?:pdf|docx|xlsx|pptx|txt|md|csv|tsv|png|jpg|jpeg)', item['path']):
             raise ValueError('办公文件名无效')
     if len(files) == 1:
         return files

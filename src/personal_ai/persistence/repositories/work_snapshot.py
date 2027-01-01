@@ -103,6 +103,30 @@ def verified_delivery(db, task, revision):
     return DeliveryCheck(tuple(data['matched']), tuple(data['missing']), tuple(data.get('invalid', ())))
 
 
+def superseded_office_snapshots(db, task, revision):
+    """办公快照是整个交付区而非增量；已核验的新快照也反映主动移除的临时文件。"""
+    check = verified_delivery(db, task, revision)
+    if not check.matched or check.missing or check.invalid:
+        return set()
+    verified = {number for _, number in check.matched}
+    rows = db.execute("""SELECT a.id,a.session_id,m.input_event_id,m.id
+        FROM runtime_artifacts a JOIN runtime_script_snapshots b ON b.artifact_id=a.id
+        JOIN runtime_script_environments v ON v.tool_record_id=b.tool_record_id
+        JOIN runtime_tool_calls c ON c.id=b.tool_record_id AND c.task_id=a.task_id AND c.session_id=a.session_id
+        JOIN runtime_model_calls m ON m.id=c.model_call_id
+        JOIN runtime_events e ON e.id=m.input_event_id AND e.type='user_message'
+        WHERE a.task_id=? AND a.status='ready' AND json_extract(e.detail,'$.task_revision')=?
+            AND json_extract(v.environment,'$.office_image') IS NOT NULL ORDER BY a.id DESC""", (task, revision))
+    covered, drafts = set(), set()
+    for number, session, event, call in rows:
+        key = session, event, call
+        if number in verified:
+            covered.add(key)
+        elif key in covered:
+            drafts.add(number)
+    return drafts
+
+
 def revision_artifacts(db, task, revision, *, include_questions=False):
     # Explicitly matched evidence can span a clarification or repair. Other historical
     # files stay presentation-only, and only on the original question chain.
@@ -120,6 +144,11 @@ def revision_artifacts(db, task, revision, *, include_questions=False):
             prior.append(number)
     # 文件快照沿工具调用回溯输入；不要按文件名或任务最新版本猜测归属。
     rows = db.execute('''SELECT a.id,a.kind,a.version,a.status,a.created_at,f.path,
+            CASE WHEN b.artifact_id IS NOT NULL THEN (
+                SELECT json_extract(h.detail,'$.path') FROM runtime_events h
+                WHERE h.task_id=a.task_id AND h.type='project_artifact_archived'
+                    AND json_extract(h.detail,'$.artifact_id')=a.id ORDER BY h.id DESC LIMIT 1
+            ) END AS exported_path,
             json_extract(e.detail,'$.task_revision') AS revision
         FROM runtime_artifacts a
         LEFT JOIN runtime_file_snapshots f ON f.artifact_id=a.id
@@ -139,11 +168,18 @@ def revision_artifacts(db, task, revision, *, include_questions=False):
     for row in rows:
         item = dict(row)
         path = item.pop('path')
+        # 容器快照可能是 ZIP，用户实际收到的是导出的文档。保留快照身份与权限。
+        exported = item.pop('exported_path')
+        if exported:
+            item['name'] = Path(exported).name
         if item['revision'] in prior:
             item['before_question'] = True
         if path:
             item['name'] = Path(path).name
         results.setdefault(path or row['id'], item)
+    if sum(a['kind'] == 'runtime_script_bundle' for a in results.values()) > 1:
+        drafts = superseded_office_snapshots(db, task, revision)
+        return [a for a in results.values() if a['id'] not in drafts]
     return list(results.values())
 
 
@@ -171,6 +207,24 @@ def result_evidence(db, task, artifacts):
     return ' · '.join(notes)
 
 
+def _activity_metrics(db, row, item):
+    task = row['id']
+    tools = db.execute('''SELECT count(*) AS calls FROM runtime_tool_calls WHERE task_id=?
+        AND status NOT IN ('proposed','denied')''', (task,)).fetchone()
+    item['tool_calls'] = tools['calls']
+    # Never expose arguments or output in a background activity indicator.
+    if tools['calls']:
+        recent = db.execute("""SELECT c.tool,c.status FROM runtime_tool_calls c
+            JOIN runtime_sessions s ON s.id=c.session_id AND s.task_id=c.task_id
+            WHERE c.task_id=? AND s.attempt_id=? AND c.status NOT IN ('proposed','denied')
+            ORDER BY c.id DESC LIMIT 12""", (task, row['attempt_id'])).fetchall()
+        item['recent_tools'] = [dict(call) for call in reversed(recent)]
+    usage = task_usage(db, task)
+    item['usage'] = usage['total']
+    if clock := usage['timeline']:
+        item['timing'] = {key:value for key,value in clock.items() if key != 'segments'}
+
+
 def _card(db, row, owner):
     item = {key:row[key] for key in ('id', 'status', 'created_at', 'updated_at', 'latest_receipt', 'first_receipt',
             'origin', 'permission_state', 'input_revision', 'desired_revision', 'applied_revision', 'result_revision',
@@ -183,9 +237,18 @@ def _card(db, row, owner):
         owner == row['source_session'] and editable_status(row['status'], row['block_reason']) and
         row['permission_state'] in ('declared', 'authorized')
     )
+    if row['permission_state'] in ('declared', 'authorized', 'expired'):
+        _activity_metrics(db, row, item)
     if row['permission_state'] not in ('declared', 'authorized'):
         return dict(item, restricted=True)
     task = row['id']
+    route = db.execute("""SELECT json_extract(e.detail,'$.alias') AS alias,
+        json_extract(e.detail,'$.reason') AS reason, json_extract(e.detail,'$.explicit') AS explicit
+        FROM runtime_events e JOIN runtime_tasks t ON t.id=e.task_id
+        WHERE e.task_id=? AND e.type='skill_route_recommended'
+        AND json_extract(e.detail,'$.version')=t.skill_version ORDER BY e.id DESC LIMIT 1""", (task,)).fetchone()
+    if route and route['alias']:
+        item['skill_route'] = dict(route)
     if row['presentation'] and row['desired_revision'] == row['applied_revision']:
         notice = int(row['presentation'].split(':')[0])
         view = db.execute('''SELECT x.state,x.reply,n.artifact,n.receipt FROM work_presentations x
@@ -218,16 +281,6 @@ def _card(db, row, owner):
                 item['question'] = question_view(question['content'])
                 if 'title' in item['question']:
                     item['question_title'] = item['question']['title']
-    tools = db.execute('''SELECT count(*) AS calls FROM runtime_tool_calls WHERE task_id=?
-        AND status NOT IN ('proposed','denied')''', (task,)).fetchone()
-    item['tool_calls'] = tools['calls']
-    # Never expose arguments or output in a background activity indicator.
-    if tools['calls']:
-        recent = db.execute("""SELECT c.tool,c.status FROM runtime_tool_calls c
-            JOIN runtime_sessions s ON s.id=c.session_id AND s.task_id=c.task_id
-            WHERE c.task_id=? AND s.attempt_id=? AND c.status NOT IN ('proposed','denied')
-            ORDER BY c.id DESC LIMIT 12""", (task, row['attempt_id'])).fetchall()
-        item['recent_tools'] = [dict(call) for call in reversed(recent)]
     recovery = db.execute("""SELECT e.type,json_extract(e.detail,'$.action') AS action,json_extract(e.detail,'$.verified') AS verified,
             json_extract(e.detail,'$.tool') AS tool FROM runtime_events e
         JOIN runtime_sessions s ON s.id=e.session_id AND s.task_id=e.task_id
@@ -240,10 +293,6 @@ def _card(db, row, owner):
         # The existing short labels for correct/replan describe a read, not a write or remote operation.
         item['tool_recovery'] = ('tool_' + action if recovery['tool'] != 'read' and action in {'correct','replan'}
                                  else action)
-    usage = task_usage(db, task)
-    item['usage'] = usage['total']
-    if clock := usage['timeline']:
-        item['timing'] = {key:value for key,value in clock.items() if key != 'segments'}
     item['artifacts'] = (revision_artifacts(db, task, row['result_revision'], include_questions=True)
                          if row['result_revision'] else [])
     if (row['status'] in {'failed', 'blocked', 'interrupted', 'awaiting_user', 'context_limit', 'output_limit'}

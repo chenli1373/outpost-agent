@@ -41,6 +41,7 @@ class PolicyReview:
     max_tool_calls: int | None = None
     skill_shell: SkillShell | None = None
     skill_root: Path | None = None
+    office_kind: str | None = None
     additional_read_paths: tuple[Path, ...] = ()
     hook_context_root: Path | None = None
     hook_context_read: Callable[[Path], bool] | None = None
@@ -219,7 +220,10 @@ class PolicyReview:
 
     @property
     def office_skill(self):
-        return self.skill_root is not None and self.skill_root / 'outpost-office-v1' in self.skill_read_paths
+        if self.skill_root is None:
+            return False
+        return bool(self.office_kind or (self.skill_root / 'outpost-office-v1' in self.skill_read_paths
+                    and self.skill_root / 'scripts/outpost.py' in self.skill_read_paths))
 
     def _project_check(self, arguments):
         from .project_checks import ProjectCheck
@@ -258,7 +262,20 @@ class PolicyReview:
                 if (len(tokens) < 2 or tokens[0] not in ('python', 'python3', 'node')
                         or any('\x00' in token for token in tokens)):
                     return ToolDecision(False, 'office_requires_packaged_script')
+                executable = '/usr/bin/node' if tokens[0] == 'node' else '/opt/venv/bin/python'
+                # 遵循 Codex/Pi 的 Skill 约定：Skill 可以让模型生成一次性
+                # 脚本。脚本只能在办公容器的 /work 或 /tmp 中运行，不能
+                # 读取宿主路径；最终文件仍只能通过 /outputs 收集交付。
+                if tokens[0] in ('python', 'python3') and tokens[1] == '-c':
+                    if len(tokens) < 3 or len(tokens[2].encode()) > 128 * 1024:
+                        return ToolDecision(False, 'office_script_invalid')
+                    return ToolDecision(True, office_argv=(executable, '-c', *tokens[2:]))
                 script = Path(tokens[1])
+                if script.is_absolute() and (script.is_relative_to(Path('/work'))
+                                             or script.is_relative_to(Path('/tmp'))):
+                    if script.suffix != '.py' or '..' in script.parts:
+                        return ToolDecision(False, 'office_requires_packaged_script')
+                    return ToolDecision(True, office_argv=(executable, str(script), *tokens[2:]))
                 if not script.is_absolute():
                     script = self.skill_root / script
                 if (not script.is_relative_to(self.skill_root / 'scripts') or script not in self.skill_read_paths
@@ -266,7 +283,6 @@ class PolicyReview:
                             ('.js', '.mjs', '.cjs') if tokens[0] == 'node' else ('.py',))):
                     return ToolDecision(False, 'office_requires_packaged_script')
                 relative = script.relative_to(self.skill_root)
-                executable = '/usr/bin/node' if tokens[0] == 'node' else '/opt/venv/bin/python'
                 return ToolDecision(True, office_argv=(executable, f'/inputs/skill/{relative}', *tokens[2:]))
             if self.skill_shell is None:
                 return ToolDecision(False, 'command_not_authorized')

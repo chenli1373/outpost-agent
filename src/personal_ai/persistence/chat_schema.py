@@ -6,7 +6,7 @@ import sqlite3
 from .database import StateConflict
 
 
-_VERSION = 11
+_VERSION = 12
 _KEY = f'main_conversation_schema_v{_VERSION}'
 _PREVIOUS = tuple(f'main_conversation_schema_v{i}' for i in range(1, _VERSION))
 _V3_SESSION_SUFFIX = ', custom_title TEXT, work_thread INTEGER NOT NULL DEFAULT 0, thinking_level TEXT)'
@@ -136,7 +136,7 @@ def begin_upgrade(db, script):
     if version:
         # The original schema was verified above. Replace its receipt in the same transaction.
         db.execute('DELETE FROM settings WHERE key=?', (_PREVIOUS[version - 1],))
-        if version in (3, 4, 5):
+        if version in (3, 4, 5, 11):
             return 'adopted'
     db.execute('DROP TABLE IF EXISTS main_shared_questions')
     existing = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='main_conversation_messages'").fetchone()
@@ -160,7 +160,7 @@ def finish_upgrade(db, result):
     for table, names in {
         'proactive_chat_state': 'companion_revision last_user_at next_due_at',
         'main_conversation_generations': 'id source status message_id main_session_id proactive_session_id opportunity_id decision_reason review_at desktop_notice',
-        'main_conversation_messages': 'id role source content created_at session_id image_count',
+        'main_conversation_messages': 'id role source content created_at session_id image_count reference_names',
         'main_conversation_memory_recall': 'message available selected memory_ids estimated_tokens diagnostics',
         'main_conversation_sessions': 'id archived model_selection custom_title work_thread thinking_level',
         'main_work_sources': 'owner origin through',

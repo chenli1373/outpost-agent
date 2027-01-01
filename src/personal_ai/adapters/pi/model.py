@@ -416,6 +416,11 @@ class PiModelAdapter:
                 {'read', 'skill.load'} if self._permission.project_read_only else {'read', 'write', 'edit', 'skill.load'}))
             if self._permission.project_grant and 'project_check' in active_tools:
                 granted_tools = tuple(name for name in granted_tools if name not in {'bash', 'project_check'}) + ('project_check',)
+        if (granted_tools and 'bash' in granted_tools and self._policy.office_skill
+                and self._permission.skill_scripts and self._permission.smart_command):
+            # 宿主写工具看不到容器的 /work 和 /outputs。保留只读资源及原权限审计。
+            active_tools = tuple(name for name in active_tools if name not in {'write', 'edit'})
+            granted_tools = tuple(name for name in granted_tools if name in active_tools)
         if granted_tools and 'bash' in granted_tools and self._policy.project_command_unavailable:
             granted_tools = tuple(name for name in granted_tools if name != 'bash')
         if self._session is not None and (active_tools, granted_tools) != (self._active_tools, self._granted_tools):
@@ -796,11 +801,14 @@ class PiModelAdapter:
             if mapping:
                 guidance += '只读 inputs 映射为 ' + json.dumps(mapping, ensure_ascii=False) + '。'
             if permission.smart_command:
-                guidance += '仅允许 bash 直接执行 python scripts/outpost.py 加单个 JSON 对象，不加 cd、&& 或管道。'
+                guidance += ('bash 只能在断网办公容器中执行：可直接运行 Skill 的 scripts/ 下 Python 脚本，'
+                              '优先用 python -c 处理并校验，容器文件只能由其中的 Python 读写。需要脚本时用 python -c 写入 /work/*.py 后执行；'
+                              '不加 cd、&&、管道或重定向，不访问宿主绝对路径。优先使用镜像内已安装的标准文档库，一次核对所需依赖，不安装软件。')
             else:
                 guidance += '通过 bash 执行 python scripts/outpost.py 加单个 JSON 对象，也可运行已安装包的配套脚本。中间文件写 /work。'
-            guidance += ('output 只填文件名，系统自动打包交付。不要探测目录或读取 /outputs。'
-                         '按 verified 和实际数值简报结果，不重复执行，不将渲染当成人工验版。')
+            guidance += ('所有交付文件必须写入 /outputs/<文件名>，系统只从 /outputs 收集真实文件；'
+                         '/work 只放中间脚本和临时文件，不能把只存在 /work 的文件当成交付。可回读核验交付文件，勿重复保存。'
+                         '应回读文件核实内容和结构。用户未要求视觉验版时，若渲染工具不可用，不要反复探测或自行编译替代工具；说明未作视觉核验即可。简报只引用工具核实的结果。比较处理前后数量时，按相同口径分别统计实际记录，不计标题或表头；没有核实的数字不报。只给交付文件名，不展示容器路径。不重复执行，不将渲染当成人工验版。')
         if shell is not None and 'bash' in names:
             guidance += (f' 当前已授权本 Skill 的隔离脚本执行，可使用 node、python3 或 python 加包内脚本路径；脚本相对路径以固定 Skill 根目录为基准，亦可使用绝对路径。'
                          f'脚本工作目录是 {shell.workspace}，输入输出参数中的相对路径以此为基准，中间文件和生成文件放在这里；'
@@ -1998,7 +2006,7 @@ class PiModelAdapter:
         if reason == 'text_tool_cannot_create_archive':
             reason += '：文本工具不能生成压缩包或 Office 文档包。请使用已授权的格式生成工具；不可用时说明限制，不要改后缀或写占位文件。'
         if reason == 'outside_smart_office_scope':
-            reason += '：请直接调用 python scripts/outpost.py 加单个 JSON 对象，只用已映射的输入。无需 cd 或探测目录。'
+            reason += '：请直接使用 python -c 或运行已安装的 scripts/ 下 Python 脚本，只用已映射的输入和 /outputs 交付目录。'
         return {'allowed': False, 'reason': reason}
 
     def _on_pi_event(self, event):

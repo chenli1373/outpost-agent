@@ -193,6 +193,8 @@ class ProactiveChatRecords(WorkContext):
                         and db.execute("SELECT 1 FROM memories WHERE scope IN ('global','channel:wechat') LIMIT 1").fetchone()):
                     through = db.execute('SELECT last_message_id FROM proactive_chat_state WHERE id=1').fetchone()[0]
                 db.execute("INSERT INTO settings VALUES ('legacy_recall_through',?)", (str(through),))
+            if 'reference_names' not in {row['name'] for row in db.execute('PRAGMA table_info(main_conversation_messages)')}:
+                db.execute("ALTER TABLE main_conversation_messages ADD COLUMN reference_names TEXT NOT NULL DEFAULT '[]'")
             if 'image_count' not in {row['name'] for row in db.execute('PRAGMA table_info(main_conversation_messages)')}:
                 db.execute('ALTER TABLE main_conversation_messages ADD COLUMN image_count INTEGER NOT NULL DEFAULT 0')
             db.execute('CREATE INDEX IF NOT EXISTS main_conversation_message_session ON main_conversation_messages(session_id,id)')
@@ -687,7 +689,7 @@ class ProactiveChatRecords(WorkContext):
                     or cls._topic_control(text)[0] or proactive_pause_control(text)
                     or slower_until(text, now) or quiet_until(text, now))
 
-    def user_activity(self, *, now=None, content=None, proactive_session=False, image_count=0,
+    def user_activity(self, *, now=None, content=None, reference_names=(), proactive_session=False, image_count=0,
                       create_proactive_session=False, session_id=None, answer_to=None, defer_dream=False):
         now = now or self.clock()
         if isinstance(now, str):
@@ -717,7 +719,7 @@ class ProactiveChatRecords(WorkContext):
                 if proactive_session and create_proactive_session:
                     self._proactive_session(db, create=True)
                 message = self._append_message(db, 'user', 'user', content, now.isoformat(),
-                                               proactive_session=proactive_session, image_count=image_count,
+                                               proactive_session=proactive_session, image_count=image_count, reference_names=reference_names,
                                                session_id=session_id, defer_dream=defer_dream)
                 if proactive_session and (until := quiet_until(content, now)):
                     db.execute("INSERT OR REPLACE INTO settings VALUES ('companion_quiet_until',?)", (until.isoformat(),))
@@ -1078,7 +1080,7 @@ class ProactiveChatRecords(WorkContext):
             reply_id = self._append_message(db, 'assistant', 'reply', result, now.isoformat(), **destination)
             return reply_id
 
-    def _append_message(self, db, role, source, content, now, *, proactive_session=False, image_count=0,
+    def _append_message(self, db, role, source, content, now, *, reference_names=(), proactive_session=False, image_count=0,
                         session_id=None, defer_dream=False):
         local_chat = session_id is None and not proactive_session
         if session_id is not None:
@@ -1095,8 +1097,8 @@ class ProactiveChatRecords(WorkContext):
             raise StateConflict('主动聊天会话不存在')
         message_id = db.execute('''UPDATE proactive_chat_state SET last_message_id=last_message_id+1
             WHERE id=1 RETURNING last_message_id''').fetchone()[0]
-        db.execute('''INSERT INTO main_conversation_messages(id,role,source,content,created_at,session_id,image_count)
-            VALUES (?,?,?,?,?,?,?)''', (message_id, role, source, content, now, session_id, image_count))
+        db.execute('''INSERT INTO main_conversation_messages(id,role,source,content,created_at,session_id,image_count,reference_names)
+            VALUES (?,?,?,?,?,?,?,?)''', (message_id, role, source, content, now, session_id, image_count, json.dumps(reference_names)))
         if not proactive_session and source != 'work_notice' and content.strip():
             db.execute('''INSERT INTO main_work_index SELECT ?,? FROM main_conversation_sessions s
                 WHERE s.id=? AND s.work_thread=0 AND NOT EXISTS (SELECT 1 FROM main_learning_exclusions WHERE owner=s.id)''',
@@ -1849,12 +1851,12 @@ class ProactiveChatRecords(WorkContext):
             selected = db.execute('SELECT model_selection FROM main_conversation_sessions WHERE id=?', (source_session,)).fetchone()
             child = db.execute('INSERT INTO main_conversation_sessions(model_selection) VALUES (?) RETURNING id',
                                (selected['model_selection'] if selected else None,)).fetchone()[0]
-            history = db.execute("""SELECT role,source,content,created_at,image_count
+            history = db.execute("""SELECT role,source,content,created_at,image_count,reference_names
                 FROM main_conversation_messages WHERE session_id=? AND id<? ORDER BY id""",
                                  (source_session, user['id'])).fetchall()
             for row in history:
                 self._append_message(db, row['role'], row['source'], row['content'], row['created_at'],
-                                     image_count=row['image_count'] or 0, session_id=child)
+                                     image_count=row['image_count'] or 0, reference_names=json.loads(row['reference_names']), session_id=child)
             db.execute("""UPDATE proactive_chat_state SET session_id=?,activity_revision=activity_revision+1,
                 updated_at=? WHERE id=1""", (child, self.clock().isoformat()))
             return {'session_id': child, 'source_session_id': source_session, 'prompt': replacement}
@@ -2306,7 +2308,8 @@ class ProactiveChatRecords(WorkContext):
                 self.require_main_session(session_id, db=db, allow_work=True, allow_archived=True)
             content = ('coalesce((SELECT content FROM local_reply_receipts WHERE message=main_conversation_messages.id),content)'
                        if display else 'content')
-            visible = f"""SELECT id,role,source,{content} AS content,created_at,image_count FROM main_conversation_messages
+            labels = ',reference_names' if structured and display and not proactive_session else ''
+            visible = f"""SELECT id,role,source,{content} AS content,created_at,image_count{labels} FROM main_conversation_messages
                 WHERE session_id=coalesce(?,(SELECT session_id FROM proactive_chat_state WHERE id=1))"""
             params = [session_id]
             if not display:
@@ -2325,7 +2328,10 @@ class ProactiveChatRecords(WorkContext):
             if limit is not None:
                 rows.reverse()
             if structured and display and not proactive_session:
-                attach_receipts(db, rows)
+                for row in rows:
+                    if names := json.loads(row.pop('reference_names')):
+                        row['reference_names'] = names
+                attach_receipts(db, rows, include_expired=True)
                 attach_choices(db, rows)
                 attach_lookups(db, rows, self.notice_failure)
                 attach_confirmations(db, rows)

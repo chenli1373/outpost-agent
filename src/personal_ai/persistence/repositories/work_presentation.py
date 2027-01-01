@@ -16,13 +16,14 @@ WORK_TITLE_SQL = f"""coalesce(nullif(trim(t.session_name),''),
     substr({SessionInputs.TITLE_GOAL_SQL},1,100))"""
 
 
-def attach_receipts(db, messages):
+def attach_receipts(db, messages, *, include_expired=False):
     ids = {m['id']: m for m in messages if m['role'] == 'assistant' and m['source'] in ('reply', 'work_receipt')}
     if not ids or not db.execute("SELECT 1 FROM sqlite_schema WHERE name='runtime_tasks'").fetchone():
         return
     # 仅处理本页回执。输入、成果均须归属同一个任务；重建材料范围后不再展开旧引用。
     rows = db.execute('''WITH receipts AS (
         SELECT m.id, m.session_id, t.id AS task_id, t.session_name, o.origin, o.position,
+               g.state='authorized' AND julianday(g.expires_at)<=julianday('now') AS expired,
                json_extract(first.proposal,'$.display_title') AS display_title,
                json_extract(first.proposal,'$.goal_summary') AS summary, q.status AS queue_status,
                q.task_revision AS queued_revision, coalesce(l.input_id,q.runtime_message_id) AS input_id,
@@ -30,7 +31,9 @@ def attach_receipts(db, messages):
         FROM json_each(?) page JOIN main_conversation_messages m ON m.id=page.value
         JOIN main_work_tasks l ON l.receipt=m.id JOIN runtime_tasks t ON t.id=l.task
         JOIN runtime_permissions g ON g.task_id=t.id AND (g.state='declared' OR
-            (g.state='authorized' AND julianday(g.expires_at)>julianday('now')))
+            (g.state='authorized' AND (julianday(g.expires_at)>julianday('now') OR
+                (? AND julianday(g.expires_at)<=julianday('now') AND m.source='reply' AND NOT EXISTS (
+                    SELECT 1 FROM main_work_tasks next WHERE next.task=t.id AND next.receipt>m.id)))))
         LEFT JOIN work_receipt_queue rq ON rq.receipt=m.id
         LEFT JOIN runtime_input_queue q ON q.id=rq.queue_id AND q.task_id=t.id AND q.source='local'
         LEFT JOIN work_dispatch_operations o ON o.receipt=m.id AND o.status='accepted'
@@ -63,7 +66,7 @@ def attach_receipts(db, messages):
         SELECT json_extract(e.detail,'$.artifact_id') FROM runtime_events e
         WHERE e.task_id=b.task_id AND e.type='artifact_written' AND e.id>b.boundary
           AND json_extract(e.detail,'$.task_revision')=b.revision ORDER BY e.id LIMIT 1)
-    ''', (json.dumps(list(ids)),))
+    ''', (json.dumps(list(ids)), include_expired))
     for row in rows:
         revision = row['revision']
         if revision is None and not row['input_id'] and not row['boundary']:
@@ -74,6 +77,11 @@ def attach_receipts(db, messages):
                    origin=row['origin'], position=row['position'], queue_status=row['queue_status'],
                    title=row['session_name'] or (None if row['boundary'] else row['display_title']),
                    summary=None if row['boundary'] else row['summary'])
+        if row['expired']:
+            # 只保留本会话派发时的标题和回执身份，不返回成果、提问、目录或 Worker 正文。
+            ref.update(title=None if row['boundary'] else row['display_title'], summary=None)
+            ids[row['id']].update(blocks_version=1, space='main', session_id=row['session_id'], blocks=[ref])
+            continue
         # Preserve the question on its own receipt, even after the worker resumes.
         if row['question']:
             ref['question'] = question_view(row['question'])

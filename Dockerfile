@@ -12,3 +12,10 @@ RUN python -c 'import openpyxl,pandas,reportlab,pypdf,pdfplumber,pytesseract,pdf
 RUN pip install --no-cache-dir python-docx==1.2.0 && python -c 'import docx' \
     && apt-get update && apt-get install -y --no-install-recommends fonts-wqy-zenhei \
     && rm -rf /var/lib/apt/lists/*
+RUN pip install --no-cache-dir python-pptx==1.0.2 \
+    && python -c 'from pptx import Presentation; from io import BytesIO; p=Presentation(); p.slides.add_slide(p.slide_layouts[0]); b=BytesIO(); p.save(b); assert len(Presentation(b).slides)==1'
+RUN apt-get -o Acquire::Retries=2 update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends libreoffice-impress \
+    && rm -rf /var/lib/apt/lists/* \
+    && python -c 'from pptx import Presentation; p=Presentation(); p.slides.add_slide(p.slide_layouts[0]); p.save("/tmp/check.pptx")' \
+    && soffice -env:UserInstallation=file:///tmp/check-profile --headless --convert-to pdf --outdir /tmp /tmp/check.pptx \
+    && test -s /tmp/check.pdf && rm -rf /tmp/check-profile /tmp/check.pptx /tmp/check.pdf

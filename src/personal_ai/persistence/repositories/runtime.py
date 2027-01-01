@@ -1883,6 +1883,13 @@ class RuntimeStore:
             return latest is not None and json.loads(latest['detail'])['digest'] != digest
         return previous is not None or bool(content)
 
+    def office_drafts(self, task_id, detail, *, db=None):
+        from .work_snapshot import superseded_office_snapshots
+        if not detail.get('task_revision'):
+            return set()
+        with (self.store.session() if db is None else nullcontext(db)) as db:
+            return superseded_office_snapshots(db, task_id, detail['task_revision'])
+
     def carried_deliveries(self, task_id, detail, *, db=None):
         """Only earlier files verified as part of this completed input can be published."""
         if 'delivery_boundary' not in detail:
@@ -2590,6 +2597,15 @@ class RuntimeStore:
                     raw, manifest, failure = capture_script_outputs(script_output_root, validate_delivery=True)
                 else:
                     raw, manifest, failure = None, [], 'script_output_permission_inactive'
+                if raw is not None and call['task_id'] in self.office_grants:
+                    # 办公容器跨多次命令复用 /outputs。回读校验不应再次发布同一份快照。
+                    boundary = self.latest_input_detail(call['session_id'], db=db).get('through_artifact')
+                    previous = db.execute("""SELECT s.sha256 FROM runtime_script_snapshots s
+                        JOIN runtime_artifacts a ON a.id=s.artifact_id
+                        WHERE a.session_id=? AND a.task_id=? AND a.id>? AND a.status IN ('ready','accepted')
+                        ORDER BY a.id DESC LIMIT 1""", (call['session_id'], call['task_id'], boundary)).fetchone()
+                    if previous and previous[0] == sha256(raw).hexdigest():
+                        raw = None
                 if raw is not None:
                     digest = sha256(raw).hexdigest()
                     artifact = self._record_artifact(db, call['task_id'], call['session_id'],
@@ -3435,7 +3451,10 @@ class RuntimeStore:
                 AND type='project_artifact_archived' ORDER BY id""", (task_id,))} if files else {}
             states = archive_states(db, [task_id]) if files else {}
             deliveries = {}
+            drafts = self.office_drafts(task_id, detail, db=db) if len(files) > 1 else set()
             for row in files:
+                if row['id'] in drafts:
+                    continue
                 state, _ = states.get((task_id, row['id']), ('generated', None))
                 display = row['file_path'] or archived.get(row['id'])
                 name = Path(display).name if display else f"产物 #{row['id']}"

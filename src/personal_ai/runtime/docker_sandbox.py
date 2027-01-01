@@ -29,18 +29,25 @@ class SandboxResult:
     truncated: bool
 
 
+@dataclass
+class _Lease:
+    status: str = 'warming'
+    deadline: float | None = None
+
+
 class DockerSandbox:
-    """一个 Runtime 共用一个队列。执行阶段退出时释放名额和容器。"""
+    """容器与执行回合一一对应；仅启动恢复和遗留资源清理需要互斥。"""
 
     def __init__(self, image: str, *, state: Path, office_image: str | None = None):
         self.office_image = office_image
-        self._status = 'standby'
-        self._deadline = None
+        self._leases: dict[str, _Lease] = {}
+        self._unavailable = False
         self.image = image
         self._owner_label = 'org.outpost.sandbox-owner=' + sha256(os.fsencode(state.resolve())).hexdigest()
         self._checked_previous_containers = False
-        self._slot = asyncio.Lock()
-        self._cleanup_pending = None
+        self._slots = asyncio.BoundedSemaphore(2)
+        self._recovery = asyncio.Lock()
+        self._cleanup_pending: set[str] = set()
 
     @classmethod
     def from_environment(cls, *, state: Path):
@@ -53,28 +60,37 @@ class DockerSandbox:
         return cls(os.environ.get('OUTPOST_SANDBOX_IMAGE_ID') or DEFAULT_IMAGE_ID, state=state, office_image=office)
 
     def status(self):
+        states = {lease.status for lease in self._leases.values()}
+        status = next((s for s in ('running', 'warming', 'warm', 'releasing') if s in states),
+                      'unavailable' if self._unavailable or self._cleanup_pending else 'standby')
+        deadlines = [lease.deadline for lease in self._leases.values() if lease.deadline is not None]
         remaining = None
-        if self._status == 'warm' and self._deadline is not None:
-            remaining = max(0, math.ceil(self._deadline - asyncio.get_running_loop().time()))
-        return {'status': self._status, 'idle_seconds': IDLE_SECONDS, 'remaining_seconds': remaining}
+        if status == 'warm' and deadlines:
+            remaining = max(0, math.ceil(max(deadlines) - asyncio.get_running_loop().time()))
+        return {'status': status, 'idle_seconds': IDLE_SECONDS, 'remaining_seconds': remaining}
 
     @asynccontextmanager
     async def _lease(self, authorize, image):
-        async with self._slot:
+        async with self._slots:
             if not authorize():
                 raise SandboxError('任务命令授权已失效')
-            self._status = 'warming'
+            name = 'outpost-task-' + uuid4().hex
+            self._leases[name] = _Lease()
             try:
                 if not re.fullmatch(r'sha256:[a-f0-9]{64}', image):
                     raise SandboxError('沙箱必须使用固定的本地 Docker 镜像 ID')
-                yield
+                async with self._recovery:
+                    if not self._checked_previous_containers:
+                        await self._recover_containers()
+                    # 已创建但尚未退出的其他回合不属于遗留容器。
+                    for orphan in self._cleanup_pending.difference(self._leases):
+                        await self._remove(orphan)
+                yield name
             except (SandboxError, OSError, TimeoutError):
-                self._status = 'unavailable'
+                self._unavailable = True
                 raise
             finally:
-                self._deadline = None
-                if self._status != 'unavailable':
-                    self._status = 'standby'
+                del self._leases[name]
 
     @staticmethod
     async def _docker(*args, timeout):
@@ -133,16 +149,10 @@ class DockerSandbox:
         image = self.office_image if office else self.image
         if not image:
             raise SandboxError('未配置办公镜像，请先运行 docker-deploy.sh')
-        async with self._lease(authorize, image):
-            if not self._checked_previous_containers:
-                await self._recover_containers()
-            if self._cleanup_pending is not None:
-                await self._remove(self._cleanup_pending)
+        async with self._lease(authorize, image) as name:
             if not authorize():
                 raise SandboxError('任务命令授权已失效')
-            self._status = 'warming'
-            name = 'outpost-task-' + uuid4().hex
-            self._cleanup_pending = name
+            self._cleanup_pending.add(name)
             try:
                 # 等创建请求收尾再处理取消，避免删除先于创建到达 Docker。
                 creation = asyncio.create_task(self._docker(
@@ -159,14 +169,15 @@ class DockerSandbox:
                     await _settle(creation)
                     raise
                 except FileNotFoundError as error:
-                    self._cleanup_pending = None
+                    self._cleanup_pending.discard(name)
                     raise SandboxError('未找到本机 Docker 客户端') from error
                 self._require_success(created, '创建')
                 self._require_success(await self._docker('container', 'start', name, timeout=20), '启动')
-                self._status = 'warm'
+                self._leases[name].status = 'warm'
+                self._unavailable = False
                 yield _Phase(self, name, authorize)
             finally:
-                if self._cleanup_pending is not None:
+                if name in self._cleanup_pending:
                     removal = asyncio.create_task(self._remove(name))
                     try:
                         await asyncio.shield(removal)
@@ -191,11 +202,12 @@ class DockerSandbox:
             raise SandboxError(f'{action}任务容器失败：{result.output.strip()}')
 
     async def _remove(self, name):
-        self._status = 'releasing'
+        if name in self._leases:
+            self._leases[name].status = 'releasing'
         result = await self._docker('container', 'rm', '--force', name, timeout=20)
         if result.exit_code and f'No such container: {name}' not in result.output:
             self._require_success(result, '清理')
-        self._cleanup_pending = None
+        self._cleanup_pending.discard(name)
 
 
 class _Phase:
@@ -207,6 +219,9 @@ class _Phase:
         self._failed = False
         self._lock = asyncio.Lock()
 
+    def set_idle_deadline(self, deadline):
+        self._sandbox._leases[self._name].deadline = deadline
+
     async def run(self, argv: Sequence[str], *, timeout: float = 120, authorize=None, on_started=None):
         if (isinstance(argv, (str, bytes)) or not argv
                 or any(not isinstance(arg, str) or '\x00' in arg for arg in argv)
@@ -214,13 +229,15 @@ class _Phase:
                 or not 0 < timeout <= 120):
             raise ValueError('任务命令或超时无效')
         async with self._lock:
-            if self._failed or self._remaining <= 0 or self._sandbox._cleanup_pending != self._name:
+            if self._failed or self._remaining <= 0 or self._name not in self._sandbox._leases or self._name not in self._sandbox._cleanup_pending:
                 raise SandboxError('执行阶段已经结束')
             if not (authorize or self._authorize)():
                 raise SandboxError('任务命令授权已失效')
             loop = asyncio.get_running_loop()
             started = loop.time()
-            self._sandbox._status = 'running'
+            lease = self._sandbox._leases[self._name]
+            lease.status = 'running'
+            lease.deadline = None
             if on_started is not None:
                 on_started()
             try:
@@ -234,8 +251,8 @@ class _Phase:
                 raise
             finally:
                 self._remaining -= loop.time() - started
-                if self._sandbox._status == 'running':
-                    self._sandbox._status = 'warm'
+                if lease.status == 'running':
+                    lease.status = 'warm'
 
 
 class DockerSandboxTurn:
@@ -292,7 +309,7 @@ class DockerSandboxTurn:
                 self._failed = True
                 await self._release()
                 raise
-            self._sandbox._deadline = loop.time() + self.idle_seconds
+            self._phase.set_idle_deadline(loop.time() + self.idle_seconds)
             self._idle = asyncio.create_task(self._release_when_idle())
             return result
 

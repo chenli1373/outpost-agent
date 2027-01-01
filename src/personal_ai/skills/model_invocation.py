@@ -139,8 +139,11 @@ class SkillInvocation:
         # Only reuse the frozen catalog's display text. Loading still verifies the current binding.
         if self._listing is not None:
             return self._listing
-        description = ['仅在任务需要时按名称加载当前项目固定的 Skill 正文。工具权限仍须经过任务授权。',
+        description = ['按任务需要加载下列 Skill。任务匹配时先加载再操作；转换文件时可分别加载输入和输出所需的 Skill。工具权限仍须经过任务授权。',
                        '遇到分页提示时使用相同名称和参数，将 offset 设为提示值继续读取。']
+        for name, item in self.catalog.items():
+            if name in self._offered and item.get('recommendation'):
+                description.append(f'本轮优先加载 {name}：{item["recommendation"]}。')
         selection = self.task['model_selection'] or {}
         context_window = selection.get('context_window', selection.get('skill_listing_context_window'))
         remaining = context_window // 100 if context_window is not None else 4096

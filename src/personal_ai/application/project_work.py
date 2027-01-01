@@ -179,6 +179,11 @@ class ProjectWork:
         return hits[0] if len(hits) == 1 else None
 
     @staticmethod
+    def has_prior_anchor(prompt):
+        """附件是明确的材料来源；重复描述同一个主题不是历史任务引用。"""
+        return bool(re.search(_RECENT + r'|[#＃][1-9]\d*|之前|上次|先前|原来|原任务|那个任务|继续|接着|补充|追加|重做|重新|再用|改为|改成|换成|替换|重试', prompt))
+
+    @staticmethod
     def refers_back(prompt):
         return bool(re.search(_RECENT, prompt) and not re.search(r'[#＃][0-9]', prompt) and not _file_topics(prompt))
 
