@@ -536,6 +536,10 @@ class WorkConfirmation:
         return proposal['prompt'], expected
 
 
+class ChoiceInvalidated(StateConflict):
+    """所有候选依赖的共同输入已失效，不能再重试选择。"""
+
+
 class WorkChoice:
     """把补充、引用、派生的目标选择绑定到原操作，选择本身不产生新委托。"""
 
@@ -610,11 +614,18 @@ class WorkChoice:
         if not selected or self.digest(selected) != expected:
             raise StateConflict('原任务已变化或不再可见，请重新核对后再提交。')
         # 只从原委托恢复材料，不能把点击卡片时的新输入或其他分项的材料带入。
-        paths = ProjectWork.operation_references(proposal, json.loads(row['refs'] or '[]'))
-        if paths or items.get('reference_digest'):
-            if (self.channel != 'desktop' or not paths or
-                    self.digest([self.file_identity(path) for path in paths]) != items.get('reference_digest')):
-                raise StateConflict('原附件已变化或无法核对，请重新选择材料并发送。')
+        try:
+            paths = ProjectWork.operation_references(proposal, json.loads(row['refs'] or '[]'))
+            if paths or items.get('reference_digest'):
+                if (self.channel != 'desktop' or not paths or
+                        self.digest([self.file_identity(path) for path in paths]) != items.get('reference_digest')):
+                    raise StateConflict('原附件已变化或无法核对，请重新选择材料并发送。')
+        except StateConflict as error:
+            # 与成功派发竞争同一个一次性选择，不能覆盖已执行的回执。
+            with self.records.store.session() as db:
+                self.consume(db, proposal, selected)
+                self.records.resolve_dispatch(self.receipt, 'rejected', '原材料已失效，未执行。', db=db)
+            raise ChoiceInvalidated(str(error)) from error
         return proposal, selected, items['artifact_boundary'], paths
 
     def consume(self, db, proposal, selected):

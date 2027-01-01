@@ -95,7 +95,7 @@ from ...application import dream_dialogue, personal_controls
 from ...application.conversation_hardening import (ConversationLedger, ExecutionAdmission, ForegroundExecutionRegistry, make_request,
                                                     resolve_target, normalize_request_id)
 from ...persistence.repositories import work_dreams, companion_dreams, companion_access
-from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, ATTENTION, DISPLAY_POLICIES, PRIORITY_ACTIONS, WorkChoice, WorkConfirmation, work_failure_message, workspace_rows, preview as work_progress_preview
+from ...application.work_progress import ACTIONS as WORK_PROGRESS_ACTIONS, ATTENTION, DISPLAY_POLICIES, PRIORITY_ACTIONS, ChoiceInvalidated, WorkChoice, WorkConfirmation, work_failure_message, workspace_rows, preview as work_progress_preview
 from ...application.proactive_chat import DraftMemoryRestricted, generate_proactive_chat, require_draft_access, work_preview_text
 from ...persistence.repositories.proactive_chat import ProactiveChatRecords, StaleQuestion
 from ...domain.questions import QUESTION_BLOCKERS, model_question
@@ -7304,7 +7304,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         f'回执 #{receipt} 已绑定任务 #{result["task_id"]}。')
                 except (StateConflict, HTTPException) as error:
                     text = str(error.detail if isinstance(error, HTTPException) else error)
-                    result = dict(started=False, status='rejected', message=text)
+                    status = 'invalidated' if isinstance(error, ChoiceInvalidated) else 'rejected'
+                    result = dict(started=False, status=status, message=text)
                 reply = proactive.record_control_history(request.prompt, text, session_id=bound_owner)
                 return {'message_id': reply['reply_message_id'], **reply_history(bound_owner),
                         'work_task': dict(result, receipt=receipt, operation_id=operation),
