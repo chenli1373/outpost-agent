@@ -126,6 +126,15 @@ class ProjectWork:
             operation['attachment_indices'] = sorted(indices)
 
     @staticmethod
+    def operation_references(operation, references):
+        if 'kind' not in operation or not references:
+            return tuple(references)
+        indices = operation.get('attachment_indices')
+        if indices is None or any(type(i) is not int or not 1 <= i <= len(references) for i in indices):
+            raise StateConflict('无法核对本项的附件，请重新选择材料。')
+        return tuple(references[i - 1] for i in indices)
+
+    @staticmethod
     def operation_input(operation):
         return '\n'.join(operation[key] for key in ('shared_prefix', 'fragment', 'shared_suffix')
                          if operation.get(key))

@@ -4371,11 +4371,6 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             project = project_work()
             action, target = route['action'], route.get('target', '').strip()
             batch_item = route if 'kind' in route else None
-            if batch_item and references:
-                indices = batch_item.get('attachment_indices')
-                if indices is None or any(not 1 <= i <= len(references) for i in indices):
-                    raise StateConflict('无法核对本项的附件，请重新选择材料。')
-                references = tuple(references[i - 1] for i in indices)
             source = None
             workspace = (route.get('workspace') or '').strip()
             local_text = prompt if wechat_generation is None else None
@@ -7296,12 +7291,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 pending = WorkChoice(proactive, choice_channel, bound_owner, receipt)
                 operation = f'dispatch:{receipt}'
                 try:
-                    proposal, selected, boundary = pending.resolve(number)
+                    if request.references:
+                        raise StateConflict('选择任务时不能替换原附件，请单独发送新要求。')
+                    proposal, selected, boundary, references = pending.resolve(number)
                     result = await start_direct_work(ProjectWork.operation_input(proposal), proposal,
                         receipt=receipt, entry='wechat' if wechat_generation is not None else request.entry,
                         request_id=operation, original_tasks=[selected], artifact_boundary=boundary, aliases=snapshot[2],
                         session_permission=proactive.session_permission_mode(bound_owner),
-                        wechat_generation=wechat_generation, choice=pending, selected=selected, references=request.references)
+                        wechat_generation=wechat_generation, choice=pending, selected=selected, references=references)
                     acknowledgement = ('已选定来源，已单独创建新任务。' if result.get('source') else '已选择，要求已交给原任务。')
                     text = result.get('message') or (acknowledgement if card else
                         f'回执 #{receipt} 已绑定任务 #{result["task_id"]}。')
@@ -7379,6 +7376,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if request.references and (is_proactive or wechat_generation is not None or request.entry != 'desktop'):
                 raise StateConflict('请在电脑总会话中引用文档。')
             reference_names = [Path(path).name for path in request.references]
+            reference_ids = {path: WorkChoice.file_identity(path) for path in request.references}
             origin = proactive.user_activity(reference_names=reference_names,
                 content=content, proactive_session=is_proactive, image_count=len(request.images),
                 create_proactive_session=wechat_generation is not None and is_proactive,
@@ -7502,6 +7500,9 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                 message = proposal.get('dependency_error') or f'请明确第 {item["position"]} 项的要求和目标，尚未执行。'
                                 result = dict(started=False, status='waiting', message=message)
                             else:
+                                references = ProjectWork.operation_references(proposal, request.references)
+                                if any(WorkChoice.file_identity(path) != reference_ids[path] for path in references):
+                                    raise StateConflict('原附件已变化，请重新选择材料并发送。')
                                 result = await start_direct_work(
                                     fragment, proposal, receipt=receipt, request_id=item['operation_id'],
                                     skill_version=request.skill_version,
@@ -7509,13 +7510,14 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                     original_tasks=original_tasks, artifact_boundary=artifact_boundary, aliases=snapshot[2],
                                     entry='wechat' if wechat_generation is not None else request.entry,
                                     session_permission=proactive.session_permission_mode(bound_owner),
-                                    wechat_generation=wechat_generation, references=request.references)
+                                    wechat_generation=wechat_generation, references=references)
                         except (StateConflict, HTTPException) as error:
                             result = dict(started=False, status='rejected',
                                           message=str(error.detail if isinstance(error, HTTPException) else error))
                         if choices := result.pop('choices', None):
                             WorkChoice(proactive, choice_channel, bound_owner, receipt).offer(
-                                proposal, choices, artifact_boundary, result['message'])
+                                proposal, choices, artifact_boundary, result['message'],
+                                reference_digest=WorkChoice.digest([reference_ids[p] for p in references]) if references else None)
                             result['status'] = 'waiting'
                         elif result.get('started') is False:
                             proactive.resolve_dispatch(receipt, result.setdefault('status', 'waiting'), result['message'])

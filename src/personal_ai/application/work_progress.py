@@ -9,6 +9,7 @@ import json
 
 from .conversation_hardening import ConversationLedger
 from .work_rules import project_directory
+from .project_work import ProjectWork
 from ..adapters.pi.runner import provider_failure_message
 from ..persistence.database import StateConflict
 from ..persistence.repositories.work_outcome import failure_detail
@@ -565,14 +566,24 @@ class WorkChoice:
                       WHERE b.request_id=o.request_id AND b.receipt!=o.receipt)""", (owner,)).fetchone()
         return (row[0], int(match[1])) if row else None
 
-    def offer(self, proposal, candidates, artifact_boundary, message):
+    @staticmethod
+    def file_identity(path):
+        # 与桌面选择器核对同一组文件属性，不读正文、不为待选择项提前授权。
+        try:
+            info = Path(path).lstat()
+        except (ValueError, OSError) as error:
+            raise StateConflict('原附件已不可用，请重新选择文件。') from error
+        return (path, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+    def offer(self, proposal, candidates, artifact_boundary, message, *, reference_digest=None):
         # 不把目录、目标全文等私有内容复制进等待表。
         tasks = {str(row['id']): self.digest(row) for row in candidates}
         with self.records.store.session() as db:
             db.execute('BEGIN IMMEDIATE')
             self.records.resolve_dispatch(self.receipt, 'waiting', message, db=db)
             self.ledger.record_pending(context_id=self.key, owner=self.channel, conversation_id=self.owner,
-                kind='choice', candidates={'tasks': tasks, 'artifact_boundary': artifact_boundary},
+                kind='choice', candidates={'tasks': tasks, 'artifact_boundary': artifact_boundary,
+                                           'reference_digest': reference_digest},
                 prompt_digest=self.digest(proposal), expected_revision=str(self.receipt),
                 source_message_id=str(self.receipt), candidate_snapshot_digest=self.digest(tasks), db=db)
 
@@ -585,8 +596,9 @@ class WorkChoice:
         if not expected:
             raise StateConflict('请选择原回执列出的任务，尚未执行。')
         with self.records.store.session() as db:
-            row = db.execute("""SELECT o.proposal FROM work_dispatch_operations o
-                JOIN main_conversation_messages m ON m.id=o.receipt
+            row = db.execute("""SELECT o.proposal,json_extract(d.request_json,'$.previous_context.references') AS refs
+                FROM work_dispatch_operations o JOIN main_conversation_messages m ON m.id=o.receipt
+                LEFT JOIN conversation_decisions d ON d.request_id=o.request_id AND d.entry='desktop'
                 WHERE o.receipt=? AND o.status='waiting' AND m.session_id=? AND m.source='reply'""",
                 (self.receipt, self.owner)).fetchone()
         proposal = json.loads(row['proposal']) if row else None
@@ -597,7 +609,13 @@ class WorkChoice:
                          if row['id'] == task_id), None)
         if not selected or self.digest(selected) != expected:
             raise StateConflict('原任务已变化或不再可见，请重新核对后再提交。')
-        return proposal, selected, items['artifact_boundary']
+        # 只从原委托恢复材料，不能把点击卡片时的新输入或其他分项的材料带入。
+        paths = ProjectWork.operation_references(proposal, json.loads(row['refs'] or '[]'))
+        if paths or items.get('reference_digest'):
+            if (self.channel != 'desktop' or not paths or
+                    self.digest([self.file_identity(path) for path in paths]) != items.get('reference_digest')):
+                raise StateConflict('原附件已变化或无法核对，请重新选择材料并发送。')
+        return proposal, selected, items['artifact_boundary'], paths
 
     def consume(self, db, proposal, selected):
         row = self.ledger.consume_pending(self.key, expected_revision=str(self.receipt), db=db)
