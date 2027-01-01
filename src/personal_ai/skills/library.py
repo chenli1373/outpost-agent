@@ -15,7 +15,7 @@ from ..artifacts.delivery_validation import OFFICE_PACKAGES
 from ..adapters.git_worktrees import git_worktrees, is_git_marker
 from ..persistence.database import StateConflict
 from . import identity as identities
-from .github import github_skill
+from .github import github_skill, github_updates, repository_name
 from .install_directory import InstallDirectory
 from .names import qualified_alias, repository_namespace
 from .loader import SkillFormatError, parse
@@ -126,8 +126,6 @@ class SkillLibrary:
         self.store = store
         self._catalog_index = {}
         self.install_directory = InstallDirectory(install_root) if install_root is not None else None
-        if self.install_directory is not None:
-            self.install_directory.migrate_repository_layout()
         initialize_version_tables(store)
         with store.session() as db:
             db.executescript(f'''
@@ -218,8 +216,23 @@ class SkillLibrary:
                           SELECT version,source,created_at FROM skill_installations''')
             if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='skill_package_files'").fetchone():
                 self._migrate_installed_files(db)
+        if self.install_directory is not None:
+            self._migrate_repository_paths()
         self._migrate_personal_pairs()
         self._migrate_local_external_layout()
+
+    def _migrate_repository_paths(self):
+        # 历史来源已存入 skill_install_sources；只同步安装位置，包括已卸载的归档。
+        shared = self.install_directory
+        with shared.locked(), self.store.session() as db:
+            locations = shared.migrate_repository_layout()
+            for repository, namespace in locations.items():
+                db.execute("""UPDATE skill_installations SET source=json_set(source,
+                    '$.storage_namespace', ?, '$.install_path', ? || substr(json_extract(source,'$.install_path'), ?))
+                    WHERE json_extract(source,'$.kind')='github' AND json_extract(source,'$.repository')=?
+                      AND instr(json_extract(source,'$.install_path'), ?) = 1""",
+                    (namespace, namespace, len(repository.replace('/', '--')) + 1,
+                     repository, repository.replace('/', '--') + '/'))
 
     def _migrate_local_external_layout(self):
         """Move legacy local external installs into the shared managed layout.
@@ -374,6 +387,49 @@ class SkillLibrary:
             return self.install_directory.publish(source, candidates, selected, package,
                 register=lambda package, source: self._register_shared(package, source, alias), alias=alias)
 
+    def update_repository(self, repository, commit, versions):
+        """只更新确认过的已安装项。下载不持目录锁，发布前重新核对全部目标。"""
+        repository = repository_name(repository)
+        directory = self.install_directory
+        if not directory or not versions or len(set(versions)) != len(versions):
+            raise StateConflict('请选择已安装仓库中不重复的版本')
+        with self.store.session() as db:
+            active = {row['version'] for row in self._default_versions(db)}
+            if not active.issuperset(versions):
+                raise StateConflict('仓库安装清单已变化，请刷新并核对目标版本')
+            installed = [self._detail(db, version, identity_only=True) for version in versions]
+        targets = []
+        for item in installed:
+            source = item['source']
+            if (source.get('kind') != 'github' or source.get('repository') != repository
+                    or not source.get('install_path') or item['category'] != 'external'):
+                raise StateConflict('所选版本不属于该 GitHub 仓库')
+            targets.append({'name': source['name'], 'path': source['path']})
+        source, candidates, packages = github_updates(repository, commit, targets)
+        results = []
+        with directory.locked():
+            with self.store.session() as db:
+                if not {row['version'] for row in self._default_versions(db)}.issuperset(versions):
+                    raise StateConflict('仓库安装清单已变化，请刷新并核对目标版本')
+            paths = set(item['source']['install_path'] for item in installed)
+            selected_paths = (path for path in directory.paths() if path.relative_to(directory.root).as_posix() in paths)
+            current = {self._shared_locator(meta): package.digest for _, package, meta in directory.entries(selected_paths)
+                       if meta.get('repository') == repository and meta.get('kind') == 'github'}
+            if any(current.get(self._shared_locator(item['source'])) != item['digest'] for item in installed):
+                raise StateConflict('仓库安装内容已变化，请重新核对更新版本')
+            for item, (selected, package) in zip(installed, packages, strict=True):
+                result = {'previous': item['version'], 'name': selected['name']}
+                try:
+                    metadata = source | {'license': package.document.metadata.get('license')}
+                    updated = directory.publish(metadata, candidates, selected, package, register=self._register_shared)
+                    result.update(version=updated['version'], changed=item['version'] != updated['version'])
+                except (StateConflict, SkillFormatError) as error:
+                    result.update(error=str(error))
+                except OSError:
+                    result.update(error='无法写入安装目录，请检查权限和可用空间')
+                results.append(result)
+        return {'repository': repository, 'commit': commit, 'items': results}
+
     def _visible_versions(self, items, current, *, pinned=False):
         if self.install_directory is None or not items:
             return items
@@ -440,7 +496,6 @@ class SkillLibrary:
 
     def change_repository(self, repository, versions, *, restore):
         """按已核对的完整版本集合操作，目录锁覆盖数据库提交和文件回滚。"""
-        from .github import repository_name
         repository = repository_name(repository)
         directory = self.install_directory
         if not directory or not versions:
@@ -782,6 +837,8 @@ class SkillLibrary:
             for name, aliases in local_names.items():
                 if len(aliases) == 1 and name not in catalog and name not in claimed_names:
                     catalog[name] = catalog.pop(aliases[0])
+        for name, item in catalog.items():
+            item.update(qualified_alias=name, available=True)
         return catalog
 
     def model_document(self, project_digest, version, *, require_bound=False):
@@ -987,6 +1044,12 @@ class SkillLibrary:
         issues = {'skill_directories_with_invalid_names': [],
                   'skill_entries_with_invalid_declared_names': [],
                   'skill_entries_with_invalid_metadata': []}
+        if self.install_directory:
+            with self.install_directory.locked():
+                pending = [path.name for path in self.install_directory.paths()
+                           if path.parent == self.install_directory.root and (path / 'SKILL.md').is_file()]
+                if pending:
+                    issues['skill_sources_pending_confirmation'] = pending
         self.discover_local_sources(issues=issues)
         roots, repository_root = self._project_roots(project_key)
         if roots:

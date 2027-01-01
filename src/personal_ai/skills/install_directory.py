@@ -148,26 +148,34 @@ class InstallDirectory:
                 raise
 
     def migrate_repository_layout(self):
-        """Normalize legacy repository folders without guessing any source identity."""
-        with self.locked():
-            for current in tuple(sorted(self.root.iterdir())):
-                if not _directory(current):
-                    continue
-                manifest = _json(current / 'repository.json')
-                repository = manifest.get('repository')
-                desired_name = repository_namespace(repository)
-                if not desired_name or current.name == desired_name:
-                    continue
-                target = self.root / desired_name
-                if target.exists() or target.is_symlink():
-                    target_manifest = _json(target / 'repository.json')
-                    if target_manifest.get('repository') != repository:
-                        continue  # 不同仓库规范名相同，保留已分配的稳定目录。
-                    # Do not silently merge two independently managed trees.
+        """调用方持有根目录锁。只移动已知旧命名；重启时仍能修复未同步的数据库路径。"""
+        locations = {}
+        for current in sorted(self.root.iterdir()):
+            if not _directory(current) or current.name.startswith('.'):
+                continue
+            manifest = _json(current / 'repository.json')
+            repository = manifest.get('repository')
+            desired_name = repository_namespace(repository)
+            if not desired_name or manifest.get('url') != f'https://github.com/{repository}':
+                continue
+            if current.name == desired_name:
+                locations[repository] = desired_name
+                continue
+            if current.name != repository.replace('/', '--'):
+                continue
+            target = self.root / desired_name
+            if target.exists() or target.is_symlink():
+                if _json(target / 'repository.json').get('repository') == repository:
                     raise StateConflict(f'Skill 仓库存在重复安装目录：{current.name} 和 {target.name}')
-                current.rename(target)
-                manifest['storage_namespace'] = desired_name
-                _write_json(target / 'repository.json', manifest)
+                continue
+            current.rename(target)
+            try:
+                _write_json(target / 'repository.json', manifest | {'storage_namespace': desired_name})
+            except BaseException:
+                target.rename(current)
+                raise
+            locations[repository] = desired_name
+        return locations
 
     def _archive(self, directory):
         parent = directory.parent / '.archive'
@@ -460,7 +468,7 @@ class InstallDirectory:
                     package = SkillPackage(tuple(item for item in package.files if item.path != 'provenance.json'))
                     if meta.get('content_sha256') != package.digest:
                         raise StateConflict('安装包资源缺失或内容已变化，摘要与安装记录不符')
-                    meta = meta | {'install_path': relative}
+                    meta = meta | {'install_path': relative, 'storage_namespace': directory.parent.name}
                 elif meta.get('kind') == 'local' and directory.parent != self.root:
                     if meta.get('install_path') != relative:
                         raise StateConflict('Skill 来源或目录与安装记录不符')
@@ -470,12 +478,8 @@ class InstallDirectory:
                     if meta.get('content_sha256') != package.digest:
                         raise StateConflict('安装包资源缺失或内容已变化，摘要与安装记录不符')
                     meta = meta | {'install_path': relative}
-                elif directory.parent == self.root and not meta.get('repository'):
-                    name = package.document.metadata.get('name', directory.name)
-                    if not isinstance(name, str) or not NAME.fullmatch(name):
-                        raise StateConflict('Skill 来源或目录与安装记录不符')
-                    meta = {'kind': 'filesystem', 'name': name, 'install_path': relative,
-                            'content_sha256': package.digest}
+                elif directory.parent == self.root:
+                    raise StateConflict('Skill 来源待确认，请从原仓库安装或明确导入本地目录')
                 else:
                     raise StateConflict('Skill 来源信息缺失或损坏')
                 yield directory, package, meta

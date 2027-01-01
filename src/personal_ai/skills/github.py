@@ -122,33 +122,56 @@ def _package(archive, members, selected, candidates):
     return SkillPackage(tuple(files))
 
 
-def github_skill(repository, *, skill=None, ref='HEAD'):
+def _github_packages(repository, *, targets, ref):
     repository = repository_name(repository)
     if not isinstance(ref, str) or not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._/-]{0,199}', ref) or any(
             part in {'', '.', '..'} for part in ref.split('/')):
         raise StateConflict('GitHub ref 无效')
     deadline = monotonic() + 75
     try:
-        # 只解析提交号，避免为固定版本下载整个提交的文件差异。
-        commit = _get(f'https://api.github.com/repos/{repository}/commits/{quote(ref, safe="")}',
-                      128, deadline, accept='application/vnd.github.sha').decode('ascii').strip()
-        if not isinstance(commit, str) or not SHA.fullmatch(commit) or (SHA.fullmatch(ref) and ref != commit):
-            raise StateConflict('GitHub 未返回有效的提交号')
+        # 已确认的完整提交号直接取固定归档；仅对分支和标签查询一次提交号。
+        commit = ref
+        if not SHA.fullmatch(ref):
+            commit = _get(f'https://api.github.com/repos/{repository}/commits/{quote(ref, safe="")}',
+                          128, deadline, accept='application/vnd.github.sha').decode('ascii').strip()
+            if not SHA.fullmatch(commit):
+                raise StateConflict('GitHub 未返回有效的提交号')
         with ZipFile(BytesIO(_get(f'https://codeload.github.com/{repository}/zip/{commit}', MAX_PACKAGE_BYTES, deadline))) as archive:
+            if archive.comment != commit.encode('ascii'):
+                raise StateConflict('GitHub 归档与确认的提交号不一致')
             members = _members(archive)
             candidates = _scan(archive, members)
             source = {'kind': 'github', 'repository': repository, 'url': f'https://github.com/{repository}',
                       'storage_namespace': repository_namespace(repository), 'commit': commit}
-            if skill is None:
-                return source, candidates, None, None
-            matches = [item for item in candidates if skill in (item['name'], item['path'])]
-            if len(matches) != 1:
-                choices = '、'.join(f"{item['name']} ({item['path']})" for item in candidates)
-                raise StateConflict(f'未找到唯一的 Skill，请指定候选名称或仓库路径：{choices}')
-            selected = matches[0]
-            package = _package(archive, members, selected, candidates)
-            return source | {'license': package.document.metadata.get('license')}, candidates, selected, package
+            packages = []
+            remaining = MAX_PACKAGE_BYTES
+            for target in targets:
+                matches = [item for item in candidates if (item == target if isinstance(target, dict)
+                           else target in (item['name'], item['path']))]
+                if len(matches) != 1:
+                    raise StateConflict(f'仓库中未找到唯一的 Skill：{target}，请重新核对名称和路径')
+                selected = matches[0]
+                package = _package(archive, members, selected, candidates)
+                remaining -= sum(len(file.content) for file in package.files)
+                if remaining < 0:
+                    raise StateConflict('所选 Skill 总大小超出限制，请分批更新')
+                packages.append((selected, package))
+            return source, candidates, packages
     except (OSError, HTTPException, ValueError, KeyError, TypeError, BadZipFile, zlib.error, RuntimeError) as error:
         if isinstance(error, StateConflict):
             raise
         raise StateConflict(f'无法读取 GitHub 仓库 {repository}：{error}') from error
+
+
+def github_skill(repository, *, skill=None, ref='HEAD'):
+    source, candidates, packages = _github_packages(repository, targets=[] if skill is None else [skill], ref=ref)
+    if not packages:
+        return source, candidates, None, None
+    selected, package = packages[0]
+    return source | {'license': package.document.metadata.get('license')}, candidates, selected, package
+
+
+def github_updates(repository, commit, targets):
+    if not SHA.fullmatch(commit) or not targets:
+        raise StateConflict('请选择已核对的仓库提交号和更新版本')
+    return _github_packages(repository, targets=targets, ref=commit)

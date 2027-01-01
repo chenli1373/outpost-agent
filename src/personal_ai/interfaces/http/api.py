@@ -435,6 +435,13 @@ class GitHubSkillSource(BaseModel):
     ref: str = Field(default='HEAD', min_length=1, max_length=200)
 
 
+class UpdateSkillRepository(BaseModel):
+    model_config = {'extra': 'forbid'}
+    repository: str = Field(min_length=3, max_length=250)
+    commit: str = Field(pattern=r'^[0-9a-f]{40}$')
+    versions: list[str] = Field(min_length=1, max_length=100)
+
+
 class InstallGitHubSkill(GitHubSkillSource):
     skill: str = Field(min_length=1, max_length=1024)
     alias: str | None = Field(default=None, min_length=1, max_length=100)
@@ -9517,6 +9524,10 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
     @app.get('/skill-library')
     async def list_installed_skills(include_removed: bool = False):
         return {'items': await asyncio.to_thread(skill_library.list, include_removed=include_removed)}
+
+    @app.post('/skill-repositories/update')
+    async def update_skill_repository(request: UpdateSkillRepository):
+        return await asyncio.to_thread(skill_library.update_repository, **request.model_dump())
 
     @app.post('/skill-repositories/{action}')
     async def change_skill_repository(action: Literal['uninstall', 'restore'], repository: str, versions: list[str]):
