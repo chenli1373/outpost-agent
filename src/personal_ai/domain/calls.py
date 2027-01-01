@@ -64,7 +64,7 @@ NON_PATCHABLE_RUNTIME_REASONS = PI_LOCAL_FAILURE_REASONS | frozenset({
     'provider_quota_exhausted', 'provider_overloaded',
     'provider_protocol', 'provider_error', 'provider_context_limit', 'output_limit', 'context_limit',
     'context_compaction_blocked', 'max_turns',
-    'cancelled', 'tool_result_missing', 'service_stopped', 'reply_commit_failed', 'script_environment_unavailable',
+    'cancelled', 'cancelled_unverified', 'tool_result_missing', 'service_stopped', 'reply_commit_failed', 'script_environment_unavailable',
 })
 
 

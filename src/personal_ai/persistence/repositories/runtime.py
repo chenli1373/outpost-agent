@@ -2450,7 +2450,7 @@ class RuntimeStore:
             self.reconcile_interrupted_model_calls(connection, task_id, session_id)
             return self.reconcile_interrupted_tools(task_id, session_id, db=connection)
 
-    def reconcile_interrupted_tools(self, task_id, session_id, *, db=None):
+    def reconcile_interrupted_tools(self, task_id, session_id, *, db=None, user_cancelled=False):
         now = _now()
         with (self.store.session() if db is None else nullcontext(db)) as db:
             rows = db.execute('''UPDATE runtime_tool_calls
@@ -2467,7 +2467,9 @@ class RuntimeStore:
                                     WHERE task_id=? AND session_id=? AND status='unknown' AND resolution IS NULL
                                     LIMIT 1''', (task_id, session_id)).fetchone()
             if pending:
-                self._finish(db, task_id, session_id, 'awaiting_user', 'tool_result_missing', now)
+                # 明确停止只终止后续执行；不推断在途操作是否生效，不允许自动重放。
+                outcome = ('cancelled', 'cancelled_unverified') if user_cancelled else ('awaiting_user', 'tool_result_missing')
+                self._finish(db, task_id, session_id, *outcome, now)
             return pending is not None
 
     def _capture_permission(self, db, task_id, active):
@@ -4455,6 +4457,12 @@ class RuntimeStore:
             if row is None:
                 raise KeyError((task_id, artifact_id))
             return self._artifact_row(row) | {'content': row['content'].decode('utf-8')}
+
+    def session_finish_reason(self, task_id, session_id):
+        with self.store.session() as db:
+            row = db.execute("""SELECT a.reason FROM runtime_sessions s JOIN runtime_attempts a ON a.id=s.attempt_id
+                WHERE s.task_id=? AND s.id=? AND s.status=a.status""", (task_id, session_id)).fetchone()
+            return row[0] if row else None
 
     def attempts(self, task_id):
         with self.store.session() as db:

@@ -27,7 +27,7 @@ class AgentLoop:
 
     def __init__(self, adapter: ModelAdapter, runtime: RuntimeStore, *, registry=None, permission=None,
                  max_turns=None, max_context_chars=None, before_turn=None, before_dispatch=None, start_slot=None, turn_slot=None,
-                 preserve_on_cancel=None, cancellation_outcome=None, unfinished_text=None,
+                 preserve_on_cancel=None, cancellation_outcome=None, user_cancelled=None, unfinished_text=None,
                  hooks=None, model_budget_factory=None, round_model_ceiling=None):
         self.runtime = runtime
         self.max_turns = max_turns
@@ -36,6 +36,7 @@ class AgentLoop:
         self.model_budget_factory = model_budget_factory
         self.preserve_on_cancel = preserve_on_cancel
         self.cancellation_outcome = cancellation_outcome
+        self.user_cancelled = user_cancelled
         self.before_turn = before_turn
         self.start_slot = start_slot
         self.hooks = hooks or RuntimeHooks()
@@ -293,7 +294,8 @@ class AgentLoop:
         except asyncio.CancelledError:
             if (not (self.preserve_on_cancel and self.preserve_on_cancel())
                     and self.runtime.task(task_id)['status'] in {'running', 'paused'}
-                    and not self.runtime.reconcile_interrupted_tools(task_id, session_id)):
+                    and not self.runtime.reconcile_interrupted_tools(
+                        task_id, session_id, user_cancelled=bool(self.user_cancelled and self.user_cancelled()))):
                 status, reason = self.cancellation_outcome() if self.cancellation_outcome else ('cancelled', 'cancelled')
                 self.runtime.finish(task_id, session_id, status, reason=reason)
             raise

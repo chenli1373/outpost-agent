@@ -148,6 +148,7 @@ class RuntimeService:
         self._suspending = set()
         self._interrupted_jobs = set()
         self._service_stopped_jobs = set()
+        self._user_cancelled_jobs = set()
         self._focused_compactions: dict[int, asyncio.Task] = {}
         self._completed: dict[int, tuple[bool, object]] = {}
         self._resume_events: dict[int, asyncio.Event] = {}
@@ -1316,6 +1317,7 @@ class RuntimeService:
         self._suspending.discard(task_id)
         self._interrupted_jobs.discard(job)
         self._service_stopped_jobs.discard(job)
+        self._user_cancelled_jobs.discard(job)
         self._jobs.pop(task_id, None)
         grant = self.runtime.office_grants.pop(task_id, None)
         if grant:
@@ -1735,6 +1737,7 @@ class RuntimeService:
                 hooks=self.hooks,
                 preserve_on_cancel=lambda: task_id in self._suspending,
                 cancellation_outcome=self._cancellation_outcome,
+                user_cancelled=lambda: asyncio.current_task() in self._user_cancelled_jobs,
                 unfinished_text=partial(self._unfinished_text, task_id) if task['mode'] == 'interactive' else None,
             )
         except asyncio.CancelledError:
@@ -1746,6 +1749,8 @@ class RuntimeService:
             if status in ('running', 'paused'):
                 status = cancel_status
                 self.runtime.finish(task_id, session_id, status, reason=cancel_reason)
+            elif status == 'cancelled':
+                cancel_reason = self.runtime.session_finish_reason(task_id, session_id) or cancel_reason
             self._update_execution_step(task_id, session_id, 'failed', failure=cancel_reason)
             await emit_observation(
                 self.hooks, self.runtime, task_id, session_id, 'task_finished', input_id=input_detail.get('input_id'),
@@ -2437,6 +2442,8 @@ class RuntimeService:
         if not job.cancelling():
             if service_stopping:
                 self._service_stopped_jobs.add(job)
+            else:
+                self._user_cancelled_jobs.add(job)
             job.cancel()
         status, reason = self._cancellation_outcome(job)
 

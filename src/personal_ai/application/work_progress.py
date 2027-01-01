@@ -21,6 +21,7 @@ def work_failure_message(reason):
     """回执和进度共用已核实的 Runtime 原因，不展示原始异常内容。"""
     messages = {
         'cancelled': '已按要求取消，未继续执行。',
+        'cancelled_unverified': '已停止后续工作。停止前有操作已发出，但还没收到结果。请先核对是否生效，系统不会自动重试。',
         'permission_revoked': '任务授权已撤销，已停止后续请求。',
         'permission_expired': '任务授权已过期，已停止后续请求。',
         'project_trust_revoked': '原目录授权已失效，请重新核对目录。',
