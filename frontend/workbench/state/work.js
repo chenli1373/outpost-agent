@@ -186,7 +186,7 @@ const deferredQuestion=task=>task.status==='blocked'&&task.block_reason==='quest
 const workQuestion=task=>task.status==='blocked'&&['user_input_required','question_deferred'].includes(task.block_reason||task.attempts?.at(-1)?.reason);
 const requirementLabel=task=>deferredQuestion(task)?'继续回答':workQuestion(task)?'回答问题':'补充要求';
 const workPhases={
-  deferred:['最近更新','已暂停'],
+  deferred:['最近更新','已暂停'],cancelled:['最近更新','已取消'],
   queued:['排队中','排队中'],dependency:['排队中','等待前置工作'],approval:['等你处理','等待授权'],
   waiting:['等你处理','等待处理'],paused:['等你处理','已暂停'],blocked:['等你处理','需要处理'],
   awaiting_user:['等你处理','等待确认'],failed:['异常','执行失败'],interrupted:['异常','执行中断'],

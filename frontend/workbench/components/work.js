@@ -502,7 +502,8 @@ function paintTaskCard(card) {
   const blocked=task.status==='blocked'&&!needsInput&&!hasInitialAuthorization;
   // 过期后仍用原卡片，仅展示本会话已有回执；绝不请求受限成果或恢复执行权。
   const cause=expired?message.content.split('\n\n').slice(1).join('\n\n'):
-    blocked?task.failure_reason_text:activity.group==='异常'?activity.reason:null;
+    (blocked||task.status==='awaiting_user'||task.block_reason==='cancelled_unverified')?task.failure_reason_text:
+    activity.group==='异常'?activity.reason:null;
   if(cause) {
     const failure=element(card.parentElement,'div','','task-failure message-text');
     failure.rawCause=cause;

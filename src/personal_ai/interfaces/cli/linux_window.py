@@ -281,6 +281,29 @@ def main():
 
         download.connect('decide-destination', choose_destination)
 
+    def script_dialog(_, request):
+        # WebKit 默认标题包含完整页面地址（含本地连接凭据）。不让地址进入窗口标题。
+        kind = request.get_dialog_type()
+        confirm = kind == WebKit2.ScriptDialogType.CONFIRM
+        if kind != WebKit2.ScriptDialogType.ALERT and not confirm:
+            return True  # 工作台不使用文本提示或离开页面确认，默认拒绝。
+        dialog = Gtk.MessageDialog(transient_for=window, modal=True, destroy_with_parent=True,
+                                   message_type=Gtk.MessageType.QUESTION if confirm else Gtk.MessageType.INFO,
+                                   buttons=Gtk.ButtonsType.NONE, text=request.get_message())
+        dialog.set_title('Outpost')
+        if confirm:
+            dialog.add_button('取消', Gtk.ResponseType.CANCEL)
+        dialog.add_button('确定', Gtk.ResponseType.OK)
+        dialog.set_default_response(Gtk.ResponseType.CANCEL if confirm else Gtk.ResponseType.OK)
+        try:
+            response = dialog.run()
+            if confirm:
+                request.confirm_set_confirmed(response == Gtk.ResponseType.OK)
+        finally:
+            dialog.destroy()
+        return True
+
+    view.connect('script-dialog', script_dialog)
     view.get_context().connect('download-started', download_started)
     view.connect('decide-policy', decide)
     window.connect('delete-event', hide)
