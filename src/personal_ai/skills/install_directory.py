@@ -14,7 +14,7 @@ from .github import NAME, repository_name
 from .loader import SkillFormatError
 from .names import repository_namespace
 from .personal_rules import AUTO, DEFAULT_RULES
-from .package import SkillPackage, read_package
+from .package import MAX_ENTRIES, SkillPackage, read_package
 
 
 def _json(path):
@@ -424,8 +424,30 @@ class InstallDirectory:
         meta = _json(directory / 'provenance.json')
         return package, meta
 
-    def entries(self):
-        for directory in self.paths():
+    @staticmethod
+    def fingerprint(directory):
+        """仅用于列表失效检测；执行仍核对冻结包的摘要。"""
+        def fail(error):
+            raise error
+
+        def stamp(info):
+            return info.st_dev, info.st_ino, info.st_mode, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+        try:
+            manifest = directory.parent / 'repository.json'
+            records = [stamp(manifest.lstat()) if manifest.exists() else None, stamp(directory.lstat())]
+            for path, dirs, files, fd in os.fwalk(directory, onerror=fail, follow_symlinks=False):
+                if len(records) + len(dirs) + len(files) > MAX_ENTRIES + 2:
+                    return None
+                dirs.sort()
+                for name in dirs + sorted(files):
+                    records.append((path, name, stamp(os.stat(name, dir_fd=fd, follow_symlinks=False))))
+            return tuple(records)
+        except (OSError, RecursionError):
+            return None
+
+    def entries(self, paths=None, *, diagnostics=None):
+        for directory in self.paths() if paths is None else paths:
             relative = directory.relative_to(self.root).as_posix()
             try:
                 package, meta = self._read(directory)
@@ -434,31 +456,33 @@ class InstallDirectory:
                     if (_json(directory.parent / 'repository.json').get('repository') != repo
                             or meta.get('url') != f'https://github.com/{repo}'
                             or not isinstance(meta.get('path'), str) or not NAME.fullmatch(meta['name'])):
-                        continue
+                        raise StateConflict('Skill 来源或目录与安装记录不符')
                     package = SkillPackage(tuple(item for item in package.files if item.path != 'provenance.json'))
                     if meta.get('content_sha256') != package.digest:
-                        continue
+                        raise StateConflict('安装包资源缺失或内容已变化，摘要与安装记录不符')
                     meta = meta | {'install_path': relative}
                 elif meta.get('kind') == 'local' and directory.parent != self.root:
                     if meta.get('install_path') != relative:
-                        continue
+                        raise StateConflict('Skill 来源或目录与安装记录不符')
                     if not isinstance(meta.get('path'), str) or not meta.get('path'):
-                        continue
+                        raise StateConflict('Skill 来源或目录与安装记录不符')
                     package = SkillPackage(tuple(item for item in package.files if item.path != 'provenance.json'))
                     if meta.get('content_sha256') != package.digest:
-                        continue
+                        raise StateConflict('安装包资源缺失或内容已变化，摘要与安装记录不符')
                     meta = meta | {'install_path': relative}
                 elif directory.parent == self.root and not meta.get('repository'):
                     name = package.document.metadata.get('name', directory.name)
                     if not isinstance(name, str) or not NAME.fullmatch(name):
-                        continue
+                        raise StateConflict('Skill 来源或目录与安装记录不符')
                     meta = {'kind': 'filesystem', 'name': name, 'install_path': relative,
                             'content_sha256': package.digest}
                 else:
-                    continue
+                    raise StateConflict('Skill 来源信息缺失或损坏')
                 yield directory, package, meta
-            except (OSError, KeyError, TypeError, AttributeError, SkillFormatError, StateConflict):
-                continue
+            except (OSError, KeyError, TypeError, AttributeError, SkillFormatError, StateConflict) as error:
+                if diagnostics is not None:
+                    diagnostics[relative] = (str(error) if isinstance(error, (StateConflict, SkillFormatError))
+                                             else '目录不可读或来源元数据无效')
 
     def archive(self, source, *, restore=False):
         relative = Path(source['install_path'])

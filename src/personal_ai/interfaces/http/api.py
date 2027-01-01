@@ -7216,7 +7216,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                 matches = explicit_aliases(available, selected_name)
                 if len(matches) != 1 or request.skill_version and available[matches[0]] != request.skill_version:
                     text = ('同名 Skill 有多个，请指定：' + '、'.join('$' + name for name in matches)
-                            if len(matches) > 1 else '所选 Skill 已变更或在当前目录不可用，请重新选择。')
+                            if len(matches) > 1 else await asyncio.to_thread(
+                                skill_library.selection_error, selected_name, request.skill_version))
                     reply = proactive.record_control_history(request.prompt, text, session_id=bound_owner)
                     return dict(message_id=reply['reply_message_id'], conversation_space='main',
                                 session_kind='main_conversation', work_task=dict(started=False, status='rejected',

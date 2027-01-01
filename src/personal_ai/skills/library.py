@@ -124,6 +124,7 @@ def _migrate_rule_versions(db):
 class SkillLibrary:
     def __init__(self, store, install_root=None):
         self.store = store
+        self._catalog_index = {}
         self.install_directory = InstallDirectory(install_root) if install_root is not None else None
         if self.install_directory is not None:
             self.install_directory.migrate_repository_layout()
@@ -329,18 +330,36 @@ class SkillLibrary:
                     raise StateConflict('无法分配唯一 Skill 别名，请指定别名')
         return self._register(package, source, locator, name, category='external', alias=alias)
 
-    def _current_shared(self):
+    def _current_shared(self, *, listing=False, diagnostics=None):
         directory = self.install_directory
         if directory is None or not directory.root.exists():
             return {}
         with directory.locked():
-            current = {}
-            for _, package, source in directory.entries():
-                key = source['kind'], self._shared_locator(source)
-                try:
-                    current[key] = self._register_shared(package, source)['version']
-                except StateConflict:
-                    continue
+            current, index = {}, {}
+            for path in directory.paths():
+                # 只缓存稳定目录的来源和版本，不持有包正文，也不缓存失败。
+                stamp = directory.fingerprint(path) if listing else None
+                cached = self._catalog_index.get(path) if listing else None
+                if cached and stamp == cached[0]:
+                    _, key, version = cached
+                    index[path] = cached
+                else:
+                    entry = next(directory.entries((path,), diagnostics=diagnostics), None)
+                    if not entry:
+                        continue
+                    _, package, source = entry
+                    key = source['kind'], self._shared_locator(source)
+                    try:
+                        version = self._register_shared(package, source)['version']
+                    except StateConflict as error:
+                        if diagnostics is not None:
+                            diagnostics[source['install_path']] = str(error)
+                        continue
+                    if stamp is not None and stamp == directory.fingerprint(path):
+                        index[path] = (stamp, key, version)
+                current[key] = version
+            if listing:
+                self._catalog_index = index
             return current
 
     def inspect_github(self, repository, ref='HEAD'):
@@ -558,10 +577,36 @@ class SkillLibrary:
 
     def require_available(self, version):
         item = self.detail(version)
-        if item['removed_at'] is not None or (item['source'].get('install_path') and self.install_directory
-                and not self._visible_versions([item], self._current_shared(), pinned=True)):
-            raise StateConflict('Skill 已卸载或安装文件不可用；历史快照仅用于已有任务与追溯')
+        if item['removed_at'] is not None:
+            raise StateConflict('Skill 已卸载；历史快照仅用于已有任务与追溯')
+        if item.get('files_error'):
+            raise StateConflict('Skill 不可用：冻结资源无法核验，请重新安装')
+        if self.install_directory and (path := item['source'].get('install_path')):
+            diagnostics = {}
+            current = self._current_shared(diagnostics=diagnostics)
+            if not self._visible_versions([item], current, pinned=True):
+                reason = diagnostics.get(path, '未找到对应安装目录或来源已变化')
+                raise StateConflict(f'Skill 不可用：{reason}，请恢复原版本或重新安装')
         return item
+
+    def selection_error(self, name, version=None):
+        """仅在选用失败时检查对应安装记录，不让失效项进入可调用列表。"""
+        from .router import explicit_aliases
+        with self.store.session() as db:
+            rows = self._default_versions(db)
+            known = {self._detail(db, row['version'], identity_only=True)['qualified_alias']: row['version']
+                     for row in rows}
+        matches = explicit_aliases(known, name)
+        if len(matches) == 1:
+            current = known[matches[0]]
+            if version and version != current:
+                return '所选 Skill 版本已变化，请重新选择以确认版本。'
+            try:
+                self.require_available(current)
+            except StateConflict as error:
+                return str(error)
+            return 'Skill 不可用：当前目录或调用策略不允许直接使用，请检查项目绑定和调用设置。'
+        return 'Skill 不可用：未找到唯一的安装记录，请输入 /skills 查看可用名称。'
 
     def bindings(self, project_key):
         digest = sha256(project_key.encode()).hexdigest()
@@ -570,7 +615,7 @@ class SkillLibrary:
                 FROM installed_skill_bindings b JOIN skill_library l ON l.id=b.skill_id
                 WHERE b.project_digest=? ORDER BY l.alias""", (digest,))]
             for item in rows:
-                detail = self._detail(db, item['version'])
+                detail = self._detail(db, item['version'], identity_only=True)
                 item['qualified_alias'] = detail['qualified_alias']
                 item['storage_namespace'] = detail['storage_namespace']
             return rows
@@ -620,16 +665,18 @@ class SkillLibrary:
 
     def callable_versions(self, project_key=None):
         """普通安装的默认版本可显式选择；项目固定版本优先，RSI 候选不混入。"""
-        current = self._current_shared()
+        current = self._current_shared(listing=True)
         with self.store.session() as db:
             rows = self._default_versions(db)
         choices = {}
-        for row in self._visible_versions([dict(row) for row in rows], current):
-            detail = self.detail(row['version'])
-            choices[detail['qualified_alias']] = row | {
-                'qualified_alias': detail['qualified_alias'],
-                'storage_namespace': detail['storage_namespace'],
-            }
+        visible = self._visible_versions([dict(row) for row in rows], current)
+        with self.store.session() as db:
+            for row in visible:
+                detail = self._detail(db, row['version'], identity_only=True)
+                name = detail['qualified_alias']
+                if name in choices:
+                    raise StateConflict(f'Skill 调用名冲突：{name}，请为其中一个来源指定独立别名')
+                choices[name] = row | {'qualified_alias': name, 'storage_namespace': detail['storage_namespace']}
         if project_key:
             for item in self._visible_versions(self.bindings(project_key), current, pinned=True):
                 choices[item['qualified_alias']] = item | {'alias': item['alias']}
@@ -1095,6 +1142,8 @@ class SkillLibrary:
             rows = db.execute('''SELECT v.id,i.digest,i.listing_fallback,i.office_kind,l.alias,
                     json_extract(i.source, '$.install_path') AS install_path,
                     json_extract(i.source, '$.storage_namespace') AS storage_namespace,
+                    json_extract(i.source, '$.name') AS source_name,
+                    json_extract(i.source, '$.alias') AS source_alias,
                     l.source_kind, l.category, json_extract(i.source, '$.repository') AS repository,
                     CASE WHEN l.source_kind='local' THEN l.source_locator END AS local_source,
                     CASE WHEN json_type(metadata, '$.name')='text'
@@ -1134,7 +1183,9 @@ class SkillLibrary:
                                          or repository_namespace(row['repository']))
             item['qualified_alias'] = qualified_alias(
                 row['alias'], row['category'] or 'external',
-                {'repository': row['repository'], 'storage_namespace': item['storage_namespace']},
+                {'repository': row['repository'], 'storage_namespace': item['storage_namespace'],
+                 'kind': row['source_kind'], 'name': row['source_name'], 'alias': row['source_alias'],
+                 'install_path': row['install_path']},
             )
             if row['install_path']:
                 item['install_source'] = row['install_path'] + '/SKILL.md'
@@ -1819,7 +1870,7 @@ class SkillLibrary:
                 self._sync_default_path(db, requested_alias)
             return self._with_named_path(self._detail(db, version)) | {'already_installed': False}
 
-    def _detail(self, db, version):
+    def _detail(self, db, version, *, identity_only=False):
         row = db.execute('''SELECT i.*,l.alias,l.category,l.source_kind,l.removed_at
                             FROM skill_installations i JOIN skill_library l ON l.id=i.skill_id
                             WHERE i.version=?''', (version,)).fetchone()
@@ -1836,6 +1887,8 @@ class SkillLibrary:
                                      or repository_namespace(item['source'].get('repository'))
                                      or ('personal' if item['category'] == 'personal' else None))
         item['qualified_alias'] = qualified_alias(item['alias'], item['category'], item['source'])
+        if identity_only:
+            return item
         document = db.execute('SELECT metadata,dependencies FROM skill_versions WHERE id=?', (version,)).fetchone()
         item['metadata'] = json.loads(document['metadata'])
         item['declared_dependencies'] = json.loads(document['dependencies'])
