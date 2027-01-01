@@ -1,6 +1,9 @@
 """正式桌面工作台的 loopback bridge；永不向页面暴露 Runtime 凭据。"""
 import base64
 import binascii
+import hmac
+import stat
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -31,6 +34,28 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                                    'Content-Type': 'application/json'})
         with build_opener(ProxyHandler({})).open(request, timeout=100) as response:
             return json.load(response)
+
+    def selected_references(items):
+        if not isinstance(items, list) or len(items) > 16:
+            raise ValueError('引用文件数量无效')
+        paths = []
+        for entry in items:
+            if not isinstance(entry, dict) or not isinstance(entry.get('path'), str):
+                raise ValueError('请通过系统选择器引用文件')
+            path = Path(entry['path'])
+            expires = entry.get('expires')
+            if (type(expires) is not int or expires < time.time() or not path.is_absolute()
+                    or protected_project_path(path) or path.is_relative_to(state)):
+                raise ValueError('文件引用无效或已过期')
+            info = path.lstat()
+            identity = ['desktop-file-v1', str(path), expires, info.st_dev, info.st_ino,
+                        info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+            expected = hmac.digest((state / 'api.token').read_bytes(), json.dumps(identity).encode(), 'sha256').hex()
+            if (not stat.S_ISREG(info.st_mode) or path.resolve() != path
+                    or not compare_digest(expected.encode(), str(entry.get('proof')).encode())):
+                raise ValueError('文件已改变，请重新选择')
+            paths.append(str(path))
+        return paths
 
     def owner():
         return call('/main-conversation/handoff-link')['handoff_link']['owner']
@@ -656,7 +681,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     return self.reply(json.dumps(self.upstream_payload(error), ensure_ascii=False).encode(), status=error.code)
                 except (OSError, KeyError, TypeError, ValueError):
                     return self.reply(b'{}', status=502)
-            allowed = ('/runtime/work-progress/dialogue', '/runtime/work-progress/confirm', '/chat', '/switch', '/task', '/clipboard-image', '/clipboard-file', '/memory/action', '/decision',
+            allowed = ('/runtime/work-progress/dialogue', '/runtime/work-progress/confirm', '/chat', '/switch', '/task', '/clipboard-image', '/memory/action', '/decision',
                        '/settings/action', '/proactive-read', '/proactive-send', '/proactive-create', '/artifact-action',
                        '/artifact-feedback', '/artifact-revise', '/main-conversation/handoffs', '/workspace-action',
                        '/integrations/wechat/binding', '/integrations/wechat/binding/poll', '/integrations/wechat/sessions/main')
@@ -724,14 +749,11 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                 return
             try:
                 size = int(self.headers.get('Content-Length', '0'))
-                if not 0 < size <= (14 * 1024 * 1024 if self.path == '/clipboard-image' else 90 * 1024 * 1024 if self.path == '/clipboard-file' else 65536):
+                if not 0 < size <= (14 * 1024 * 1024 if self.path == '/clipboard-image' else 65536):
                     return self.send_error(413)
                 raw = self.rfile.read(size)
                 if self.path == '/clipboard-image':
                     self.store_clipboard_image(raw)
-                    return
-                if self.path == '/clipboard-file':
-                    self.store_clipboard_file(raw)
                     return
                 if self.headers.get('Content-Type', '').split(';', 1)[0].lower() == 'application/json':
                     payload = json.loads(raw)
@@ -775,28 +797,6 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
 
         def do_DELETE(self):
             return self._wechat_mutation('DELETE')
-
-        def store_clipboard_file(self, raw):
-            if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
-                return self.send_error(403)
-            try:
-                payload = json.loads(raw)
-                name = Path(str(payload.get('name', ''))).name
-                mime = str(payload.get('mime_type') or 'application/octet-stream')
-                encoded = payload.get('data')
-                if not name or name in {'.', '..', '.env', '.git-credentials', '.netrc'} or name.startswith('.env.') or not isinstance(encoded, str):
-                    raise ValueError
-                data = base64.b64decode(encoded, validate=True)
-                if not 1 <= len(data) <= 64 * 1024 * 1024:
-                    raise ValueError
-                directory = Path(tempfile.mkdtemp(prefix='outpost-clipboard-'))
-                directory.chmod(0o700)
-                path = directory / name
-                path.write_bytes(data)
-                path.chmod(0o600)
-                self.reply(json.dumps({'path': str(path), 'name': name, 'mime_type': mime}).encode())
-            except (OSError, ValueError, KeyError, binascii.Error, json.JSONDecodeError):
-                self.send_error(400, '文件格式或内容无效')
 
         def store_clipboard_image(self, raw):
             if not compare_digest(self.headers.get('X-Preview', '').encode(), key.encode()):
@@ -1024,12 +1024,16 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                         return self.reply(b'{}', status=409)
                     prompt = data.get('prompt') if isinstance(data, dict) else data
                     images = data.get('images', []) if isinstance(data, dict) else []
+                    try:
+                        references = selected_references(data.get('references', [])) if isinstance(data, dict) else []
+                    except (OSError, ValueError, RuntimeError):
+                        return self.reply(json.dumps({'error': '引用文件已变更、不可访问或已过期，请移除后重新选择。'}).encode(), status=422)
                     if self.path == '/task':
                         task_payload = dict(prompt=prompt, mode='background', from_work_progress=True,
                                             tool_call_limit=0, notify_completion=False)
                         if isinstance(data, dict):
                             task_payload['images'] = data.get('images', [])
-                            task_payload['references'] = data.get('references', [])
+                            task_payload['references'] = references
                             if task_payload['images'] or task_payload['references']:
                                 task_payload['tool_call_limit'] = 8
                         result = call('/runtime/tasks', 'POST', task_payload)
@@ -1043,7 +1047,8 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                             return self.send_error(400)
                         call('/main-conversation/session', 'PUT', change)
                         data = None
-                request = ({'prompt': prompt, 'images': images, 'references': data.get('references', []),
+                request = ({'prompt': prompt, 'images': images, 'references': references, 'entry': 'desktop', 'client_controls': True,
+                            **({'skill_version': data['skill_version']} if data.get('skill_version') else {}),
                             **({'request_id': data['request_id']} if data.get('request_id') else {})}
                            if isinstance(data, dict) and data else ({'prompt': prompt, 'images': images} if data else None))
                 request_id = self.headers.get('X-Request-ID')
@@ -1051,7 +1056,7 @@ def desktop_server(directory, state, port, *, mode='product', desktop=True, work
                     request['request_id'] = request_id
                 result = call('/main-conversation', 'POST', request) if request else call('/main-conversation')
                 messages = [{'role': m['role'], 'content': m['content'], 'id': m['id'],
-                             **{k: m[k] for k in ('blocks_version', 'blocks', 'session_id', 'source', 'created_at') if k in m},
+                             **{k: m[k] for k in ('blocks_version', 'blocks', 'session_id', 'source', 'created_at', 'reference_names') if k in m},
                              **({'image_count': m['image_count']} if m.get('image_count') else {})}
                             for m in result['messages'] if m['role'] in ('user', 'assistant')]
                 rows = call('/runtime/sessions?picker=true&include_main_conversation=true')

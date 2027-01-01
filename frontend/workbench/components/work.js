@@ -412,7 +412,7 @@ const deliveryTypes=new Map([
 function deliveryInfo(asset) {
   const ext=asset.name?.match(/\.([^.]+)$/)?.[1].toLowerCase();
   const kinds={runtime_response:['TXT','回复快照'],runtime_script_bundle:['ZIP','脚本压缩包'],runtime_edit_snapshot:['DIFF','修改快照']};
-  const [icon,type,color]=kinds[asset.kind]||deliveryTypes.get(ext)||['FILE','文件'];
+  const [icon,type,color]=(asset.name&&deliveryTypes.get(ext))||kinds[asset.kind]||['FILE','文件'];
   return {icon,type,color,name:asset.name||type,preview:asset.kind==='runtime_response'||
     (asset.kind==='runtime_file'&&!['PDF','DOC','XLS','PPT','IMG','ZIP'].includes(icon))};
 }
@@ -458,7 +458,8 @@ function paintTaskCard(card) {
   card.dataset.mark=mark;
   if(syncing){element(card,'strong','正在同步任务进度…');return;}
   renderReceiptReplies(card,task);
-  if(!task||task.restricted){
+  const expired=task?.restricted&&task.permission_state==='expired'&&task.latest_receipt===message.id;
+  if(!task||(task.restricted&&!expired)){
     element(card,'strong',workStore.error?'工作状态待核对':task?.permission_state==='expired'?'授权已到期，无法查看成果':workStore.ready?'原工作暂不可用':'正在读取工作');
     if(workStore.error) button(card,'重新连接',()=>workStore.refresh());
     return;
@@ -491,14 +492,17 @@ function paintTaskCard(card) {
   const badge=element(heading,'span','','receipt-status');
   const icon=element(badge,'span',settled?'✓':card.dataset.tone==='error'?'!':'','receipt-symbol');
   icon.setAttribute('aria-hidden','true');element(badge,'span',label);
-  const details=button(heading,'任务详情',()=>workDetail(task),'receipt-details');details.title=name;
+  const inspect=tab=>{if(expired)run.open=!run.open;else workDetail(task,tab);};
+  const details=button(heading,'任务详情',()=>inspect('overview'),'receipt-details');details.title=name;
   if(!single)element(card,'strong',name,'receipt-title');
   const steps=task.steps||[],done=steps.filter(s=>['completed','succeeded'].includes(s.status)).length;
   const active=steps.find(s=>s.status==='running');
   const run=taskRun(card,task,activity,active);
   if(expanded)run.open=true;
   const blocked=task.status==='blocked'&&!needsInput&&!hasInitialAuthorization;
-  const cause=blocked?task.failure_reason_text:activity.group==='异常'?activity.reason:null;
+  // 过期后仍用原卡片，仅展示本会话已有回执；绝不请求受限成果或恢复执行权。
+  const cause=expired?message.content.split('\n\n').slice(1).join('\n\n'):
+    blocked?task.failure_reason_text:activity.group==='异常'?activity.reason:null;
   if(cause) {
     const failure=element(card.parentElement,'div','','task-failure message-text');
     failure.rawCause=cause;
@@ -516,6 +520,11 @@ function paintTaskCard(card) {
     for(const s of steps){const dot=element(rail,'span');dot.dataset.stage=s.status;dot.title=s.title;}
   }
   const status=element(card,'div','','work-meta');
+  const skill=task.skill_route;
+  if(skill?.alias){
+    const note=element(status,'span',`${skill.explicit?'指定':'自动选用'} ${skill.alias}`);
+    note.title=skill.reason||'';
+  }
   if(steps.length>1&&task.status==='running')element(status,'span',`已完成 ${done} / ${steps.length} 步`);
   if(ref.queue_status==='draft')element(status,'span','补充未采用，已保留为草稿');
   if(hasInitialAuthorization)button(card,'核对授权',()=>workDetail(task,'approval'),'primary');
@@ -525,11 +534,12 @@ function paintTaskCard(card) {
   }
   if(assets.length)receiptDeliveries(card,task,assets);
   const footer=element(card,'div','','receipt-footer');
-  const metrics=button(footer,'',()=>workDetail(task,'usage'),'work-metrics');
+  const metrics=button(footer,'',()=>inspect('usage'),'work-metrics');
   element(metrics,'span',workTokens(task.usage));
   if(task.tool_calls)element(metrics,'span',`${task.tool_calls} 次工具调用`);
   metrics.title='查看耗时与用量明细';
   const actions=element(footer,'div','','button-row');
+  if(expired){element(actions,'small','文件授权已到期');return;}
   if(!hasInitialAuthorization)requirementAction(actions,task,'receipt-link receipt-update');
   const operation={running:['cancel','停止任务'],failed:['retry','重新执行'],interrupted:['retry','重新执行']}[task.status];
   if(operation&&task.source_session_id===current.id){
@@ -628,7 +638,8 @@ function taskRun(card,task,activity,step){
   const status=activity.label||states[task.status]||'已停止';
   const summary=queued?activity.reason:status;
   showOperations(run,running?'Working':queued?'等待执行':'已执行',running?action:summary,rows,running);
-  button(run.log,'查看任务记录',()=>workDetail(task,'technical'),'receipt-link');
+  if(task.restricted)element(run.log,'div',`${shortTime(task.created_at)} · ${workTokens(task.usage)} · 任务 #${task.id}`);
+  else button(run.log,'查看任务记录',()=>workDetail(task,'technical'),'receipt-link');
   return run;
 }
 function traceRows(trace){

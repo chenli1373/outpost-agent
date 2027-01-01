@@ -1,5 +1,8 @@
 """Linux application host. Runs under the system Python with GObject introspection."""
+import hmac
 import json
+import stat
+import time
 import os
 from pathlib import Path
 import signal
@@ -8,6 +11,7 @@ from tempfile import NamedTemporaryFile
 
 import gi
 
+gi.require_version('Gdk', '3.0')
 gi.require_version('Gtk', '3.0')
 gi.require_version('WebKit2', '4.0')
 from gi.repository import Gdk, Gio, GLib, Gtk, WebKit2
@@ -177,6 +181,69 @@ def main():
 
     def evaluate(script):
         view.run_javascript(script, None, None, None)
+
+    def selected_files(paths, point=None):
+        # WebKit 的 File 不暴露原路径。只为 GTK 原生选择事件签发逐文件凭据，页面不能自行指定路径。
+        if view.get_uri() != url:
+            return
+        try:
+            secret = (Path(state) / 'api.token').read_bytes()
+            expires = int(time.time()) + 1800
+            files = []
+            for name in paths:
+                file = Path(name)
+                info = file.lstat()
+                if (not stat.S_ISREG(info.st_mode) or not file.is_absolute() or file.resolve() != file
+                        or not 0 < info.st_size <= 64 * 1024**2):
+                    raise ValueError
+                identity = ['desktop-file-v1', str(file), expires, info.st_dev, info.st_ino,
+                            info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+                proof = hmac.digest(secret, json.dumps(identity).encode(), 'sha256').hex()
+                files.append(dict(path=str(file), name=file.name, expires=expires, proof=proof))
+            evaluate('acceptDesktopFiles(' + json.dumps(files) + ',' + json.dumps(point) + ')')
+        except (ValueError, OSError, TypeError, RuntimeError):
+            evaluate("document.querySelector('#notice').textContent='请选择本机非空普通文件，单个文件不超过 64 MB。'")
+
+    def pick_files(*_):
+        if view.get_uri() != url:
+            return
+        dialog = Gtk.FileChooserNative.new('引用文件', window, Gtk.FileChooserAction.OPEN, '引用', '取消')
+        dialog.set_select_multiple(True)
+        dialog.set_local_only(True)
+        try:
+            if dialog.run() == Gtk.ResponseType.ACCEPT:
+                selected_files(dialog.get_filenames())
+        finally:
+            dialog.destroy()
+
+    # 持有原生上下文，直至异步数据回调；不依赖 GI 临时包装对象上的属性。
+    pending_drop = None
+
+    def drop_files(widget, context, x, y, when):
+        nonlocal pending_drop
+        target = Gdk.Atom.intern('text/uri-list', False)
+        if target not in context.list_targets():
+            return False
+        pending_drop = (context, (x, y))
+        widget.drag_get_data(context, target, when)
+        return True
+
+    def receive_drop(widget, context, x, y, selection, info, when):
+        nonlocal pending_drop
+        if not pending_drop or pending_drop[0] != context or selection.get_target().name() != 'text/uri-list':
+            return
+        point = pending_drop[1]
+        pending_drop = None
+        widget.stop_emission_by_name('drag-data-received')
+        paths = [Gio.File.new_for_uri(uri).get_path() for uri in selection.get_uris() or ()]
+        Gtk.drag_finish(context, bool(paths), False, when)
+        if paths:
+            selected_files(paths, point)
+
+    manager.register_script_message_handler('pickFiles')
+    manager.connect('script-message-received::pickFiles', pick_files)
+    view.connect('drag-drop', drop_files)
+    view.connect('drag-data-received', receive_drop)
 
     def decide(_, decision, kind):
         if kind == WebKit2.PolicyDecisionType.NEW_WINDOW_ACTION or (

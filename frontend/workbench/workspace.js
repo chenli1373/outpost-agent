@@ -139,7 +139,7 @@ function applyConversationPage(session, data) {
   if (start <= 0) session.historyHasMore = Boolean(data.history_has_more);
   for (const row of rows) {
     const old = prior[next.length];
-    if (old && old.id === row.id && old.role === row.role && old.content === row.content && old.image_count === row.image_count && old.source===row.source && JSON.stringify(old.blocks)===JSON.stringify(row.blocks)) {
+    if (old && old.id === row.id && old.role === row.role && old.content === row.content && old.image_count === row.image_count && JSON.stringify(old.reference_names)===JSON.stringify(row.reference_names) && old.source===row.source && JSON.stringify(old.blocks)===JSON.stringify(row.blocks)) {
       next.push(old);
     } else next.push(row);
   }
@@ -253,9 +253,7 @@ function renderAttachments() {
     if (item.kind === 'image') {
       const image = element(chip, 'img'); image.src = item.preview; image.alt = label;
     } else {
-      const icon = element(chip, 'span', '', 'file-icon');
-      icon.setAttribute('aria-hidden', 'true');
-      element(chip, 'span', label);
+      fileLabel(chip,label);
     }
     const remove = button(chip, '×', () => { if (item.preview) URL.revokeObjectURL(item.preview); attachments.splice(index, 1); renderAttachments(); }, 'quiet-button');
     remove.setAttribute('aria-label', `删除${label}`);
@@ -286,25 +284,41 @@ async function addImage(file) {
   } catch { $('#notice').textContent = '图片暂时无法添加，请重新复制或选择。'; }
   finally { attachmentBusy--; renderAttachments(); }
 }
-async function addFile(file) {
-  if (area === 'proactive') { $('#notice').textContent = '主动聊天不发送工作材料。'; return; }
-  if (file?.type?.startsWith('image/')) return addImage(file);
-  if (!file) return;
-  if (file.size > 64 * 1024 * 1024) { $('#notice').textContent = '材料不能超过 64 MB。'; return; }
-  attachmentBusy++;
-  renderAttachments();
-  try {
-    const bytes = new Uint8Array(await file.arrayBuffer());
-    let binary = ''; for (const byte of bytes) binary += String.fromCharCode(byte);
-    const response = await fetch('/clipboard-file', {method:'POST', headers:{'X-Preview':key,'Origin':location.origin,'Content-Type':'application/json'},
-      body:JSON.stringify({name:file.name, mime_type:file.type || 'application/octet-stream', data:btoa(binary)})});
-    if (!response.ok) throw Error();
-    const stored = await response.json();
-    attachments.push({kind:'file', path:stored.path, name:stored.name, mime_type:stored.mime_type});
-    $('#notice').textContent = '';
-    renderAttachments();
-  } catch { $('#notice').textContent = '材料暂时无法添加，请重新选择。'; }
-  finally { attachmentBusy--; renderAttachments(); }
+function fileLabel(host,name){
+  const {icon,color}=deliveryInfo({name});
+  const mark=element(host,'span','','reference-icon');
+  deliveryIcon(mark,icon,color);
+  const ext=name.match(/\.[a-z0-9]{1,12}$/i)?.[0]||'';
+  const label=element(host,'span','','reference-name');
+  label.title=name;
+  element(label,'bdi',name.slice(0,name.length-ext.length));
+  if(ext)element(label,'span',ext);
+}
+function acceptDesktopFiles(files,point){
+  setDropTarget(false);
+  if(point){
+    const bounds=editor.closest('.composer').getBoundingClientRect();
+    const [x,y]=point;
+    if(x<bounds.left||x>bounds.right||y<bounds.top||y>bounds.bottom)return;
+  }
+  if(area==='proactive'||editor.readOnly){
+    $('#notice').textContent=area==='proactive'?'主动聊天不发送工作材料。':'正在切换会话，请稍后重新选择文件。';
+    return;
+  }
+  // send() 已取走上一条消息的附件；等待回复时，引用仍属于当前可编辑的下一条草稿。
+  const additions=files.filter(item=>!attachments.some(existing=>existing.path===item.path));
+  if(attachments.filter(item=>item.kind==='file').length+additions.length>16){
+    $('#notice').textContent='一次最多引用 16 份文件。';return;
+  }
+  attachments.push(...additions.map(item=>({...item,kind:'file'})));
+  $('#notice').textContent='';renderAttachments();editor.focus({preventScroll:true});
+}
+function fileReferences(items){
+  return items.filter(item=>item.kind==='file').map(({path,expires,proof})=>({path,expires,proof}));
+}
+function addFile(file){
+  if(file?.type?.startsWith('image/'))return addImage(file);
+  $('#notice').textContent='请在 Linux 桌面版用系统选择器引用原文件。';
 }
 function droppedFiles(event) {
   return [...(event.dataTransfer?.files || [])].filter(file => file && file.size >= 0);
@@ -372,7 +386,10 @@ editor.addEventListener('dragleave', event => {
   if (!editor.contains(event.relatedTarget)) setDropTarget(false);
 });
 editor.addEventListener('drop', handleImageDrop);
-$('#attachImage').onclick = () => imagePicker.click();
+$('#attachImage').onclick = () => {
+  const picker=window.webkit?.messageHandlers?.pickFiles;
+  if(picker)picker.postMessage('pick');else imagePicker.click();
+};
 imagePicker.onchange = () => { [...imagePicker.files].forEach(addFile); imagePicker.value = ''; };
 
 // Local navigation commands never enter the conversation. Skill selections do:
@@ -409,6 +426,21 @@ function highlightOption(i){
   editor.setAttribute('aria-activedescendant',items[optionIndex].id);
   items[optionIndex].scrollIntoView({block:'nearest'});
 }
+function skillGroup(row){
+  if(row.scope!=='installed')return '当前项目';
+  if(!row.name.includes('::'))return '内置';
+  const [source]=row.name.split('::');
+  return source==='personal'?'个人':source;
+}
+function groupedSkills(rows){
+  const groups=new Map();
+  for(const row of rows){
+    const label=skillGroup(row);
+    if(!groups.has(label))groups.set(label,[]);
+    groups.get(label).push(row);
+  }
+  return [...groups.values()].flat();
+}
 async function suggest(){
   closeSuggestions();const token=composerToken();
   if(!token||document.activeElement!==editor)return;
@@ -423,20 +455,26 @@ async function suggest(){
       skillLookup??=desktopRequest('/console/skills',null,AbortSignal.timeout(10000)).finally(()=>skillLookup=null);
       const rows=await skillLookup;
       if(revision!==optionRequest||owner!==current.id||area!=='daily')return;
-      title.textContent='引用 Skill · 在当前目录新建任务';
-      choices=rows.filter(row=>row.scope==='installed'&&row.version&&!/\s/.test(row.name)).map(row=>[
+      title.textContent='引用 Skill';
+      choices=groupedSkills(rows).filter(row=>row.scope==='installed'&&row.version&&!/\s/.test(row.name)).map(row=>[
         row.name,row.bound?'项目绑定':'已安装',()=>{
           const rest=(editor.value.slice(0,end-token.length)+editor.value.slice(end)).trimStart();
           const prefix=`$${row.name} `;
           editor.value=prefix+rest;editor.selectionStart=editor.selectionEnd=editor.value.length;
           skillDrafts.set(owner,row);editor.dispatchEvent(new Event('input'));
-        }
+        },skillGroup(row)
       ]);
     }catch{title.textContent='Skill 列表暂时不可用，请重新输入 $';return;}
   }else choices=commandItems();
   const matches=choices.filter(([name,label])=>`${name} ${label}`.toLowerCase().includes(query));
   if(!matches.length){title.textContent=skill?'没有匹配的可调用 Skill':'没有匹配的命令';return;}
-  matches.forEach(([name,label,run],i)=>{
+  let group;
+  matches.forEach(([name,label,run,source],i)=>{
+    if(skill&&source!==group){
+      if(!i)title.textContent=`引用 Skill · ${source}`;
+      else element(suggestions,'small',source);
+      group=source;
+    }
     const item=button(suggestions,'',()=>{
       if(revision!==optionRequest||owner!==current.id||token!==composerToken())return;
       closeSuggestions();
@@ -1749,6 +1787,11 @@ function render() {
     if (!user) element(article,'span','O','avatar');
     const content = element(article,'div','','message-body');
     if (user) {
+      if(message.image_count||message.reference_names?.length){
+        const files=element(content,'div','','message-images');
+        for(const name of message.reference_names||[])fileLabel(element(files,'div','','message-file'),name);
+        for(let i=0;i<(message.image_count||0);i++)element(files,'span',attachmentLabel(i),'message-image');
+      }
       element(content,'div',message.content,'message-text');
       if (live && area === 'daily') {
         const actions = element(content,'div','','message-actions');
@@ -1762,11 +1805,6 @@ function render() {
           editor.selectionStart = editor.selectionEnd = editor.value.length;
         },'message-edit-button');
         edit.title = '将这条消息带回输入框，作为新消息发送';
-      }
-      if (message.image_count || message.reference_count) {
-        const images = element(content,'div','','message-images');
-        for (let i=0; i<(message.image_count || 0); i++) element(images,'span',attachmentLabel(i),'message-image');
-        for (let i=0; i<(message.reference_count || 0); i++) element(images,'span',`附件 #${i + 1}`,'message-image');
       }
     } else if(!workMessage(content,message)) {
       readReply(element(content,'div','','message-text'),message.content);
@@ -3424,12 +3462,15 @@ async function sync(text, target, sentImages=[], requestId=null, skillVersion=nu
       method:target || text ? 'POST' : 'GET',
       signal:text ? undefined : AbortSignal.timeout(15000),
       headers:{...(target?{'X-History-Limit':historyLimit(dailyPositions.get(Number(target)))}:historyHeaders),'X-Preview':key,'X-Session':stamp,...(requestId ? {'X-Request-ID':requestId} : {}),...(!target && text ? {'Content-Type':'application/json'} : {})},
-      body:target || (text ? JSON.stringify({request_id:requestId, prompt:text, ...(skillVersion?{skill_version:skillVersion}:{}), images:sentImages.filter(item => item.kind === 'image').map(({path,mime_type}) => ({path,mime_type})), references:sentImages.filter(item => item.kind === 'file').map(item => item.path)}) : undefined)
+      body:target || (text ? JSON.stringify({request_id:requestId, prompt:text, ...(skillVersion?{skill_version:skillVersion}:{}), images:sentImages.filter(item => item.kind === 'image').map(({path,mime_type}) => ({path,mime_type})), references:fileReferences(sentImages)}) : undefined)
     });
     stale = response.status === 409;
     if (!response.ok) {
       let detail = '';
       try { detail = (await response.json()).error || ''; } catch {}
+      if(response.status===422&&sentImages.some(item=>item.kind==='file')){
+        throw Object.assign(Error(detail||'请检查文件引用后重新发送。'),{invalidReference:true});
+      }
       throw Error(detail || `本机服务返回 HTTP ${response.status}`);
     }
     const data = await response.json();
@@ -3444,7 +3485,6 @@ async function sync(text, target, sentImages=[], requestId=null, skillVersion=nu
       const latestUser = [...(data.messages || [])].reverse().find(message => message.role === 'user');
       if (latestUser) {
         latestUser.image_count = sentImages.filter(item => item.kind === 'image').length || undefined;
-        latestUser.reference_count = sentImages.filter(item => item.kind === 'file').length || undefined;
       }
     }
     const saved = drafts.get(data.owner);
@@ -3503,12 +3543,13 @@ async function sync(text, target, sentImages=[], requestId=null, skillVersion=nu
       } catch {}
     }
   } catch (error) {
-    stamp = '';
+    if(!error.invalidReference)stamp = '';
     if (text) {
       if (area === scope) rememberVisibleSession();
       if (origin.messages.at(-1)?.pending) origin.messages.pop();
       origin.draft = [text,origin.draft].filter(Boolean).join('\n');
-      retryRequest = {id:requestId, text, state: stale ? 'unknown' : 'failed'};
+      if(skillVersion)skillDrafts.set(origin.id,{name:text.split(/\s/,1)[0].slice(1),version:skillVersion});
+      retryRequest = error.invalidReference?null:{id:requestId, text, state: stale ? 'unknown' : 'failed'};
       origin.attachments = [...sentImages, ...(origin.attachments || [])];
       if (area === scope) {
         editor.value = origin.draft;
@@ -3517,7 +3558,7 @@ async function sync(text, target, sentImages=[], requestId=null, skillVersion=nu
       saveDesktop(true);
     }
     origin.notice = stale ? '会话状态待核实。请重新读取记录，再核对草稿。' : (error?.message || '暂时无法连接本机服务。草稿已保留，重新连接不会自动发送。');
-    setConnectionState(stale ? 'stale' : 'offline');
+    setConnectionState(error.invalidReference?'connected':stale ? 'stale' : 'offline');
     if (area === scope) $('#notice').textContent = origin.notice;
   } finally {
     setBusy(scope, false);
@@ -3694,7 +3735,7 @@ async function submitMaterialTask(text, sentImages) {
   try {
     const response = await fetch('/task', {method:'POST', headers:{'X-Preview':key,'X-Session':stamp,'Origin':location.origin,'Content-Type':'application/json'},
       body:JSON.stringify({prompt:text, thread_id:await ensureThread(hub), images:sentImages.filter(item => item.kind === 'image').map(({path,mime_type}) => ({path,mime_type})),
-        references:sentImages.filter(item => item.kind === 'file').map(item => item.path)})});
+        references:fileReferences(sentImages)})});
     if (!response.ok) {
       let detail = ''; try { detail = (await response.json()).error || ''; } catch {}
       throw Error(detail || `本机服务返回 HTTP ${response.status}`);
@@ -3780,8 +3821,8 @@ function send() {
   const text = editor.value.trim();
   const skill=area==='daily'&&skillDrafts.get(current.id);
   const selected=skill&&text.split(/\s/,1)[0]===`$${skill.name}`;
-  if(selected&&(attachments.length||!/^\S+\s+\S/.test(text))){
-    $('#notice').textContent='请填写任务说明，引用 Skill 时暂不支持附件。';return;
+  if(selected&&(!/^\S+\s+\S/.test(text)||attachments.some(item=>item.kind!=='file'))){
+    $('#notice').textContent=attachments.some(item=>item.kind!=='file')?'引用 Skill 时请附加文档，不要附加图片。':'请填写任务说明。';return;
   }
   if(desktop&&/^\/[a-z]+$/i.test(text)){
     const command=commandItems().find(([name])=>`/${name}`===text);
@@ -3804,8 +3845,8 @@ function send() {
   // without colliding with the failed ledger row.
   const requestId = crypto.randomUUID();
   const imageCount = sentImages.filter(item => item.kind === 'image').length;
-  const referenceCount = sentImages.filter(item => item.kind === 'file').length;
-  current.messages.push({role:'user',content:text || '请看看这些材料。',image_count:imageCount || undefined,reference_count:referenceCount || undefined,pending:live,started:performance.now()});
+  const referenceNames = sentImages.filter(item => item.kind === 'file').map(item=>item.name);
+  current.messages.push({role:'user',content:text || '请看看这些材料。',image_count:imageCount || undefined,reference_names:referenceNames,pending:live,started:performance.now()});
   editor.value = '';
   if (live) {
     current.draft = '';
@@ -3819,7 +3860,7 @@ function send() {
   editor.focus();
   if (live) {
     closeSuggestions();skillDrafts.delete(current.id);
-    sync(text || '请看看这些图片。', null, sentImages, requestId,selected?skill.version:null);
+    sync(text || '请看看这些材料。', null, sentImages, requestId,selected?skill.version:null);
   }
 }
 $('#sendButton').onclick = send;
@@ -5577,7 +5618,9 @@ async function consoleSection(host,section) {
       }
     } else if (section==='skills') {
       if (!data.length) element(content,'p','当前目录没有发现可用能力。');
-      for (const row of data) {
+      let group;
+      for (const row of groupedSkills(data)) {
+        if(group!==skillGroup(row))element(content,'h3',group=skillGroup(row));
         const version=String(row.version ?? '').replace(/^installed-([a-f0-9]{10}).+$/, '$1');
         const entry=line(row.name,[row.bound?'项目绑定':row.scope==='installed'?'已安装':'已发现', version && `版本 ${version}`].filter(Boolean).join(' · '));
         if (version) entry.title=String(row.version);
