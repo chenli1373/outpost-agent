@@ -291,7 +291,14 @@
     .attachment-chip button {width:24px;height:24px;padding:0;border-radius:6px;background:transparent;color:var(--muted)}
     .attachment-chip button:hover {background:var(--red-soft);color:var(--red)}
     .attach-button {color:var(--blue)}
-    .message-images {display:flex;gap:8px;flex-wrap:wrap;margin-top:10px}
+    .message-images {display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;margin:0 0 8px auto;max-width:min(940px,76%)}
+    .message-file {display:inline-flex;align-items:center;gap:9px;padding:6px 13px 6px 8px;max-width:min(100%,320px);min-width:0;border:1px solid var(--line);background:var(--surface-soft);border-radius:12px;color:var(--text)}
+    .reference-icon {display:block;flex:0 0 29px;height:32px;overflow:hidden}
+    .reference-icon .receipt-document {transform:scale(.62);transform-origin:top left}
+    .reference-name {display:flex;align-items:baseline;min-width:0;font:500 .9375rem/1.45 var(--font);direction:ltr}
+    .reference-name bdi {min-width:0;overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+    .reference-name>span,.attachment-chip .reference-icon,.attachment-chip button {flex:none}
+    .attachment-chip .receipt-document span {overflow:visible}
     .message-image {display:inline-flex;align-items:center;gap:6px;padding:5px 8px;border-radius:8px;background:var(--blue-soft);color:var(--blue);font-size:13px}
     .composer {box-shadow:0 3px 16px #0000000c;background:var(--surface-solid)}
     .composer textarea {outline:none;font-size:16px;line-height:1.6}
