@@ -2,7 +2,6 @@
 
 from http.client import HTTPException
 from io import BytesIO
-import json
 from pathlib import PurePosixPath
 import re
 from stat import S_IFMT, S_IFREG
@@ -37,10 +36,10 @@ def repository_name(repository):
     return repository.lower()
 
 
-def _get(url, limit, deadline):
+def _get(url, limit, deadline, *, accept=None):
     for attempt in range(2):
         try:
-            _, raw = fetch_bytes(url, limit, direct=True, deadline=deadline)
+            _, raw = fetch_bytes(url, limit, direct=True, deadline=deadline, accept=accept)
             break
         except HTTPError as error:
             error.close()
@@ -130,8 +129,9 @@ def github_skill(repository, *, skill=None, ref='HEAD'):
         raise StateConflict('GitHub ref 无效')
     deadline = monotonic() + 75
     try:
-        commit = json.loads(_get(f'https://api.github.com/repos/{repository}/commits/{quote(ref, safe="")}',
-                                 1024 * 1024, deadline))['sha']
+        # 只解析提交号，避免为固定版本下载整个提交的文件差异。
+        commit = _get(f'https://api.github.com/repos/{repository}/commits/{quote(ref, safe="")}',
+                      128, deadline, accept='application/vnd.github.sha').decode('ascii').strip()
         if not isinstance(commit, str) or not SHA.fullmatch(commit) or (SHA.fullmatch(ref) and ref != commit):
             raise StateConflict('GitHub 未返回有效的提交号')
         with ZipFile(BytesIO(_get(f'https://codeload.github.com/{repository}/zip/{commit}', MAX_PACKAGE_BYTES, deadline))) as archive:

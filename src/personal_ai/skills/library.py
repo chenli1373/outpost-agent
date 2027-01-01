@@ -1470,6 +1470,8 @@ class SkillLibrary:
             metadata = package.document.metadata
         except SkillFormatError as error:
             raise StateConflict(str(error)) from error
+        if personal and any(item.path == 'provenance.json' for item in package.files):
+            raise StateConflict('带有安装来源记录的包不能直接登记为个人 Skill，请从外部版本明确沉淀为个人副本')
         if for_invocation and _invocation_flag(metadata.get('user-invocable')) is False:
             raise StateConflict('该 Skill 已关闭用户直接调用')
         if expected_entry_sha256 is not None:
@@ -1743,6 +1745,14 @@ class SkillLibrary:
             db.execute('BEGIN IMMEDIATE')
             identity = db.execute('SELECT * FROM skill_library WHERE source_kind=? AND source_locator=?',
                                   (source['kind'], locator)).fetchone()
+            # 目录和导入开关不是来源证明。即使移除来源文件，也不能把已登记的
+            # 外部快照直接变成可接受个人预授权的新身份。
+            if category == 'personal' and not identity and not source.get('upstream_version'):
+                upstream = db.execute("""SELECT 1 FROM skill_installations i
+                    JOIN skill_library l ON l.id=i.skill_id
+                    WHERE i.digest=? AND l.category='external' LIMIT 1""", (package.digest,)).fetchone()
+                if upstream:
+                    raise StateConflict('该内容属于已安装的外部 Skill，请从原版本明确沉淀为个人副本')
             if identity:
                 if identity['removed_at'] is not None:
                     raise StateConflict('该来源已卸载；请显式恢复历史身份后再安装，不自动恢复')

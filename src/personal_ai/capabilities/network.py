@@ -195,11 +195,13 @@ def _https_proxy(endpoint):
     return None
 
 
-def fetch_bytes(url, limit, *, direct=False, deadline=None, github_search=False):
+def fetch_bytes(url, limit, *, direct=False, deadline=None, github_search=False, accept=None):
     deadline = monotonic() + 20 if deadline is None else deadline
     for hop in range(6):
         endpoint = validate_public_url(url)
         headers = {'User-Agent': 'Outpost/1.0'}
+        if accept:
+            headers['Accept'] = accept
         if github_search:
             if not direct or (endpoint.scheme, endpoint.netloc, endpoint.path) != (
                     'https', 'api.github.com', '/search/repositories'):
