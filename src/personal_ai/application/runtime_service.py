@@ -490,7 +490,8 @@ class RuntimeService:
         )
         self._initialize_task_steps(task_id, session_id)
         if skill_route:
-            self.runtime.event(task_id, session_id, 'skill_route_recommended', skill_route)
+            event = 'skill_route_candidates' if skill_route.get('basis') == 'unresolved' else 'skill_route_recommended'
+            self.runtime.event(task_id, session_id, event, skill_route)
         if render_installed_skill and resource_root is not None:
             self.runtime.event(task_id, session_id, 'office_contract_evaluated', {
                 'contract': bool(sandbox_office), 'requested': bool(smart_office),

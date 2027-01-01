@@ -665,7 +665,7 @@ class PiModelAdapter:
             prompt += (f'\n\n[本轮执行边界] 你就是总会话派发的任务 #{self._task_id} 的执行者，目录和本任务编号是定位信息。'
                        '用户明确要求先选择或确认再执行时，尚未收到该答复就必须先按提问协议等待，不得提前交付。'
                        '有选项时以“请确认：问题？”单独一行开始，紧接逐行列出“1. 名称｜说明”，到此结束。'
-                       '前置条件满足后，创作新内容时直接写入，不枚举目录、不寻找无关模板或资料。任务版本及结果由系统登记，不是需要你读写的文件，历史回复对任务写回权限的推测不作依据。'
+                       '前置条件满足且已加载所需 Skill 后，创作新内容时直接写入，不枚举目录、不寻找无关模板或资料。任务版本及结果由系统登记，不是需要你读写的文件，历史回复对任务写回权限的推测不作依据。'
                        '逐项核对必要交付物和工具回执。缺必需材料时保留已完成部分，明确列出缺项并按提问协议等待，不报完成。尽量在写入前问清。可选润色不阻塞交付，完成后不要再请用户确认可选细节。')
             check = self._runtime.delivery_check(self._task_id, self._session_id) if self._runtime is not None else None
             if check and check.missing:
@@ -714,6 +714,14 @@ class PiModelAdapter:
             names.extend(name for name in ('read', 'write', 'edit') if name in self._active_tools and name not in names)
         granted = '、'.join(names) if names else '无'
         guidance = f'当前任务已获能力授权的工具为 {granted}。'
+        if 'skill' in names and isinstance(self._gateway, SkillInvocation):
+            alternatives = [name for name, item in self._gateway.catalog.items()
+                            if item.get('alternative') and self._gateway.offers(name)]
+            if alternatives:
+                guidance += ('本轮存在同级备选：' + '、'.join(alternatives[:5]) + '。先核对本轮要求及已选答案。'
+                             '若仍缺影响交付的关键条件，只询问这一项；用户已补充时不要重复问。'
+                             '确定目标后，写入成果前先调用 skill 加载最匹配的一项并遵循其要求；已加载则复用。'
+                             '加载失败时说明原因，不以自行生成的文件代替所需流程。')
         project_views = self.work_assignment and permission.project_root and not permission.unattended
         if project_views and 'read' in names:
             guidance += (f'用户给出的项目相对路径以 {permission.project_root} 为根目录，不是交付目录。'
@@ -1277,7 +1285,8 @@ class PiModelAdapter:
                 content['data'] = {key: result.data[key] for key in ('read_urls', 'body_spans', 'from_search') if key in result.data}
             if binding.capability == 'skill.load' and result.status == 'ok':
                 content['skill'] = result.data
-            reason = None if result.status == 'ok' else 'mcp_tool_failed'
+            reason = None if result.status == 'ok' else (
+                'skill_load_failed' if binding.capability == 'skill.load' else 'mcp_tool_failed')
             if result.status == 'failed' and call.name in ('web_search', 'web_fetch'):
                 reason = (result.data or {}).get('failure_reason', 'web_request')
                 if self.progress is not None:

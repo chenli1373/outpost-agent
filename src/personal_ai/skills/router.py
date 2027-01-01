@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from pathlib import PurePath
 import re
 
-_TOKEN = re.compile(r'(?<![\w$])\$([a-z0-9][a-z0-9_-]*(?:::[a-z0-9][a-z0-9_-]*)?)', re.I | re.ASCII)
+_TOKEN = re.compile(r'^\s*\$([a-z][a-z0-9_-]*(?:::[a-z0-9][a-z0-9_-]*)?)(?=\s|$)', re.I | re.ASCII)
 _EXT = re.compile(r'\.([a-z][a-z0-9]{1,15})(?![a-z0-9])', re.I | re.ASCII)
 
 
@@ -18,6 +18,16 @@ class SkillRoute:
     role: str = 'task'
     candidates: tuple = ()
     inputs: tuple = ()
+    basis: str = 'match'
+
+    def trace(self, catalog):
+        selected = catalog[self.alias]
+        return dict(alias=self.alias, version=self.version, reason=self.reason, explicit=self.explicit,
+                    role=self.role, basis=self.basis, candidates=self.candidates, inputs=self.inputs,
+                    digest=selected.get('digest'), repository=selected.get('repository'),
+                    category=selected.get('category'), project_bound=bool(selected.get('project_bound')),
+                    readers=[dict(alias=name, version=catalog[name]['version'], role='input',
+                                  digest=catalog[name].get('digest')) for name in self.inputs])
 
 
 def _extensions(paths):
@@ -59,30 +69,47 @@ def explicit_aliases(names, name):
     return sorted(key for key in names if key.endswith('::' + name))
 
 
-def route_skill(catalog, prompt, references=(), *, outputs=(), selected_version=None):
-    catalog = {key: value for key, value in catalog.items() if 'paths' not in value}
-    explicit = set(_TOKEN.findall(prompt.lower()))
-    if selected_version or explicit:
-        if selected_version:
-            matches = [key for key, item in catalog.items() if item['version'] == selected_version]
-        elif len(explicit) == 1:
-            name = explicit.pop()
-            matches = explicit_aliases(catalog, name)
-        else:
-            return None
-        if len(matches) != 1:
-            return None
-        alias = matches[0]
-        return SkillRoute(alias, catalog[alias]['version'], f'用户指定 {alias}', True)
+def rank_skills(catalog, prompt, references=(), outputs=()):
     text = prompt.lower()
     targets = _extensions(outputs)
     inputs = _extensions(references) | (set(_EXT.findall(text)) - targets)
-    ranked = [candidate for alias, item in catalog.items() if item.get('auto_use', True)
+    ranked = [candidate for alias, item in catalog.items() if 'paths' not in item and item.get('auto_use', True)
               and (candidate := _candidate(alias, item, text, inputs, targets))]
-    ranked.sort(key=lambda row: row[0], reverse=True)
-    if not ranked or (len(ranked) > 1 and ranked[0][0] == ranked[1][0]):
+    return sorted(ranked, key=lambda row: row[0], reverse=True)
+
+
+def semantic_choices(ranked, catalog):
+    """只对同级竞争项开放语义选择，不让模型越级或在截断列表中猜测。"""
+    peers = [row for rank, row in ranked if rank == ranked[0][0]]
+    if not 2 <= len(peers) <= 5:
+        return []
+    return [dict(alias=row['alias'], reason=row['reason'][:180],
+                 description=' '.join(catalog[row['alias']].get('description', '').split())[:280])
+            for row in peers]
+
+
+def route_skill(catalog, prompt, references=(), *, outputs=(), selected_version=None, semantic=None, ranked=None):
+    catalog = {key: value for key, value in catalog.items() if 'paths' not in value}
+    explicit = _TOKEN.match(prompt)
+    if selected_version or explicit:
+        matches = ([key for key, item in catalog.items() if item['version'] == selected_version]
+                   if selected_version else explicit_aliases(catalog, explicit[1].lower()))
+        if len(matches) != 1:
+            return None
+        alias = matches[0]
+        return SkillRoute(alias, catalog[alias]['version'], f'用户指定 {alias}', True, basis='explicit')
+    ranked = rank_skills(catalog, prompt, references, outputs) if ranked is None else ranked
+    if not ranked:
         return None
     best = ranked[0][1]
+    basis = 'project' if best['project_bound'] else 'match'
+    if len(ranked) > 1 and ranked[0][0] == ranked[1][0]:
+        best = next((row for rank, row in ranked if rank == ranked[0][0]
+                     and (row['alias'], row['version']) == semantic), None)
+        if not best:
+            return None
+        basis = 'semantic'
+    targets = _extensions(outputs)
     # 只推荐另一个独立的输入角色；同格式候选是替代关系，不一起注入。
     inputs_needed = []
     if best['role'] == 'output':
@@ -95,4 +122,4 @@ def route_skill(catalog, prompt, references=(), *, outputs=(), selected_version=
             if reader['version'] != best['version'] and reader['alias'] not in inputs_needed:
                 inputs_needed.append(reader['alias'])
     return SkillRoute(best['alias'], best['version'], best['reason'], role=best['role'],
-                      candidates=tuple(row for _, row in ranked), inputs=tuple(inputs_needed))
+                      candidates=tuple(row for _, row in ranked), inputs=tuple(inputs_needed), basis=basis)

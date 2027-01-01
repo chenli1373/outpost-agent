@@ -136,6 +136,7 @@ export default function registerWorkRouting(pi: ExtensionAPI) {
       properties: {
         action: { type: 'string', enum: ['current', 'project', 'resume', 'batch', 'reference', 'fork'] },
         ...workFields,
+        skill_hint: {type: 'string', maxLength: 256, description: '仅当前新工作有同级 Skill 候选且能从用户意图明确区分时，原样填写候选调用名，否则省略。'},
         workspace: workspaceSelector,
         shared_prefix: { type: 'string', maxLength: 4096, description: '仅 batch：原文开头的共同引导语（包括冒号前的交办说明）和明确适用于所有独立项的共同约束，逐字引用。没有则省略。' },
         shared_suffix: { type: 'string', maxLength: 4096, description: '仅 batch：原文末尾明确适用于所有独立项的共同约束，逐字引用。不要漏掉或只给最后一项。没有则省略。' },

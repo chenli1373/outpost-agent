@@ -245,8 +245,10 @@ def _card(db, row, owner):
     route = db.execute("""SELECT json_extract(e.detail,'$.alias') AS alias,
         json_extract(e.detail,'$.reason') AS reason, json_extract(e.detail,'$.explicit') AS explicit
         FROM runtime_events e JOIN runtime_tasks t ON t.id=e.task_id
-        WHERE e.task_id=? AND e.type='skill_route_recommended'
-        AND json_extract(e.detail,'$.version')=t.skill_version ORDER BY e.id DESC LIMIT 1""", (task,)).fetchone()
+        JOIN runtime_sessions s ON s.id=e.session_id
+        WHERE e.task_id=? AND ((e.type='skill_route_recommended' AND json_extract(e.detail,'$.version')=t.skill_version)
+          OR (t.skill_version IS NULL AND e.type='skill_activated' AND s.attempt_id=?))
+        ORDER BY e.id DESC LIMIT 1""", (task, row['attempt_id'])).fetchone()
     if route and route['alias']:
         item['skill_route'] = dict(route)
     if row['presentation'] and row['desired_revision'] == row['applied_revision']:

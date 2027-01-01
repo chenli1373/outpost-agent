@@ -139,6 +139,7 @@ class DiscussionChoice(BaseModel):
 
 
 class WorkRoute(BaseModel):
+    skill_hint: str | None = Field(default=None, min_length=1, max_length=256)
     choice: DiscussionChoice | None = None
     model_config = ConfigDict(extra='forbid')
     # One envelope is shared by the main session, CLI, desktop and WeChat.

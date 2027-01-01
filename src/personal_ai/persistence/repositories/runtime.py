@@ -2623,6 +2623,18 @@ class RuntimeStore:
             if content is not None:
                 self._append_message(db, call['session_id'],
                                      Message('tool', content, call['tool'], call['call_id']), now)
+                if call['tool'] == 'skill' and status == 'ok' and previous['status'] == 'dispatched':
+                    loaded = json.loads(content).get('skill') or {}
+                    if loaded.get('offset') == 0 and loaded.get('digest'):
+                        for alias, item in self.skill_catalog(call['task_id'], db=db).items():
+                            if (item.get('version'), item.get('digest')) == (loaded.get('version'), loaded['digest']):
+                                self._event(db, call['task_id'], call['session_id'], 'skill_activated', {
+                                    'alias': alias, 'version': item['version'], 'digest': item['digest'],
+                                    'repository': item.get('repository'), 'category': item.get('category'),
+                                    'reason': item.get('alternative') or item.get('recommendation') or '按任务需要加载',
+                                    'tool_record_id': tool_call_id, 'explicit': False,
+                                }, created_at=now)
+                                break
                 if status == 'failed':
                     self._event(db, call['task_id'], call['session_id'], 'tool_failed', {
                         'tool': call['tool'], 'call_id': call['call_id'], 'reason': reason,

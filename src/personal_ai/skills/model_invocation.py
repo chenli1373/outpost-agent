@@ -144,6 +144,12 @@ class SkillInvocation:
         for name, item in self.catalog.items():
             if name in self._offered and item.get('recommendation'):
                 description.append(f'本轮优先加载 {name}：{item["recommendation"]}。')
+        alternatives = [f"{name}（{item['alternative']}）" for name, item in self.catalog.items()
+                        if name in self._offered and item.get('alternative')]
+        if alternatives:
+            description.append('同级备选：' + '、'.join(alternatives[:5]) + '。按用户目标和下方简介选用，不要全部加载。'
+                               '能判断或结果等价时直接处理；仅当选择会改变结果且无法推断时，先问一个关于预期结果的问题，'
+                               '给出简短选项并允许自行补充，不要求用户理解技能名称。')
         selection = self.task['model_selection'] or {}
         context_window = selection.get('context_window', selection.get('skill_listing_context_window'))
         remaining = context_window // 100 if context_window is not None else 4096

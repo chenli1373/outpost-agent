@@ -46,6 +46,8 @@ def work_failure_message(reason):
         'tool_hook_failed': '工具检查失败，未执行该操作。',
         'tool_policy_timeout': '工具权限核对超时。',
         'tool_policy_unavailable': '暂时无法核对工具权限。',
+        'skill_load_failed': '未能加载任务所需的 Skill，请核对安装版本和资源完整性。',
+        'skill_dependencies': '所需的 Skill 或依赖未通过检查，请核对版本和配套资源。',
         'tool_execution_failed': '这次操作没有成功，暂时无法确定具体原因。',
         'edit_checkpoint_unavailable': '当前任务没有可核验的目标版本或连续编辑记录，或有操作尚未核实。未撤销文件。',
         'edit_checkpoint_changed': '文件已变化或无法逐字恢复。已保留当前文件，未执行撤销。',

@@ -124,6 +124,14 @@ def failure_detail(db, task, status, reason, *, outcome=None, fallback=None):
         row = db.execute('''SELECT tool,status,reason FROM runtime_tool_calls
             WHERE id=? AND task_id=? AND session_id=?''', (call.get('record'), task, session)).fetchone()
         denied = bool(row and tuple(row)[1:] == ('denied', 'local_approval_denied'))
+        if row and reason == 'tool_recovery_exhausted' and row[1] in {'failed', 'denied', 'invalid'}:
+            if row[0] == 'skill' and row[2] == 'skill_load_failed':
+                fallback = '重试后仍未能加载所需的 Skill。请检查原版本是否还在，以及配套文件是否完整。'
+            else:
+                step = {'read': '读取材料', 'write': '写入文件', 'edit': '修改文件', 'bash': '执行命令',
+                        'web_search': '搜索资料', 'web_fetch': '打开网页'}.get(row[0])
+                if step:
+                    fallback = f'多次尝试{step}仍未成功，已停止重复操作。可在任务详情查看操作记录。'
         if row and (reason == row[2] or (denied and reason == 'file_delivery_missing')):
             tool = row[0]
             span = call.get('target_span')

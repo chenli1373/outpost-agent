@@ -4351,7 +4351,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
 
         async def start_direct_work(prompt, route, *, receipt, entry, request_id, original_tasks, artifact_boundary, aliases,
                                     wechat_generation=None, choice=None, selected=None, edit=None, skill_version=None,
-                                    session_permission=None, references=()):
+                                    session_permission=None, references=(), semantic_skill=None):
             """新建按工作区定位资源；续办必须先定位已有 Task。"""
             if not managed_runtime or runtime_service is None or launch_directory is None:
                 raise StateConflict('当前服务暂时无法启动工作会话。')
@@ -4591,7 +4591,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             result = await submit_runtime_task(request, select_inbox(), bind_input=bind_input, work_source=source,
                                                batch_item=batch_item, pinned=pinned, entry=entry, desktop_review=desktop_review,
                                                context_quotes=route.get('context_quotes'), requires_file=bool(route.get('requires_file')),
-                                               outputs=route.get('outputs'))
+                                               outputs=route.get('outputs'), semantic_skill=semantic_skill)
             return {'task_id': result['task_id'], 'session_id': result['session_id'],
                     'status': result['status'], 'reused': False, 'queued': False, **input_ref,
                     'source': {k: source[k] for k in ('policy', 'task_id', 'artifact_id', 'version')} if source else None}
@@ -4632,7 +4632,8 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             ledger.finish(envelope.request_id, status=status, decision=decision, response=result if status == 'completed' else None)
 
         async def submit_runtime_task(request, inbox, *, record_trial=None, bind_input=None, work_source=None, batch_item=None,
-                                      pinned=False, entry='desktop', context_quotes=None, requires_file=False, outputs=None, desktop_review=None):
+                                      pinned=False, entry='desktop', context_quotes=None, requires_file=False, outputs=None, desktop_review=None,
+                                      semantic_skill=None):
             if request.project_path is not None:
                 bound = project_work().binding(request.project_path, mode=request.mode, project_key=request.project_key)
                 request = request.model_copy(update={'project_path': bound, 'project_key': bound})
@@ -4724,7 +4725,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             if (managed_runtime and request.mode == 'interactive' and not request.skill_trial
                     and runtime_service.policy_factory is not None and not request.use_default_workflow
                     and (not selection or selection.get('supports_tools') is not False)):
-                from ...skills.router import route_skill
+                from ...skills.router import rank_skills, route_skill
                 if scope is None and version is None and not request.project_key:
                     skill_catalog = await asyncio.to_thread(skill_library.model_catalog, None)
                 if scope == 'installed' and bind_input and entry == 'desktop' and request.skill_version:
@@ -4734,17 +4735,22 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                         skill_catalog = chosen
                 if skill_catalog:
                     query = request.prompt
-                    route = route_skill(skill_catalog, query, request.references, outputs=outputs, selected_version=request.skill_version)
+                    ranked = rank_skills(skill_catalog, query, request.references, outputs)
+                    route = route_skill(skill_catalog, query, request.references, outputs=outputs,
+                                        selected_version=request.skill_version, semantic=semantic_skill, ranked=ranked)
                     if route:
                         skill_catalog[route.alias]['recommendation'] = route.reason
                         for reader in route.inputs:
                             skill_catalog[reader]['recommendation'] = (
                                 f'仅负责解析输入材料，交付格式和生成规则由 {route.alias} 负责')
-                        skill_route = dict(inputs=route.inputs, alias=route.alias, version=route.version, reason=route.reason,
-                                           explicit=route.explicit, role=route.role, candidates=route.candidates,
-                                           repository=skill_catalog[route.alias].get('repository'))
+                        skill_route = route.trace(skill_catalog)
                         if scope is None and version is None:
                             scope, version = 'installed', route.version
+                    elif not version and len(ranked) > 1 and ranked[0][0] == ranked[1][0]:
+                        skill_route = dict(basis='unresolved', candidates=[row for _, row in ranked])
+                        for rank, candidate in ranked:
+                            if rank == ranked[0][0]:
+                                skill_catalog[candidate['alias']]['alternative'] = candidate['reason']
             submit_kwargs = {'goal': request.goal, 'mode': request.mode, 'skill_version': version}
             if request.project_path is not None:
                 submit_kwargs.update(project_path=request.project_path, project_rules_choice=request.project_rules_choice)
@@ -7360,8 +7366,17 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
             routing_enabled = not is_proactive and request.draft_base is None
             delegation_routes = [] if routing_enabled else None
             hints = {'channel': 'wechat' if wechat_generation is not None else request.entry}
+            semantic_offers = {}
             if request.skill_version:
                 hints['selected_skill'] = selected_name
+            elif (managed_runtime and routing_enabled and request.entry == 'desktop' and wechat_generation is None
+                  and request.references and not explicit_schedule and launch_directory):
+                from ...skills.router import rank_skills, semantic_choices
+                catalog = await asyncio.to_thread(skill_library.model_catalog, str(launch_directory))
+                ranked = rank_skills(catalog, request.prompt, reference_names)
+                if options := semantic_choices(ranked, catalog):
+                    hints['skill_choices'] = options
+                    semantic_offers = {row['alias']: (row['alias'], catalog[row['alias']]['version']) for row in options}
             if request.references:
                 # 主会话仍由同一个 Agent Loop 判断意图；附件只作为受控材料传给
                 # 后续 Worker，不在主会话直接读取，也不把路径当作模型指令。
@@ -7463,6 +7478,7 @@ def create_app(state: Path, inbox: Path, token: str, runner=None, interval=5, *,
                                 result = await start_direct_work(
                                     fragment, proposal, receipt=receipt, request_id=item['operation_id'],
                                     skill_version=request.skill_version,
+                                    semantic_skill=semantic_offers.get(proposal.get('skill_hint')),
                                     original_tasks=original_tasks, artifact_boundary=artifact_boundary, aliases=snapshot[2],
                                     entry='wechat' if wechat_generation is not None else request.entry,
                                     session_permission=proactive.session_permission_mode(bound_owner),
