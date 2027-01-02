@@ -32,7 +32,7 @@ def attach_receipts(db, messages, *, include_expired=False):
         JOIN main_work_tasks l ON l.receipt=m.id JOIN runtime_tasks t ON t.id=l.task
         JOIN runtime_permissions g ON g.task_id=t.id AND (g.state='declared' OR
             (g.state='authorized' AND (julianday(g.expires_at)>julianday('now') OR
-                (? AND julianday(g.expires_at)<=julianday('now') AND m.source='reply' AND NOT EXISTS (
+                (? AND julianday(g.expires_at)<=julianday('now') AND m.source IN ('reply','work_receipt') AND NOT EXISTS (
                     SELECT 1 FROM main_work_tasks next WHERE next.task=t.id AND next.receipt>m.id)))))
         LEFT JOIN work_receipt_queue rq ON rq.receipt=m.id
         LEFT JOIN runtime_input_queue q ON q.id=rq.queue_id AND q.task_id=t.id AND q.source='local'
@@ -78,7 +78,15 @@ def attach_receipts(db, messages, *, include_expired=False):
                    title=row['session_name'] or (None if row['boundary'] else row['display_title']),
                    summary=None if row['boundary'] else row['summary'])
         if row['expired']:
-            # 只保留本会话派发时的标题和回执身份，不返回成果、提问、目录或 Worker 正文。
+            # 执行授权到期不改变本会话已有的回执。只保留展示信息，不发可访问的产物引用。
+            message = ids[row['id']]
+            if message['source'] == 'work_receipt':
+                from .work_snapshot import revision_artifacts
+                names = [a['name'] for a in revision_artifacts(db, row['task_id'], revision)
+                         if a.get('name') and a['name'] in message['content']]
+                if names:
+                    ref['receipt_files'] = list(dict.fromkeys(names))
+                    ref['card_only'] = bool(row['presentation'] and json.loads(row['presentation'])['state'] == 'card')
             ref.update(title=None if row['boundary'] else row['display_title'], summary=None)
             ids[row['id']].update(blocks_version=1, space='main', session_id=row['session_id'], blocks=[ref])
             continue
