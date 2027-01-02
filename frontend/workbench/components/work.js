@@ -425,13 +425,14 @@ function receiptDeliveries(card,task,assets) {
   const list=element(card,'div','','receipt-files');
   for(const [index,asset] of assets.entries()) {
     const {icon,type,color,name,preview}=deliveryInfo(asset);
-    const row=button(list,'',()=>preview?workArtifact(task,asset):detail(task),'receipt-file');
+    const row=task.restricted?element(list,'div','','receipt-file'):
+      button(list,'',()=>preview?workArtifact(task,asset):detail(task),'receipt-file');
     row.hidden=index>=3;
     deliveryIcon(row,icon,color);
     const copy=element(row,'span','','receipt-name');element(copy,'strong',name);
     const version=asset.before_question?'补充前已保存':asset.revision!==task.desired_revision?`旧结果 · 第 ${asset.revision} 版要求`:asset.version>1?`v${asset.version}`:'';
     element(copy,'span',[type,version].filter(Boolean).join(' · '));
-    element(row,'span',preview?'预览':'交付记录','receipt-link');
+    if(!task.restricted)element(row,'span',preview?'预览':'交付记录','receipt-link');
   }
   if(assets.length>3){
     const more=button(list,`查看全部 ${assets.length} 项成果`,()=>{
@@ -481,7 +482,8 @@ function paintTaskCard(card) {
   const label=pending&&activity.group==='进行中'?'要求待采用':(activity.label||states[task.status]||'待核对');
   const name=task.title||ref.title||'工作任务';
   // Older deliveries remain accessible in details, not as the result of a failed turn.
-  const assets=(task.artifacts||[]).filter(a=>(a.kind!=='runtime_response'||a.revision!==ref.revision)&&
+  const assets=expired?(ref.receipt_files||[]).map(name=>({name,kind:'runtime_file',revision:ref.revision})):
+    (task.artifacts||[]).filter(a=>(a.kind!=='runtime_response'||a.revision!==ref.revision)&&
     (activity.group!=='异常'||a.revision===ref.revision));
   const single=settled&&assets.length===1&&assets[0].kind==='runtime_file'&&assets[0].revision===task.desired_revision&&assets[0].name;
   card.dataset.tone=settled?'ok':({'等你处理':'warn','异常':'error','进行中':'active','排队中':'active'})[activity.group]||'quiet';
@@ -493,7 +495,7 @@ function paintTaskCard(card) {
   const icon=element(badge,'span',settled?'✓':card.dataset.tone==='error'?'!':'','receipt-symbol');
   icon.setAttribute('aria-hidden','true');element(badge,'span',label);
   const inspect=tab=>{if(expired)run.open=!run.open;else workDetail(task,tab);};
-  const details=button(heading,'任务详情',()=>inspect('overview'),'receipt-details');details.title=name;
+  const details=button(heading,expired?'执行记录':'任务详情',()=>inspect('overview'),'receipt-details');details.title=name;
   if(!single)element(card,'strong',name,'receipt-title');
   const steps=task.steps||[],done=steps.filter(s=>['completed','succeeded'].includes(s.status)).length;
   const active=steps.find(s=>s.status==='running');
@@ -501,7 +503,9 @@ function paintTaskCard(card) {
   if(expanded)run.open=true;
   const blocked=task.status==='blocked'&&!needsInput&&!hasInitialAuthorization;
   // 过期后仍用原卡片，仅展示本会话已有回执；绝不请求受限成果或恢复执行权。
-  const cause=expired?message.content.split('\n\n').slice(1).join('\n\n'):
+  const historyBody=expired&&!ref.card_only&&task.block_reason!=='cancelled'
+    ?message.content.split('\n\n').slice(1).join('\n\n').split(/(?:^|\n\n)产物：\n- /u,1)[0]:null;
+  const cause=expired?historyBody:
     (blocked||task.status==='awaiting_user'||task.block_reason==='cancelled_unverified')?task.failure_reason_text:
     activity.group==='异常'?activity.reason:null;
   if(cause) {
@@ -564,7 +568,7 @@ function taskGroups() {
   for(const node of thread.querySelectorAll('.work-card[data-task]')) {
     const task=workStore.tasks.get(Number(node.dataset.task));
     const origin=node.receipt.blocks[0].origin;
-    if(!origin||!task||task.restricted||node.receipt.id!==task.latest_receipt)continue;
+    if(!origin||!task||(task.restricted&&task.permission_state!=='expired')||node.receipt.id!==task.latest_receipt)continue;
     if(!groups.has(origin))groups.set(origin,[]);
     groups.get(origin).push({task,node});
   }

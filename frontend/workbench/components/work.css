@@ -89,8 +89,8 @@
 .receipt-title,.receipt-name strong{color:var(--ink);font-size:1.25rem;line-height:1.38;font-weight:600}
 .receipt-files{display:grid;gap:6px;grid-template-columns:minmax(0,1fr)}
 .work-card .receipt-file{display:grid;grid-template-columns:48px minmax(0,1fr) auto;gap:14px;align-items:center;text-align:left;width:100%;padding:3px 0}
-.work-card .receipt-file:hover{background:var(--surface-soft)}
-.receipt-file:hover strong{color:var(--action)}
+.work-card button.receipt-file:hover{background:var(--surface-soft)}
+button.receipt-file:hover strong{color:var(--action)}
 .receipt-name{display:grid;gap:4px;overflow-wrap:anywhere}
 .receipt-document{--stamp:#215ca6;position:relative;display:block;width:42px;height:51px;margin-left:4px;background:#e2edff;border-radius:4px;clip-path:polygon(-5px 0,28px 0,100% 14px,100% 100%,-5px 100%)}
 .receipt-document[data-color=green]{--stamp:#187446;background:#def4e7}
